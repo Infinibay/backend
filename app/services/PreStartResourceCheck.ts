@@ -68,7 +68,7 @@ export interface PreStartCheckDeps {
   readMemory?: () => HostMemorySnapshot
   listSharedGpus?: () => Promise<Array<{
     renderNode: string
-    name: string
+    model: string
     vramUsableMb: number
   }>>
   getFreeDiskBytes?: (dirPath: string) => number | null
@@ -239,7 +239,7 @@ export async function checkResourcesForVmStart (
           return {
             ok: false,
             code: 'INSUFFICIENT_VRAM',
-            reason: `Insufficient guaranteed GPU VRAM on ${targetGpu.name} (${cfg.gpuRenderNode}) to start "${machine.name}": requires ${formatGb(requiredMinVramMb)} minimum, but only ${formatGb(remainingMinMb)} of ${formatGb(targetGpu.vramUsableMb)} usable remains unreserved by running VMs. Lower Minimum VRAM or stop another GPU VM.`
+            reason: `Insufficient guaranteed GPU VRAM on ${targetGpu.model} (${cfg.gpuRenderNode}) to start "${machine.name}": requires ${formatGb(requiredMinVramMb)} minimum, but only ${formatGb(remainingMinMb)} of ${formatGb(targetGpu.vramUsableMb)} usable remains unreserved by running VMs. Lower Minimum VRAM or stop another GPU VM.`
           }
         }
       }

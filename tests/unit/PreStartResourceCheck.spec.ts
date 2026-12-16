@@ -36,7 +36,7 @@ describe('checkResourcesForVmStart', () => {
     const res = await checkResourcesForVmStart(prisma, 'vm-1', {
       readMemory: () => ({ totalMb: 65536, availableMb: 24576 }),
       listSharedGpus: async () => [
-        { renderNode: '/dev/dri/renderD128', name: 'NVIDIA RTX A5000', vramUsableMb: 22016 }
+        { renderNode: '/dev/dri/renderD128', model: 'NVIDIA RTX A5000', vramUsableMb: 22016 }
       ],
       getFreeDiskBytes: () => 50 * 1024 * 1024 * 1024
     })
@@ -68,7 +68,7 @@ describe('checkResourcesForVmStart', () => {
     const res = await checkResourcesForVmStart(prisma, 'vm-1', {
       readMemory: () => ({ totalMb: 65536, availableMb: 32768 }),
       listSharedGpus: async () => [
-        { renderNode: '/dev/dri/renderD128', name: 'NVIDIA RTX A5000', vramUsableMb: 22016 }
+        { renderNode: '/dev/dri/renderD128', model: 'NVIDIA RTX A5000', vramUsableMb: 22016 }
       ],
       getFreeDiskBytes: () => 50 * 1024 * 1024 * 1024
     })
@@ -101,7 +101,7 @@ describe('checkResourcesForVmStart', () => {
     const res = await checkResourcesForVmStart(prisma, 'vm-1', {
       readMemory: () => ({ totalMb: 65536, availableMb: 32768 }),
       listSharedGpus: async () => [
-        { renderNode: '/dev/dri/renderD128', name: 'NVIDIA RTX A5000', vramUsableMb: 22016 }
+        { renderNode: '/dev/dri/renderD128', model: 'NVIDIA RTX A5000', vramUsableMb: 22016 }
       ],
       getFreeDiskBytes: () => 100 * 1024 * 1024 // 100 MB
     })
