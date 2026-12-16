@@ -636,27 +636,34 @@ export class UnattendedWindowsManager extends UnattendedManagerBase {
       {
         $: { 'wcm:action': 'add' },
         Order: 6,
+        Description: 'Brand InfiniGPU Display Adapter',
+        RequiresUserInput: false,
+        CommandLine: 'powershell -ExecutionPolicy Bypass -Command "Get-ChildItem -Path \'HKLM:\\SYSTEM\\CurrentControlSet\\Enum\\PCI\\VEN_1AF4&DEV_1050*\' -ErrorAction SilentlyContinue | ForEach-Object { Get-ChildItem -Path $_.PSPath -ErrorAction SilentlyContinue | ForEach-Object { Set-ItemProperty -Path $_.PSPath -Name \'FriendlyName\' -Value \'Infinibay InfiniGPU\' -ErrorAction SilentlyContinue } }"'
+      },
+      {
+        $: { 'wcm:action': 'add' },
+        Order: 7,
         Description: 'Unmount Disk D',
         RequiresUserInput: false,
         CommandLine: 'powershell -Command "(New-Object -ComObject Shell.Application).NameSpace(17).ParseName(\'D:\').InvokeVerb(\'Eject\')"'
       },
       {
         $: { 'wcm:action': 'add' },
-        Order: 7,
+        Order: 8,
         Description: 'Unmount Disk E',
         RequiresUserInput: false,
         CommandLine: 'powershell -Command "(New-Object -ComObject Shell.Application).NameSpace(17).ParseName(\'E:\').InvokeVerb(\'Eject\')"'
       },
       {
         $: { 'wcm:action': 'add' },
-        Order: 8,
+        Order: 9,
         Description: 'Create log directory',
         RequiresUserInput: false,
         CommandLine: 'cmd /c mkdir C:\\Windows\\Temp\\InstallLogs'
       },
       {
         $: { 'wcm:action': 'add' },
-        Order: 9,
+        Order: 10,
         Description: 'Wait for network connectivity',
         RequiresUserInput: false,
         CommandLine: 'powershell -Command "echo Waiting for network; ping google.com -n 1"'

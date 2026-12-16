@@ -230,10 +230,57 @@ def install_applications():
     report_install_log("apps", f"Completed installation of {success_count}/{app_count} applications")
     return True
 
+def install_infinigpu_guest_branding():
+    """Apply Infinibay InfiniGPU PCI hwdb branding and install infinigpu-smi CLI."""
+    try:
+        os.makedirs("/etc/udev/hwdb.d", exist_ok=True)
+        with open("/etc/udev/hwdb.d/99-infinigpu.hwdb", "w") as fh:
+            fh.write(
+                "# Infinibay InfiniGPU PCI branding override\n"
+                "pci:v00001AF4d00001050*\n"
+                " ID_VENDOR_FROM_DATABASE=Infinibay\n"
+                " ID_MODEL_FROM_DATABASE=InfiniGPU Shared Accelerator\n"
+            )
+        run_command("systemd-hwdb update || udevadm hwdb --update || true")
+        run_command("udevadm trigger --subsystem-match=pci || true")
+
+        smi_path = "/usr/local/bin/infinigpu-smi"
+        smi_src = '''#!/usr/bin/env python3
+import json, os, subprocess, sys, urllib.request
+def gw():
+    try:
+        out = subprocess.check_output(["ip", "route", "show", "default"], text=True)
+        p = out.split()
+        return p[p.index("via") + 1] if "via" in p else "127.0.0.1"
+    except Exception:
+        return "127.0.0.1"
+url = os.environ.get("INFINIGPU_HOST_HTTP_URL", "").strip()
+if not url:
+    h = os.environ.get("INFINIGPU_HOST", "").split(":")[0] or gw()
+    url = f"http://{h}:9444/telemetry"
+elif not url.endswith("/telemetry"):
+    url = url.rstrip("/") + "/telemetry"
+data = json.loads(urllib.request.urlopen(url, timeout=3).read().decode())
+if "--json" in sys.argv:
+    print(json.dumps(data, indent=2)); sys.exit(0)
+print("ID | GPU Model                | VRAM Used / Usable   | Util | Temp | VMs")
+for g in data.get("gpus", []):
+    u = g.get("vram_usable_mb") or g.get("vram_total_mb", 0)
+    print(f"{g.get('gpu_index',0):<2} | {str(g.get('name','InfiniGPU'))[:24]:<24} | {g.get('vram_used_mb',0)/1024:.1f} / {u/1024:.1f} GiB      | {g.get('utilization_pct',0):>3}% | {g.get('temperature_c',0):>3}C | {g.get('active_vms',0)}/{g.get('max_vms',0)}")
+'''
+        with open(smi_path, "w") as fh:
+            fh.write(smi_src)
+        os.chmod(smi_path, 0o755)
+        report_install_log("gpu", "Applied Infinibay InfiniGPU branding (hwdb) and installed infinigpu-smi")
+    except Exception as e:
+        logger.warning(f"InfiniGPU guest branding failed (non-fatal): {e}")
+
 def main():
     """Main installation process"""
     logger.info("Starting application installation process...")
     report_install_log("post_install", "Ubuntu post-install script started")
+
+    install_infinigpu_guest_branding()
     
     # Check for network connectivity
     if not check_network():
