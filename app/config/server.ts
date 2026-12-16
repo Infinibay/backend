@@ -268,7 +268,8 @@ const configureMiddleware = (app: Express): void => {
   })
 
   app.get('/infinigpu/session/:ticket', (req: Request, res: Response) => {
-    const ticket = req.params.ticket
+    const rawTicket = req.params.ticket
+    const ticket = Array.isArray(rawTicket) ? rawTicket[0] : rawTicket
     if (!ticket) {
       res.status(404).json({ error: 'Session ticket missing' })
       return
@@ -289,7 +290,8 @@ const configureMiddleware = (app: Express): void => {
 
   // VM installation log ingestion (authenticated via per-VM HMAC token in header or query)
   app.post('/api/install-logs/:machineId', async (req: Request, res: Response) => {
-    const machineId = req.params.machineId
+    const rawMachineId = req.params.machineId
+    const machineId = Array.isArray(rawMachineId) ? rawMachineId[0] : rawMachineId
     const headerToken = req.header('x-install-token')
     const queryToken = typeof req.query.token === 'string' ? req.query.token : ''
     const token = (headerToken || queryToken || '').trim()
@@ -317,7 +319,8 @@ const configureMiddleware = (app: Express): void => {
 
   // VM installation log retrieval (authenticated via Bearer JWT or HttpOnly access cookie)
   app.get('/api/install-logs/:machineId', async (req: Request, res: Response) => {
-    const machineId = req.params.machineId
+    const rawMachineId = req.params.machineId
+    const machineId = Array.isArray(rawMachineId) ? rawMachineId[0] : rawMachineId
     if (!machineId) {
       res.status(400).json({ error: 'Machine ID is required' })
       return

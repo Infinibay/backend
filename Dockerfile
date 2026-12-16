@@ -20,7 +20,7 @@
 # git, needed to compile the native addons (bcrypt, ref-napi, ssh2). The qemu /
 # nftables / swtpm tools are inert on macOS (no /dev/kvm) but let the SAME image
 # run the full VM path on a Linux KVM host.
-FROM docker.io/library/node:22-trixie AS base
+FROM docker.io/library/node:24-trixie AS base
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
       qemu-system-x86 qemu-system-gui qemu-system-modules-opengl qemu-system-modules-spice libvirglrenderer1 libegl1 libgles2 ovmf \
