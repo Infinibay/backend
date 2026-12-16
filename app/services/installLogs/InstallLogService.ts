@@ -94,19 +94,21 @@ function resolveGuestReachableHost (): string {
   const explicit = process.env.INSTALL_LOG_HOST?.trim()
   if (explicit) return explicit
 
-  const appHost = (process.env.APP_HOST || '').trim()
-  if (appHost && appHost !== 'localhost' && appHost !== '127.0.0.1' && appHost !== '::1') {
-    return appHost
-  }
-
-  // From inside a VM on a department bridge (infinibr-*), `localhost` is the guest itself.
-  // Pick the bridge gateway IPv4 (e.g. 10.10.1.1) so guest installers can reach the backend.
+  // Prefer the department bridge gateway (infinibr-*, e.g. 10.10.1.1) FIRST:
+  // it routes directly to the backend inside the same network namespace without
+  // traversing the host LAN firewall (which often blocks port 4000 on APP_HOST).
   const ifaces = os.networkInterfaces()
   for (const [name, addrs] of Object.entries(ifaces)) {
     if (!name.startsWith('infinibr-') || !addrs) continue
     const v4 = addrs.find((a) => a.family === 'IPv4' && !a.internal)
     if (v4?.address) return v4.address
   }
+
+  const appHost = (process.env.APP_HOST || '').trim()
+  if (appHost && appHost !== 'localhost' && appHost !== '127.0.0.1' && appHost !== '::1') {
+    return appHost
+  }
+
   return appHost || '127.0.0.1'
 }
 
