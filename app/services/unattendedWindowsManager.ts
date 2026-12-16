@@ -1083,18 +1083,24 @@ export class UnattendedWindowsManager extends UnattendedManagerBase {
             versionScope: 'nonSxS'
           },
           DriverPaths: {
-            PathAndCredentials: {
+            PathAndCredentials: [
+              'viostor',
+              'NetKVM',
+              'vioserial',
+              'Balloon',
+              'viogpudo'
+            ].map((driverDir, idx) => ({
               $: {
                 'wcm:action': 'add',
-                'wcm:keyValue': '1'
+                'wcm:keyValue': String(idx + 1)
               },
-              Path: (this.version >= 11 ? 'E:\\amd64\\w11' : 'E:\\amd64\\w10'),
+              Path: `E:\\${driverDir}\\${this.version >= 11 ? 'w11' : 'w10'}\\amd64`,
               Credentials: {
                 Domain: '',
                 Username: '',
                 Password: ''
               }
-            }
+            }))
           }
         }
       ]
@@ -1190,7 +1196,7 @@ export class UnattendedWindowsManager extends UnattendedManagerBase {
             versionScope: 'nonSxS'
           },
           ComputerName: 'ComputerName',
-          ProductKey: UnattendedWindowsManager.PRODUCT_KEY
+          ...(this.productKey ? { ProductKey: this.productKey } : {})
         },
         {
           $: {
@@ -1201,11 +1207,8 @@ export class UnattendedWindowsManager extends UnattendedManagerBase {
             versionScope: 'nonSxS'
           },
           // Tell Windows the hardware clock is UTC (QEMU presents a UTC RTC, and
-          // infinization sets -rtc base=utc). Windows otherwise assumes the RTC is
-          // LOCAL time and boots hours off in UTC terms, which silently breaks the
-          // HMAC-signed agent command channel (the agent is fail-closed on a 5-min
-          // freshness window) and skews sysprep/event logs/AD/cert validity. Set in
-          // specialize so it takes effect before first boot completes.
+          // infinization sets -rtc base=utc). Also set BypassNRO for Windows 11 23H2/24H2
+          // offline OOBE and report specialize progress to Infinibay Install Logs.
           RunSynchronous: {
             RunSynchronousCommand: [
               {
@@ -1214,7 +1217,29 @@ export class UnattendedWindowsManager extends UnattendedManagerBase {
                 },
                 Order: 1,
                 Path: 'reg add "HKLM\\SYSTEM\\CurrentControlSet\\Control\\TimeZoneInformation" /v RealTimeIsUniversal /t REG_DWORD /d 1 /f'
-              }
+              },
+              {
+                $: {
+                  'wcm:action': 'add'
+                },
+                Order: 2,
+                Path: 'reg add "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\OOBE" /v BypassNRO /t REG_DWORD /d 1 /f'
+              },
+              ...(this.installLogUrl
+                ? [
+                    {
+                      $: { 'wcm:action': 'add' },
+                      Order: 3,
+                      Path: this.createInstallLogCommand(
+                        3,
+                        'Report specialize phase',
+                        'specialize',
+                        'info',
+                        'Windows specialize phase running (drivers, UTC clock, and OOBE prep)'
+                      )!.CommandLine
+                    }
+                  ]
+                : [])
             ]
           }
         }
@@ -1265,9 +1290,7 @@ export class UnattendedWindowsManager extends UnattendedManagerBase {
             HideWirelessSetupInOOBE: true,
             HideLocalAccountScreen: true,
             NetworkLocation: 'Home',
-            SkipUserOOBE: true,
-            SkipMachineOOBE: true,
-            ProtectYourPC: 1
+            ProtectYourPC: 3
           },
           UserAccounts: {
             LocalAccounts: {
