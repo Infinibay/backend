@@ -1,12 +1,13 @@
 import logger from '@main/logger'
-import { Arg, Ctx, Mutation, Query, Resolver } from 'type-graphql'
+import { Arg, Ctx, Int, Mutation, Query, Resolver } from 'type-graphql'
 import { UserInputError } from '@utils/errors'
 import { sanitizeErrorForUser } from '@utils/sanitizeError'
 import { resolveConnectHost, hostFromHeader } from '@utils/resolveConnectHost'
 import { getSpiceProxyService } from '../../../services/console/SpiceProxyService'
 import {
   getInfiniGpuSessionManager,
-  notifyHostDaemonAttach
+  notifyHostDaemonAttach,
+  notifyHostDaemonVramPolicy
 } from '../../../services/console/InfiniGpuSessionManager'
 import {
   Machine,
@@ -119,6 +120,21 @@ async function transformMachine (prismaMachine: MachineWithRelations, prisma?: P
       // list/detail queries). Console credentials are served exclusively via the
       // graphicConnection query gated by @Can('vm:console').
       cfg.graphic = `${protocol}://${graphicHost}:${graphicPort}`
+    }
+    if (prismaMachine.configuration.graphicProtocol) {
+      cfg.graphicProtocol = prismaMachine.configuration.graphicProtocol
+    }
+    if (prismaMachine.configuration.gpuMode) {
+      cfg.gpuMode = prismaMachine.configuration.gpuMode
+    }
+    if (prismaMachine.configuration.gpuRenderNode) {
+      cfg.gpuRenderNode = prismaMachine.configuration.gpuRenderNode
+    }
+    if (prismaMachine.configuration.gpuVramMinMb != null) {
+      cfg.gpuVramMinMb = prismaMachine.configuration.gpuVramMinMb
+    }
+    if (prismaMachine.configuration.gpuVramMaxMb != null) {
+      cfg.gpuVramMaxMb = prismaMachine.configuration.gpuVramMaxMb
     }
     if (Object.keys(cfg).length > 0) configurationField = cfg
   }
@@ -414,6 +430,74 @@ export class MachineMutations {
     } catch (eventError) {
       logger.error('Failed to trigger real-time event:', eventError)
       // Don't fail the main operation if event triggering fails
+    }
+
+    return transformMachine(updatedMachine, prisma)
+  }
+
+  @Mutation(() => Machine)
+  @Can('vm:edit', { id: (a) => a.machineId, scopeVia: 'vm' })
+  async updateMachineGpuVram (
+    @Arg('machineId') machineId: string,
+    @Arg('gpuVramMinMb', () => Int) gpuVramMinMb: number,
+    @Arg('gpuVramMaxMb', () => Int) gpuVramMaxMb: number,
+    @Ctx() context: InfinibayContext
+  ): Promise<Machine> {
+    const { prisma, user } = context
+    if (
+      !Number.isInteger(gpuVramMinMb) ||
+      !Number.isInteger(gpuVramMaxMb) ||
+      gpuVramMinMb < 512 ||
+      gpuVramMaxMb < gpuVramMinMb ||
+      gpuVramMaxMb > 262144
+    ) {
+      throw new UserInputError(
+        'Invalid GPU VRAM bounds: require integers with 512 <= gpuVramMinMb <= gpuVramMaxMb'
+      )
+    }
+
+    const existing = await prisma.machine.findUnique({
+      where: { id: machineId },
+      include: { configuration: true }
+    })
+    if (!existing) {
+      throw new UserInputError(`Machine ${machineId} not found`)
+    }
+
+    await prisma.machineConfiguration.upsert({
+      where: { machineId },
+      update: {
+        gpuVramMinMb,
+        gpuVramMaxMb,
+        ...(existing.configuration?.gpuMode ? {} : { gpuMode: 'shared' })
+      },
+      create: {
+        machineId,
+        gpuMode: 'shared',
+        gpuVramMinMb,
+        gpuVramMaxMb
+      }
+    })
+
+    // Notify infinigpu-host daemon live (best-effort) so active elastic leases update immediately.
+    await notifyHostDaemonVramPolicy(machineId, gpuVramMinMb, gpuVramMaxMb)
+
+    const updatedMachine = await prisma.machine.findUniqueOrThrow({
+      where: { id: machineId },
+      include: {
+        configuration: true,
+        department: true,
+        template: true,
+        user: true,
+        node: true
+      }
+    })
+
+    try {
+      const eventManager = getEventManager()
+      await eventManager.dispatchEvent('vms', 'update', updatedMachine, user?.id)
+    } catch (eventError) {
+      logger.error('Failed to trigger real-time event for GPU VRAM update:', eventError)
     }
 
     return transformMachine(updatedMachine, prisma)

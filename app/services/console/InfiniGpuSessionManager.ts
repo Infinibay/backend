@@ -220,3 +220,44 @@ export async function notifyHostDaemonAttach (
     clearTimeout(timer)
   }
 }
+
+/**
+ * Best-effort notification to the host `infinigpu-host` daemon to update a VM's
+ * elastic VRAM bounds (`vram_min_mb`, `vram_max_mb`) live without rebooting.
+ */
+export async function notifyHostDaemonVramPolicy (
+  machineId: string,
+  vramMinMb: number,
+  vramMaxMb: number
+): Promise<boolean> {
+  const baseUrl = process.env.INFINIGPU_HOST_HTTP_URL?.trim()
+  if (!baseUrl || !machineId || !Number.isFinite(vramMinMb) || !Number.isFinite(vramMaxMb)) {
+    return false
+  }
+
+  const url = `${baseUrl.replace(/\/+$/, '')}/vm/${encodeURIComponent(machineId)}/vram-policy`
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), 1500)
+  const secret = process.env.INFINIGPU_SESSION_SECRET || process.env.TOKENKEY || ''
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' }
+  if (secret) {
+    headers['X-InfiniGPU-Secret'] = secret
+  }
+
+  try {
+    const res = await fetch(url, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        vram_min_mb: Math.round(vramMinMb),
+        vram_max_mb: Math.round(vramMaxMb)
+      }),
+      signal: controller.signal
+    })
+    return res.ok
+  } catch {
+    return false
+  } finally {
+    clearTimeout(timer)
+  }
+}
