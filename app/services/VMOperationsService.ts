@@ -6,6 +6,7 @@
  */
 
 import { PrismaClient } from '@prisma/client'
+import { checkResourcesForVmStart } from './PreStartResourceCheck'
 import { Logger } from 'winston'
 import logger from '@main/logger'
 import { isPowerActionLocked, GOLDEN_IMAGE_BUILD_BUSY_MESSAGE } from '../constants/machine-status'
@@ -195,6 +196,14 @@ export class VMOperationsService {
   async startMachine (machineId: string, opts?: { allowGoldenImageBuild?: boolean }): Promise<VMOperationResult> {
     const locked = await this.assertPowerActionAllowed(machineId, 'start', opts)
     if (locked) return locked
+
+    // Pre-start resource admission check: verify host RAM, guaranteed GPU VRAM,
+    // exclusive VFIO GPU availability, and disk headroom before spawning QEMU.
+    const admission = await checkResourcesForVmStart(this.prisma, machineId)
+    if (!admission.ok) {
+      this.debug.warn(`Blocked start of machine ${machineId} (${admission.code}): ${admission.reason}`)
+      return { success: false, error: admission.reason || 'Insufficient host resources to start VM' }
+    }
 
     // Department L2 overlay (07-networking.md §1): if this VM is assigned to a node,
     // realize its department's segment on that node (bridge + VXLAN + WireGuard mesh)
