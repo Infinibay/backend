@@ -1225,7 +1225,7 @@ export class UnattendedWindowsManager extends UnattendedManagerBase {
                 Order: 2,
                 Path: 'reg add "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\OOBE" /v BypassNRO /t REG_DWORD /d 1 /f'
               },
-              ...(this.installLogUrl
+              ...(this.getInstallLogUrl()
                 ? [
                     {
                       $: { 'wcm:action': 'add' },
@@ -1234,8 +1234,8 @@ export class UnattendedWindowsManager extends UnattendedManagerBase {
                         3,
                         'Report specialize phase',
                         'specialize',
-                        'info',
-                        'Windows specialize phase running (drivers, UTC clock, and OOBE prep)'
+                        'Windows specialize phase running (drivers, UTC clock, and OOBE prep)',
+                        'info'
                       )!.CommandLine
                     }
                   ]
