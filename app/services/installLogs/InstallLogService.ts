@@ -241,6 +241,25 @@ export async function appendInstallLog (input: AppendInstallLogInput): Promise<v
         message
       }
     })
+
+    // Auto-transition MachineConfiguration.setupComplete = true when the guest OS
+    // installer reports successful completion / reboot (e.g. Ubuntu Subiquity, Fedora
+    // Kickstart %post, or Windows unattended completion) so the UI switches from
+    // "Provisioning / Installing…" to "Running" immediately.
+    const isTerminalInstallSuccess =
+      level !== 'error' &&
+      (
+        (phase.toLowerCase().includes('subiquity/shutdown/shutdown') && message.includes('SUCCESS')) ||
+        phase.toLowerCase() === 'install_complete' ||
+        phase.toLowerCase() === 'post_install_complete' ||
+        (source === 'guest' && /\binstall(?:ation)?\s+complete(?:d)?\b/i.test(message))
+      )
+    if (isTerminalInstallSuccess) {
+      await prisma.machineConfiguration.updateMany({
+        where: { machineId: input.machineId, setupComplete: { not: true } },
+        data: { setupComplete: true }
+      }).catch(() => {})
+    }
   } catch (error) {
     logger.debug(
       `[installLogs] Failed to persist install log for machine ${input.machineId}: ${error instanceof Error ? error.message : String(error)}`

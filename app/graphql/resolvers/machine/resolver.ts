@@ -349,8 +349,9 @@ export class MachineQueries {
           fallbackSpiceLink: fallbackLink
         })
         await notifyHostDaemonAttach(machine.id, port)
+        const infiniGpuPort = Number.parseInt(process.env.INFINIGPU_TCP_PORT ?? '9443', 10) || 9443
         return {
-          link: `infinigpu://${session.ticket}@${ingressHost}/infinigpu/session/${session.ticket}`,
+          link: `infinigpu://${session.ticket}@${ingressHost}:${infiniGpuPort}/${machine.id}`,
           password,
           protocol: 'infinigpu'
         }
