@@ -321,9 +321,11 @@ NETWORK_HELPER_EOF`,
 
       // Install required packages (must be in late-commands after apt is configured)
       // Desktop ISOs don't include curl/wget, and packages: section may run before apt has repository access
+      // spice-vdagent enables bidirectional host <-> guest clipboard sync over the QEMU vdagent virtio-serial channel
       'curtin in-target -- apt-get update',
-      'curtin in-target -- apt-get install -y curl wget qemu-guest-agent',
+      'curtin in-target -- apt-get install -y curl wget qemu-guest-agent spice-vdagent',
       'curtin in-target -- systemctl enable qemu-guest-agent',
+      'curtin in-target -- systemctl enable spice-vdagent || true',
 
       // Create directory for per-instance scripts
       'mkdir -p /target/var/lib/cloud/scripts/per-instance',

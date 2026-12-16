@@ -294,6 +294,11 @@ def main():
     if not run_command("apt-get update -y"):
         logger.warning("Failed to update package lists, but continuing with installation")
         report_install_log("packages", "apt-get update failed; continuing", level="warn")
+
+    # Ensure spice-vdagent is installed for bidirectional InfiniGPU clipboard sync
+    if run_command("DEBIAN_FRONTEND=noninteractive apt-get install -y spice-vdagent"):
+        run_command("systemctl enable spice-vdagent || true")
+        report_install_log("packages", "Installed spice-vdagent for bidirectional clipboard sync")
     
     # Install applications
     install_applications()
