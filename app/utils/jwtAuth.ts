@@ -1,5 +1,5 @@
 import logger from '@main/logger'
-import { Request } from 'express'
+import { Request, Response } from 'express'
 import { User } from '@prisma/client'
 import jwt from 'jsonwebtoken'
 import prisma from './database'
@@ -38,21 +38,174 @@ export class JWTAuthError extends Error {
   }
 }
 
+export const ACCESS_TOKEN_COOKIE_NAME = 'infinibay_access_token'
+export const REFRESH_TOKEN_COOKIE_NAME = 'infinibay_refresh_token'
+
+const DEFAULT_ACCESS_COOKIE_MAX_AGE_SECONDS = 60 * 60 // 1 hour
+const DEFAULT_REFRESH_COOKIE_MAX_AGE_SECONDS = 30 * 24 * 60 * 60 // 30 days
+
+export interface AuthCookieTokens {
+  accessToken: string
+  refreshToken: string
+  accessTokenMaxAgeSeconds?: number
+  refreshTokenMaxAgeSeconds?: number
+}
+
 /**
- * Extracts and normalizes the Authorization header token
- * Handles Bearer prefix in a case-insensitive manner with proper trimming
+ * Determines whether auth cookies should include the `Secure` attribute.
+ * - Explicit `COOKIE_SECURE=true` / `COOKIE_SECURE=false` always wins.
+ * - Otherwise, enabled in production when the request arrived over HTTPS
+ *   (directly via `req.secure` or behind a TLS-terminating reverse proxy
+ *   setting `X-Forwarded-Proto: https`). Plain HTTP local/LAN dev stays usable.
  */
-function extractToken (req: Request): { token: string | null; hasBearer: boolean } {
+export function shouldUseSecureCookies (req?: Request): boolean {
+  if (process.env.COOKIE_SECURE === 'true') {
+    return true
+  }
+  if (process.env.COOKIE_SECURE === 'false') {
+    return false
+  }
+  if (process.env.NODE_ENV !== 'production') {
+    return false
+  }
+  if (req?.secure) {
+    return true
+  }
+  const forwardedProto = req?.headers?.['x-forwarded-proto']
+  if (typeof forwardedProto === 'string') {
+    const firstProto = forwardedProto.split(',')[0].trim().toLowerCase()
+    if (firstProto === 'https') {
+      return true
+    }
+  }
+  return false
+}
+
+/**
+ * Sets HttpOnly session cookies (`infinibay_access_token` and
+ * `infinibay_refresh_token`) on an Express response. Safe no-op if `res` is
+ * unavailable (e.g. WebSocket or unit-test mock contexts).
+ */
+export function setAuthCookies (
+  res: Response | undefined,
+  tokens: AuthCookieTokens,
+  req?: Request
+): void {
+  if (!res || typeof res.cookie !== 'function') {
+    return
+  }
+
+  const secure = shouldUseSecureCookies(req)
+  const baseOptions = {
+    httpOnly: true,
+    sameSite: 'lax' as const,
+    path: '/',
+    secure
+  }
+
+  const accessMaxAgeSeconds = tokens.accessTokenMaxAgeSeconds ?? DEFAULT_ACCESS_COOKIE_MAX_AGE_SECONDS
+  const refreshMaxAgeSeconds = tokens.refreshTokenMaxAgeSeconds ?? DEFAULT_REFRESH_COOKIE_MAX_AGE_SECONDS
+
+  res.cookie(ACCESS_TOKEN_COOKIE_NAME, tokens.accessToken, {
+    ...baseOptions,
+    maxAge: accessMaxAgeSeconds * 1000
+  })
+
+  res.cookie(REFRESH_TOKEN_COOKIE_NAME, tokens.refreshToken, {
+    ...baseOptions,
+    maxAge: refreshMaxAgeSeconds * 1000
+  })
+}
+
+/**
+ * Clears HttpOnly session cookies (`infinibay_access_token` and
+ * `infinibay_refresh_token`) on logout. Safe no-op if `res` is unavailable.
+ */
+export function clearAuthCookies (
+  res: Response | undefined,
+  req?: Request
+): void {
+  if (!res || typeof res.clearCookie !== 'function') {
+    return
+  }
+
+  const baseOptions = {
+    httpOnly: true,
+    sameSite: 'lax' as const,
+    path: '/',
+    secure: shouldUseSecureCookies(req)
+  }
+
+  res.clearCookie(ACCESS_TOKEN_COOKIE_NAME, baseOptions)
+  res.clearCookie(REFRESH_TOKEN_COOKIE_NAME, baseOptions)
+}
+
+/**
+ * Extracts the HttpOnly refresh token cookie (`infinibay_refresh_token`) from
+ * the incoming HTTP request, if present.
+ */
+export function extractRefreshTokenFromRequest (req?: Request): string | null {
+  return parseCookieValue(req?.headers?.cookie, REFRESH_TOKEN_COOKIE_NAME)
+}
+
+/**
+ * Safely parses a named cookie value from an HTTP Cookie header without
+ * external dependencies. Tolerates whitespace, optional quotes, and
+ * malformed percent-encoding.
+ */
+export function parseCookieValue (cookieHeader: string | undefined, name: string): string | null {
+  if (!cookieHeader || typeof cookieHeader !== 'string') {
+    return null
+  }
+
+  const pairs = cookieHeader.split(';')
+  for (const pair of pairs) {
+    const eqIndex = pair.indexOf('=')
+    if (eqIndex <= 0) continue
+
+    const key = pair.slice(0, eqIndex).trim()
+    if (key !== name) continue
+
+    let value = pair.slice(eqIndex + 1).trim()
+    if (!value) return null
+
+    if (value.length >= 2 && value.startsWith('"') && value.endsWith('"')) {
+      value = value.slice(1, -1)
+    }
+
+    try {
+      const decoded = decodeURIComponent(value).trim()
+      return decoded || null
+    } catch {
+      const trimmed = value.trim()
+      return trimmed || null
+    }
+  }
+
+  return null
+}
+
+/**
+ * Extracts and normalizes the authentication token from the request.
+ * Primary: Authorization header (handles Bearer prefix case-insensitively with trimming).
+ * Fallback: HttpOnly `infinibay_access_token` cookie from `req.headers.cookie`.
+ */
+function extractToken (req: Request): { token: string | null; hasBearer: boolean; source: 'header' | 'cookie' | null } {
   const raw = req.headers.authorization || ''
   const m = raw.match(/^\s*Bearer\s+(.+)$/i)
   const tokenForVerify = (m ? m[1] : raw).trim()
   const hasBearer = !!m
 
-  if (!tokenForVerify) {
-    return { token: null, hasBearer }
+  if (tokenForVerify) {
+    return { token: tokenForVerify, hasBearer, source: 'header' }
   }
 
-  return { token: tokenForVerify, hasBearer }
+  const cookieToken = parseCookieValue(req.headers.cookie, ACCESS_TOKEN_COOKIE_NAME)
+  if (cookieToken) {
+    return { token: cookieToken, hasBearer: false, source: 'cookie' }
+  }
+
+  return { token: null, hasBearer: false, source: null }
 }
 
 /**

@@ -12,6 +12,7 @@ import * as os from 'os'
 // Import admin authentication middleware
 import { parseInstallSources } from '../services/install/installSources'
 import { adminAuthMiddleware } from '../middleware/adminAuth'
+import { buildCorsOptions } from '../config/server'
 
 // Import ISO Service
 import ISOService from '../services/ISOService'
@@ -91,10 +92,10 @@ export async function validateFedoraNetinstallISO (isoPath: string): Promise<{ v
     if (volumeId.toLowerCase().includes('live')) {
       return {
         valid: false,
-        error: 'Este ISO es Fedora Live. Los ISOs Live no soportan instalación automatizada con kickstart. ' +
-               'Por favor descarga Fedora Everything netinstall desde ' +
+        error: 'This ISO is Fedora Live. Live ISOs do not support automated kickstart installation. ' +
+               'Please download Fedora Everything netinstall from ' +
                'https://download.fedoraproject.org/pub/fedora/linux/releases/41/Everything/x86_64/iso/ ' +
-               'o Fedora Server netinstall. El instalador incluirá automáticamente el entorno de escritorio GNOME.'
+               'or Fedora Server netinstall. The installer will automatically include the GNOME desktop environment.'
       }
     }
 
@@ -297,7 +298,7 @@ async function cleanupTempFile (filePath: string | undefined): Promise<void> {
 
 router.post('/',
   cors({
-    origin: process.env.ALLOWED_ORIGINS ? process.env.ALLOWED_ORIGINS.split(',') : 'http://localhost:3000',
+    ...buildCorsOptions(),
     methods: ['POST'],
     allowedHeaders: ['Content-Type', 'Authorization'],
     maxAge: 3600

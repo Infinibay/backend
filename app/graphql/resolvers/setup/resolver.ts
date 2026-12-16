@@ -8,9 +8,10 @@ import {
 } from 'type-graphql'
 import bcrypt from 'bcrypt'
 import { InfinibayContext, requireUser } from '@utils/context'
-import { UserInputError } from '@utils/errors'
+import { ForbiddenError, UserInputError } from '@utils/errors'
 import { invalidateSetupCache } from '@utils/setupState'
 import { LocalNodeRegistrationService } from '@services/node/LocalNodeRegistrationService'
+import { revokeAllForUser } from '@services/auth/RefreshTokenService'
 
 import { DyummyType, SetupStatusType, SetupStepType } from './type'
 
@@ -78,7 +79,8 @@ export class SetupResolver implements SetupResolverInterface {
   async setupStatus (
     @Ctx() ctx: InfinibayContext
   ): Promise<SetupStatusType> {
-    return await buildSetupStatus(ctx.prisma)
+    const isAdmin = ctx.user?.role === 'ADMIN' || ctx.user?.role === 'SUPER_ADMIN'
+    return await buildSetupStatus(ctx.prisma, isAdmin)
   }
 
   /**
@@ -99,7 +101,7 @@ export class SetupResolver implements SetupResolverInterface {
 
     if (settings?.setupCompleted) {
       // Idempotent: already closed.
-      return await buildSetupStatus(ctx.prisma)
+      return await buildSetupStatus(ctx.prisma, true)
     }
 
     if (settings?.devModeAdmin) {
@@ -117,7 +119,7 @@ export class SetupResolver implements SetupResolverInterface {
     // Close the setupMode window immediately (don't wait for the cache TTL).
     invalidateSetupCache()
 
-    return await buildSetupStatus(ctx.prisma)
+    return await buildSetupStatus(ctx.prisma, true)
   }
 
   /**
@@ -135,6 +137,14 @@ export class SetupResolver implements SetupResolverInterface {
   ): Promise<SetupStatusType> {
     const user = requireUser(ctx)
 
+    const settings = await ctx.prisma.appSettings.findUnique({
+      where: { id: APP_SETTINGS_ID },
+      select: { setupCompleted: true, devModeAdmin: true }
+    })
+    if (!(settings?.devModeAdmin === true || !settings?.setupCompleted)) {
+      throw new ForbiddenError('Setup admin password change is disabled after setup has completed.')
+    }
+
     if (!newPassword || newPassword.length < MIN_ADMIN_PASSWORD_LENGTH) {
       throw new UserInputError(`Password must be at least ${MIN_ADMIN_PASSWORD_LENGTH} characters.`)
     }
@@ -145,16 +155,23 @@ export class SetupResolver implements SetupResolverInterface {
     const hashed = await bcrypt.hash(newPassword, parseInt(process.env.BCRYPT_ROUNDS || '10', 10))
 
     await ctx.prisma.$transaction([
-      ctx.prisma.user.update({ where: { id: user.id }, data: { password: hashed } }),
+      ctx.prisma.user.update({
+        where: { id: user.id },
+        data: { password: hashed, tokenInvalidatedAt: new Date() }
+      }),
       ctx.prisma.appSettings.update({ where: { id: APP_SETTINGS_ID }, data: { devModeAdmin: false } })
     ])
+    await revokeAllForUser(ctx.prisma, user.id)
 
-    return await buildSetupStatus(ctx.prisma)
+    return await buildSetupStatus(ctx.prisma, true)
   }
 }
 
 /** Assemble the SetupStatus payload (status + the onboarding step checklist). */
-async function buildSetupStatus (prisma: InfinibayContext['prisma']): Promise<SetupStatusType> {
+async function buildSetupStatus (
+  prisma: InfinibayContext['prisma'],
+  isAdmin = false
+): Promise<SetupStatusType> {
   const settings = await prisma.appSettings.findUnique({
     where: { id: APP_SETTINGS_ID },
     select: { setupCompleted: true, setupPhase: true, devModeAdmin: true }
@@ -163,9 +180,12 @@ async function buildSetupStatus (prisma: InfinibayContext['prisma']): Promise<Se
   const isoCount = await prisma.iSO.count({ where: { isAvailable: true } }).catch(() => 0)
 
   const status = new SetupStatusType()
-  status.completed = settings?.setupCompleted ?? false
+  const completed = settings?.setupCompleted ?? false
+  const rawDevModeAdmin = settings?.devModeAdmin ?? false
+  const exposeDevModeAdmin = !completed || isAdmin
+  status.completed = completed
   status.phase = settings?.setupPhase ?? 'pending'
-  status.devModeAdmin = settings?.devModeAdmin ?? false
+  status.devModeAdmin = exposeDevModeAdmin ? rawDevModeAdmin : false
   status.steps = [
     step('admin_password', 'Set a secure administrator password', !status.devModeAdmin),
     step('permissions', 'Review group permissions', true),

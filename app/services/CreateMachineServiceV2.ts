@@ -44,6 +44,13 @@ import { CloudInitInstaller } from '@services/cloudInitInstaller'
 import { UnattendedWindowsManager } from '@services/unattendedWindowsManager'
 import { resolveOsProfile } from '@services/install/osProfiles'
 import { parseInstallSources } from '@services/install/installSources'
+import {
+  GpuPoolManager,
+  DEFAULT_VM_VRAM_MIN_MB,
+  DEFAULT_VM_VRAM_MAX_MB
+} from '@services/gpu/GpuPoolManager'
+import { notifyHostDaemonAttach } from '@services/console/InfiniGpuSessionManager'
+import { appendInstallLog } from '@services/installLogs/InstallLogService'
 
 const ALLOWED_GPU_VENDORS = [
   'NVIDIA Corporation',
@@ -104,7 +111,11 @@ export class CreateMachineServiceV2 {
     locale: string,
     keyboard: string,
     timezone: string,
-    goldenImageId: string | null = null
+    goldenImageId: string | null = null,
+    gpuMode?: 'none' | 'vfio' | 'shared',
+    gpuRenderNode?: string | null,
+    gpuVramMinMb?: number | null,
+    gpuVramMaxMb?: number | null
   ): Promise<boolean> {
     this.debug.debug(`Creating machine ${machine.name} using infinization`)
 
@@ -114,11 +125,75 @@ export class CreateMachineServiceV2 {
     // backend only persists diskPaths to the DB on success, so rollback must
     // unlink this known path itself.
     const expectedDiskPath = path.join(getInfinizationConfig().diskDir, `${machine.internalName}.qcow2`)
+    let currentPhase = 'init'
 
     try {
+      await appendInstallLog({
+        machineId: machine.id,
+        phase: 'init',
+        level: 'info',
+        source: 'host',
+        message: `Initializing VM creation for "${machine.name}" (os=${machine.os})`
+      })
+
+      // Resolve effective GPU mode (default: 'vfio' if pciBus provided without explicit mode, else 'none')
+      const requestedGpuMode: 'none' | 'vfio' | 'shared' =
+        gpuMode ?? (pciBus ? 'vfio' : 'none')
+
+      let effectiveGpuMode: 'none' | 'vfio' | 'shared' = requestedGpuMode
+      let allocatedRenderNode: string | null = null
+      let persistedGpuVramMinMb: number | null = null
+      let persistedGpuVramMaxMb: number | null = null
+      let effectiveVfioPciBus: string | null = requestedGpuMode === 'vfio' ? pciBus : null
+
       // Validate preconditions
       this.validatePreconditions(machine)
-      this.validateGpuPassthrough(pciBus)
+      currentPhase = 'gpu_allocation'
+      if (requestedGpuMode === 'shared') {
+        const minVramMb = gpuVramMinMb ?? DEFAULT_VM_VRAM_MIN_MB
+        const maxVramMb = gpuVramMaxMb ?? Math.max(minVramMb, DEFAULT_VM_VRAM_MAX_MB)
+        if (!Number.isInteger(minVramMb) || !Number.isInteger(maxVramMb) || minVramMb < 512 || minVramMb > maxVramMb) {
+          throw new Error('Invalid GPU VRAM bounds: require integers with 512 <= gpuVramMinMb <= gpuVramMaxMb')
+        }
+
+        // Shared GPU (InfiniGPU): bypass VFIO-only check and allocate a DRM render node
+        const poolManager = new GpuPoolManager(this.prisma)
+        allocatedRenderNode = await poolManager.allocateRenderNode(gpuRenderNode ?? pciBus, minVramMb)
+        if (!allocatedRenderNode) {
+          this.debug.warn(
+            `No shared GPU slot available for VM ${machine.name} (requested=${gpuRenderNode ?? pciBus ?? 'auto'}, minVram=${minVramMb}MB); falling back cleanly to SPICE`
+          )
+          effectiveGpuMode = 'none'
+          await appendInstallLog({
+            machineId: machine.id,
+            phase: 'gpu_allocation',
+            level: 'warn',
+            source: 'host',
+            message: `No shared GPU slot available (requested=${gpuRenderNode ?? pciBus ?? 'auto'}, minVram=${minVramMb}MB); falling back to SPICE display`
+          })
+        } else {
+          persistedGpuVramMinMb = minVramMb
+          persistedGpuVramMaxMb = maxVramMb
+          await appendInstallLog({
+            machineId: machine.id,
+            phase: 'gpu_allocation',
+            level: 'info',
+            source: 'host',
+            message: `Allocated shared GPU render node ${allocatedRenderNode} (elastic VRAM: min=${minVramMb}MB, max=${maxVramMb}MB)`
+          })
+        }
+      } else {
+        this.validateGpuPassthrough(effectiveVfioPciBus)
+        await appendInstallLog({
+          machineId: machine.id,
+          phase: 'gpu_allocation',
+          level: 'info',
+          source: 'host',
+          message: effectiveVfioPciBus
+            ? `Validated VFIO GPU passthrough for PCI device ${effectiveVfioPciBus}`
+            : 'No GPU passthrough requested (display mode: SPICE)'
+        })
+      }
 
       // Fetch related data
       const template = await this.fetchMachineTemplate(machine)
@@ -135,6 +210,7 @@ export class CreateMachineServiceV2 {
       const executor = await this.dispatcher.executorFor(machine.id)
 
       // Prepare VM configuration
+      currentPhase = 'iso_generation'
       const vmConfig = await this.buildVMConfig(
         machine,
         template,
@@ -145,13 +221,23 @@ export class CreateMachineServiceV2 {
         productKey,
         applications,
         scripts,
-        pciBus,
+        effectiveVfioPciBus,
         locale,
         keyboard,
-        timezone
+        timezone,
+        effectiveGpuMode,
+        allocatedRenderNode
       )
 
       // Create and start VM via infinization (on the owning node)
+      currentPhase = 'qemu_start'
+      await appendInstallLog({
+        machineId: machine.id,
+        phase: 'qemu_start',
+        level: 'info',
+        source: 'qemu',
+        message: `Starting QEMU process (vCPU=${vmConfig.cpuCores}, RAM=${vmConfig.ramGB}GB, display=${vmConfig.displayType}:${vmConfig.displayPort}, bridge=${vmConfig.bridge})`
+      })
       this.debug.debug('Creating VM via infinization')
       const result = await executor.createVM(vmConfig)
 
@@ -176,7 +262,11 @@ export class CreateMachineServiceV2 {
           qmpSocketPath: result.qmpSocketPath,
           qemuPid: result.pid,
           tapDeviceName: result.tapDevice,
-          assignedGpuBus: pciBus,
+          assignedGpuBus: effectiveVfioPciBus,
+          gpuMode: effectiveGpuMode,
+          gpuRenderNode: allocatedRenderNode,
+          gpuVramMinMb: persistedGpuVramMinMb,
+          gpuVramMaxMb: persistedGpuVramMaxMb,
           diskPaths: result.diskPaths,
           bridge: vmConfig.bridge,
           infiniServiceSocketPath: vmConfig.infiniServiceSocketPath,
@@ -184,6 +274,19 @@ export class CreateMachineServiceV2 {
           // can fail a hung unattended install past getInstallationTimeout(os).
           installStartedAt: new Date()
         }
+      })
+
+      if (vmConfig.displayType === 'infinigpu' && result.displayPort > 0) {
+        await notifyHostDaemonAttach(machine.id, result.displayPort)
+      }
+
+      currentPhase = 'ready'
+      await appendInstallLog({
+        machineId: machine.id,
+        phase: 'ready',
+        level: 'info',
+        source: 'host',
+        message: `VM "${machine.name}" started (PID=${result.pid ?? 'n/a'}, TAP=${result.tapDevice ?? 'n/a'}, display=${vmConfig.displayType}:${result.displayPort}) — waiting for guest OS installation and InfiniService handshake`
       })
 
       // Machine.status will transition 'off' → 'starting' → 'running' via
@@ -195,13 +298,26 @@ export class CreateMachineServiceV2 {
 
       return true
     } catch (error: any) {
-      this.debug.error(`Error creating machine: ${error.message}`)
-      this.debug.error(error.stack)
+      const errorMsg = error?.message ?? String(error)
+      this.debug.error(`Error creating machine: ${errorMsg}`)
+      this.debug.error(error?.stack)
+
+      const isQemuError =
+        currentPhase === 'qemu_start' ||
+        /qemu|qmp|exited during startup|vfio|kvm|spice|egl/i.test(errorMsg)
+
+      await appendInstallLog({
+        machineId: machine.id,
+        phase: currentPhase,
+        level: 'error',
+        source: isQemuError ? 'qemu' : 'host',
+        message: errorMsg
+      })
 
       // Rollback
       await this.rollback(machine, expectedDiskPath)
 
-      throw new Error(`Error creating machine: ${error.message}`)
+      throw new Error(`Error creating machine: ${errorMsg}`)
     }
   }
 
@@ -369,7 +485,9 @@ export class CreateMachineServiceV2 {
     pciBus: string | null,
     locale: string,
     keyboard: string,
-    timezone: string
+    timezone: string,
+    gpuMode: 'none' | 'vfio' | 'shared' = 'none',
+    gpuRenderNode: string | null = null
   ): Promise<VMCreateConfig> {
     // Get hardware specs (template takes precedence)
     const ramGB = template ? template.ram : machine.ramGB
@@ -409,6 +527,13 @@ export class CreateMachineServiceV2 {
 
     // Find available SPICE port
     const displayPort = await this.findAvailablePort(5900)
+    await appendInstallLog({
+      machineId: machine.id,
+      phase: 'network_setup',
+      level: 'info',
+      source: 'host',
+      message: `Department network bridge "${bridge}" ready (displayPort=${displayPort})`
+    })
 
     // Build disk configuration. With a golden image, disk0 is a thin
     // qcow2 clone that inherits its virtual size from the backing file;
@@ -421,6 +546,15 @@ export class CreateMachineServiceV2 {
         backingFile: goldenImage?.baseDiskPath
       }
     ]
+    await appendInstallLog({
+      machineId: machine.id,
+      phase: 'disk_creation',
+      level: 'info',
+      source: 'host',
+      message: useLinkedClone
+        ? `Configuring linked-clone qcow2 disk backed by ${goldenImage!.baseDiskPath}`
+        : `Configuring ${diskSizeGB}GB qcow2 virtual disk`
+    })
 
     // ISO + unattended pipeline — skipped when linked-clone fast path is
     // active (the OS is already inside the base disk).
@@ -431,6 +565,13 @@ export class CreateMachineServiceV2 {
       this.debug.info(
         `Linked-clone fast path: backing=${goldenImage!.baseDiskPath} (golden image ${goldenImage!.id})`
       )
+      await appendInstallLog({
+        machineId: machine.id,
+        phase: 'iso_generation',
+        level: 'info',
+        source: 'host',
+        message: `Linked-clone fast path active (golden image ${goldenImage!.id}); skipping unattended ISO generation`
+      })
     } else {
       // Get base ISO path for OS installation
       const baseIsoPath = await this.getOSIsoPath(effectiveOs)
@@ -465,10 +606,24 @@ export class CreateMachineServiceV2 {
 
       if (unattendedManager && baseIsoPath) {
         this.debug.debug(`Generating unattended ISO for ${effectiveOs}`)
+        await appendInstallLog({
+          machineId: machine.id,
+          phase: 'iso_generation',
+          level: 'info',
+          source: 'host',
+          message: `Generating unattended installation ISO for ${effectiveOs} from ${path.basename(baseIsoPath)}`
+        })
         unattendedManager.isoPath = baseIsoPath
         try {
           isoPath = await unattendedManager.generateNewImage()
           this.debug.debug(`Generated unattended ISO: ${isoPath}`)
+          await appendInstallLog({
+            machineId: machine.id,
+            phase: 'iso_generation',
+            level: 'info',
+            source: 'host',
+            message: `Unattended ISO generated: ${path.basename(isoPath)}`
+          })
           // Only a freshly-generated temp ISO (distinct from the base) should be
           // deleted on rollback; the base ISO is shared and must be preserved.
           if (isoPath && isoPath !== baseIsoPath) {
@@ -485,6 +640,13 @@ export class CreateMachineServiceV2 {
           // base ISO can opt in with INFINIBAY_ALLOW_UNATTENDED_FALLBACK=1.
           if (process.env.INFINIBAY_ALLOW_UNATTENDED_FALLBACK === '1') {
             this.debug.warn(`Unattended ISO generation failed (${reason}); INFINIBAY_ALLOW_UNATTENDED_FALLBACK=1 → booting the base ISO for a MANUAL install`)
+            await appendInstallLog({
+              machineId: machine.id,
+              phase: 'iso_generation',
+              level: 'warn',
+              source: 'host',
+              message: `Unattended ISO generation failed (${reason}); falling back to base ISO for manual install`
+            })
             isoPath = baseIsoPath
           } else {
             throw new Error(
@@ -524,7 +686,7 @@ export class CreateMachineServiceV2 {
       ramGB,
       disks,
       bridge,
-      displayType: 'spice',
+      displayType: gpuMode === 'shared' && gpuRenderNode ? 'infinigpu' : 'spice',
       displayPort,
       // Delivered to QEMU over QMP set_password by infinization (never on the
       // cmdline); supplied so the console is authenticated.
@@ -548,6 +710,8 @@ export class CreateMachineServiceV2 {
       disableSandbox: process.env.INFINIZATION_DISABLE_SANDBOX === '1' ? true : undefined,
 
       // Optional hardware configuration
+      gpuMode,
+      gpuRenderNode: gpuRenderNode ?? undefined,
       gpuPciAddress: pciBus ?? undefined,
 
       // Force single-queue networking until TapDeviceManager supports multi-queue

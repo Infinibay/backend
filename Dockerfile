@@ -5,8 +5,8 @@
 #                 runs the hot-reload entrypoint. This is what `lxd` builds today.
 #                   build.context = this repo, target = dev   (see ../lxd)
 #
-#   target: prod  Compiled image (mirrors the LXD production run: tsc build →
-#                 node dist/index.js via module-alias). Because the backend
+#   target: prod  Compiled image (mirrors the LXD production run: tsc + tsc-alias
+#                 build → node dist/index.js). Because the backend
 #                 depends on @infinibay/infinization through "file:../infinization",
 #                 the prod target must be built from the MONOREPO ROOT so the
 #                 sibling is in the build context:
@@ -15,17 +15,18 @@
 # The compose wiring, entrypoints, env and KVM override live in the lxd repo —
 # this Dockerfile only defines how to BUILD the backend image.
 
-# ── base: Debian + Node 20 + the host hypervisor toolchain ───────────────────
-# node:20-bookworm (Debian, non-slim) already ships build-essential / python3 /
+# ── base: Debian + Node 22 + the host hypervisor toolchain ───────────────────
+# node:22-trixie (Debian, non-slim) already ships build-essential / python3 /
 # git, needed to compile the native addons (bcrypt, ref-napi, ssh2). The qemu /
 # nftables / swtpm tools are inert on macOS (no /dev/kvm) but let the SAME image
 # run the full VM path on a Linux KVM host.
-FROM docker.io/library/node:20-bookworm AS base
+FROM docker.io/library/node:22-trixie AS base
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      qemu-system-x86 qemu-utils nftables iproute2 wireguard-tools dnsmasq \
+      qemu-system-x86 qemu-system-gui qemu-system-modules-opengl qemu-system-modules-spice libvirglrenderer1 libegl1 libgles2 ovmf \
+      qemu-utils nftables iproute2 wireguard-tools dnsmasq kmod \
       swtpm swtpm-tools ethtool numactl genisoimage xorriso procps \
-      p7zip-full \
+      7zip \
       postgresql-client curl ca-certificates bash \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /workspace/backend
@@ -55,4 +56,4 @@ ENV PORT=4000
 EXPOSE 4000
 # Migrations + seed are an operational step (run `npx prisma migrate deploy`
 # against a reachable DB before/at deploy), not baked into the image.
-CMD ["node", "dist/index.js"]
+CMD ["npm", "run", "start:prod"]

@@ -332,6 +332,18 @@ export class CreateMachineInputType {
     @Field(() => String, { nullable: true })
       pciBus: string | null = null
 
+    @Field(() => String, { nullable: true, description: "GPU attachment mode: 'none' | 'vfio' | 'shared'" })
+      gpuMode?: string | null
+
+    @Field(() => String, { nullable: true, description: "Preferred DRM render node for shared GPU mode (e.g. '/dev/dri/renderD128')" })
+      gpuRenderNode?: string | null
+
+    @Field(() => Int, { nullable: true, description: 'Minimum guaranteed VRAM in MB for shared GPU mode (default: 2048)' })
+      gpuVramMinMb?: number
+
+    @Field(() => Int, { nullable: true, description: 'Maximum burst VRAM in MB for shared GPU mode (default: 8192)' })
+      gpuVramMaxMb?: number
+
     @Field(() => [MachineApplicationInputType], { defaultValue: [] })
       applications!: MachineApplicationInputType[]
 

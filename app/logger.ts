@@ -18,6 +18,8 @@ const logger = createLogger({
     }),
     new transports.File({
       filename: 'combined.log',
+      maxsize: 10 * 1024 * 1024,
+      maxFiles: 5,
       format: combine(
         timestamp({ format: 'MMM-DD-YYYY HH:mm:ss' }),
         logFormat

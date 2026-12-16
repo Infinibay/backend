@@ -115,6 +115,14 @@ router.get('/image/:filename', async (req, res) => {
 
     // Stream the file
     const fileStream = require('fs').createReadStream(filePath)
+    fileStream.on('error', (streamError: Error) => {
+      logger.error('Error streaming wallpaper image:', streamError)
+      if (!res.headersSent) {
+        res.status(500).json({ error: 'Failed to serve wallpaper' })
+      } else {
+        res.destroy()
+      }
+    })
     fileStream.pipe(res)
   } catch (error) {
     logger.error('Error serving wallpaper image:', error)

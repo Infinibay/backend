@@ -133,22 +133,33 @@ function resolveTlsOptions (p: { tlsCa?: string | null, tlsInsecureSkipVerify?: 
 function isPrivateAddress (address: string, family: number): boolean {
   if (family === 6) {
     const lower = address.toLowerCase()
-    if (lower === '::1') return true
+    // Loopback (::1) and unspecified (::, 0:0:0:0:0:0:0:0)
+    if (lower === '::1' || lower === '::' || /^0(:0){7}$/.test(lower)) return true
     // fc00::/7 (unique local) covers fc.. and fd.. prefixes
     if (lower.startsWith('fc') || lower.startsWith('fd')) return true
     // link-local fe80::/10
     if (lower.startsWith('fe8') || lower.startsWith('fe9') || lower.startsWith('fea') || lower.startsWith('feb')) return true
-    // IPv4-mapped IPv6 (::ffff:a.b.c.d) — re-check the embedded v4 address
-    const mapped = lower.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/)
-    if (mapped) return isPrivateAddress(mapped[1], 4)
+    // IPv4-mapped IPv6 in dotted-quad form (::ffff:a.b.c.d) — re-check the embedded v4 address
+    const mappedDotted = lower.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/)
+    if (mappedDotted) return isPrivateAddress(mappedDotted[1], 4)
+    // IPv4-mapped IPv6 in hex form (e.g., ::ffff:7f00:1 or ::ffff:7f00:0001)
+    const mappedHex = lower.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/)
+    if (mappedHex) {
+      const hi = parseInt(mappedHex[1], 16)
+      const lo = parseInt(mappedHex[2], 16)
+      const v4 = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`
+      return isPrivateAddress(v4, 4)
+    }
     return false
   }
 
   const octets = address.split('.').map(part => parseInt(part, 10))
   if (octets.length !== 4 || octets.some(part => Number.isNaN(part))) return false
   const [a, b] = octets
+  if (a === 0) return true // 0.0.0.0/8 ("this host on this network")
   if (a === 127) return true // 127.0.0.0/8 loopback
   if (a === 10) return true // 10.0.0.0/8
+  if (a === 100 && b >= 64 && b <= 127) return true // 100.64.0.0/10 carrier-grade NAT (RFC 6598)
   if (a === 172 && b >= 16 && b <= 31) return true // 172.16.0.0/12
   if (a === 192 && b === 168) return true // 192.168.0.0/16
   if (a === 169 && b === 254) return true // 169.254.0.0/16 link-local

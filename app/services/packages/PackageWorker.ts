@@ -126,6 +126,10 @@ export class PackageWorker extends EventEmitter {
    * Start periodic health check timer
    */
   private startHealthCheckTimer(): void {
+    if (this.healthCheckTimer) {
+      clearInterval(this.healthCheckTimer)
+      this.healthCheckTimer = null
+    }
     this.healthCheckTimer = setInterval(async () => {
       try {
         const healthy = await this.health()
@@ -142,6 +146,7 @@ export class PackageWorker extends EventEmitter {
         this.healthCheckFailures++
       }
     }, 30000)
+    this.healthCheckTimer.unref()
   }
 
   /**

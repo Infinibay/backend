@@ -3,7 +3,9 @@ import subprocess
 import time
 import sys
 import os
+import json
 import logging
+import urllib.request
 
 # Configure logging
 LOG_FILE = "/var/log/post_install.log"
@@ -16,6 +18,31 @@ logging.basicConfig(
     ]
 )
 logger = logging.getLogger('post_install')
+
+INSTALL_LOG_URL = "<%= it.installLogUrl || '' %>"
+
+def report_install_log(phase, message, level="info", source="ubuntu"):
+    """Best-effort non-blocking POST to the backend install log endpoint."""
+    if not INSTALL_LOG_URL:
+        return
+    try:
+        payload = json.dumps({
+            "phase": phase,
+            "level": level,
+            "source": source,
+            "message": str(message)
+        }).encode("utf-8")
+        req = urllib.request.Request(
+            INSTALL_LOG_URL,
+            data=payload,
+            headers={"Content-Type": "application/json"},
+            method="POST"
+        )
+        with urllib.request.urlopen(req, timeout=3):
+            pass
+    except Exception:
+        # Never block or fail unattended installation on log reporting errors
+        pass
 
 def run_command(command):
     """Run a shell command and return its success status"""
@@ -176,44 +203,56 @@ def install_applications():
         return True
     
     logger.info(f"Installing {app_count} application(s)")
+    report_install_log("apps", f"Installing {app_count} configured application(s)")
     success_count = 0
     
     <% if (it.appScripts.length > 0) { %>
     <% it.appScripts.forEach(function(app, index) { %>
     # Install <%= app.name %> (<%= index + 1 %>/<%= it.appScripts.length %>)
     logger.info(f"Installing <%= app.name %> (<%= index + 1 %>/<%= it.appScripts.length %>)...")
+    report_install_log("apps", "Installing <%= app.name %> (<%= index + 1 %>/<%= it.appScripts.length %>)")
     script_path = "/var/lib/cloud/scripts/per-instance/app_install_<%= app.scriptName %>.sh"
     if os.path.exists(script_path):
         if run_command(f"bash {script_path}"):
             success_count += 1
             logger.info(f"Successfully installed <%= app.name %>")
+            report_install_log("apps", "Successfully installed <%= app.name %>")
         else:
             logger.warning(f"Installation of <%= app.name %> may have failed")
+            report_install_log("apps", "Installation of <%= app.name %> failed", level="warn")
     else:
         logger.error(f"Installation script for <%= app.name %> not found at {script_path}")
+        report_install_log("apps", f"Installation script for <%= app.name %> not found at {script_path}", level="error")
     
     <% }) %> # End of forEach
     <% } %> # En of If
     logger.info(f"Completed installation of {success_count}/{app_count} applications")
+    report_install_log("apps", f"Completed installation of {success_count}/{app_count} applications")
     return True
 
 def main():
     """Main installation process"""
     logger.info("Starting application installation process...")
+    report_install_log("post_install", "Ubuntu post-install script started")
     
     # Check for network connectivity
     if not check_network():
+        report_install_log("network", "Network connectivity validation failed in post-install", level="error")
         return 1
+    report_install_log("network", "Network connectivity validated")
     
     # Update package lists
     logger.info("Updating package lists...")
+    report_install_log("packages", "Updating apt package lists")
     if not run_command("apt-get update -y"):
         logger.warning("Failed to update package lists, but continuing with installation")
+        report_install_log("packages", "apt-get update failed; continuing", level="warn")
     
     # Install applications
     install_applications()
     
     logger.info("Application installation process completed")
+    report_install_log("complete", "Ubuntu post-install completed")
     return 0
 
 if __name__ == "__main__":

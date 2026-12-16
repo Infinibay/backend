@@ -1,4 +1,4 @@
-import { ObjectType, Field, Float } from 'type-graphql'
+import { ObjectType, Field, Float, Int } from 'type-graphql'
 
 @ObjectType()
 export class GPU {
@@ -22,6 +22,82 @@ export class GPU {
   // Human-readable reason when passthroughReady=false (e.g. "Bound to nvidia, not vfio-pci").
   @Field(() => String, { nullable: true })
     passthroughBlockedReason?: string | null
+
+  // InfiniGPU shared-GPU metadata & live telemetry
+  @Field(() => String, { nullable: true })
+    renderNode?: string | null
+
+  @Field(() => Boolean, { nullable: true })
+    sharedReady?: boolean | null
+
+  @Field(() => Float, { nullable: true })
+    vramTotalMb?: number | null
+
+  @Field(() => Float, { nullable: true })
+    vramUsedMb?: number | null
+
+  @Field(() => Float, { nullable: true })
+    vramUsableMb?: number | null
+
+  @Field(() => Float, { nullable: true })
+    vramReservedMinMb?: number | null
+
+  @Field(() => Float, { nullable: true })
+    vramAllocatedCurrentMb?: number | null
+
+  @Field(() => Float, { nullable: true })
+    vramBurstFreeMb?: number | null
+
+  @Field(() => Float, { nullable: true })
+    utilizationPercent?: number | null
+
+  @Field(() => Int, { nullable: true })
+    activeVmCount?: number | null
+
+  @Field(() => Int, { nullable: true })
+    maxSharedVms?: number | null
+}
+
+@ObjectType()
+export class GpuPoolTelemetry {
+  @Field(() => Boolean)
+    enabled: boolean = false
+
+  @Field(() => String)
+    driDir: string = '/dev/dri'
+
+  @Field(() => Int)
+    maxVmsPerGpu: number = 4
+
+  @Field(() => Int)
+    totalGpus: number = 0
+
+  @Field(() => Int)
+    sharedReadyGpus: number = 0
+
+  @Field(() => Float)
+    totalVramMb: number = 0
+
+  @Field(() => Float)
+    usedVramMb: number = 0
+
+  @Field(() => Float)
+    totalUsableVramMb: number = 0
+
+  @Field(() => Float)
+    totalReservedMinVramMb: number = 0
+
+  @Field(() => Float)
+    totalBurstFreeVramMb: number = 0
+
+  @Field(() => Int)
+    totalActiveVms: number = 0
+
+  @Field(() => Int)
+    totalCapacityVms: number = 0
+
+  @Field(() => [GPU])
+    gpus: GPU[] = []
 }
 
 @ObjectType()

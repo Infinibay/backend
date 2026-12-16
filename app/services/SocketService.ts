@@ -24,7 +24,7 @@ export interface AuthenticatedSocket {
 export class SocketService {
   private io: SocketIOServer | null = null
   private prisma: PrismaClient
-  private connectedUsers: Map<string, AuthenticatedSocket> = new Map()
+  private connectedUsers: Map<string, Set<string>> = new Map()
 
   constructor (prisma: PrismaClient) {
     this.prisma = prisma
@@ -66,21 +66,41 @@ export class SocketService {
     this.io?.use(async (socket: any, next) => {
       logger.info('🔐 Socket.io authentication attempt from:', socket.handshake.address)
       try {
-        const token = socket.handshake.auth.token || socket.handshake.headers.authorization
+        const rawToken = socket.handshake.auth?.token || socket.handshake.headers?.authorization
 
-        if (!token) {
+        if (!rawToken || typeof rawToken !== 'string') {
           logger.info('🔐 No token provided in Socket.io handshake')
+          return next(new Error('Authentication token required'))
+        }
+
+        const bearerMatch = rawToken.match(/^\s*Bearer\s+(.+)$/i)
+        const token = (bearerMatch ? bearerMatch[1] : rawToken).trim()
+        if (!token) {
+          logger.info('🔐 Empty token provided in Socket.io handshake')
           return next(new Error('Authentication token required'))
         }
 
         // Verify JWT token (throws in production if TOKENKEY missing)
         const decoded = jwt.verify(token, getJWTSecret()) as jwt.JwtPayload
 
-        if (!decoded.userId) {
+        if (!decoded || typeof decoded !== 'object' || !decoded.userId || typeof decoded.userId !== 'string') {
           return next(new Error('Invalid token payload'))
         }
 
-        // Fetch user from database
+        const tokenRole = decoded.userRole || decoded.role
+        if (!tokenRole || typeof tokenRole !== 'string') {
+          return next(new Error('Invalid token payload: missing role'))
+        }
+
+        if (!decoded.exp || typeof decoded.exp !== 'number') {
+          return next(new Error('Invalid token payload: missing expiration'))
+        }
+
+        if (Date.now() >= decoded.exp * 1000) {
+          return next(new Error('Token has expired'))
+        }
+
+        // Fetch user from database with security-relevant fields matching jwtAuth.ts
         const user = await this.prisma.user.findUnique({
           where: { id: decoded.userId },
           select: {
@@ -88,7 +108,10 @@ export class SocketService {
             email: true,
             firstName: true,
             lastName: true,
-            role: true
+            role: true,
+            deleted: true,
+            tokenInvalidatedAt: true,
+            identityProviderId: true
           }
         })
 
@@ -96,15 +119,43 @@ export class SocketService {
           return next(new Error('User not found'))
         }
 
+        if (user.deleted) {
+          return next(new Error('User account is deleted'))
+        }
+
+        if (tokenRole !== user.role) {
+          return next(new Error('Token role does not match user role'))
+        }
+
+        if (user.tokenInvalidatedAt && decoded.iat && (decoded.iat * 1000) < user.tokenInvalidatedAt.getTime()) {
+          return next(new Error('Token has been revoked'))
+        }
+
+        if (user.identityProviderId) {
+          const provider = await this.prisma.identityProvider.findUnique({
+            where: { id: user.identityProviderId },
+            select: { id: true, enabled: true }
+          })
+          if (!provider || provider.enabled === false) {
+            return next(new Error('Identity provider is disabled'))
+          }
+        }
+
         // Generate a namespace for this user session
         // Since namespace field doesn't exist in the database, we generate it per session
         const userNamespace = this.generateUserNamespace(user.id)
 
-        // Attach user info to socket
+        // Attach user info to socket (excluding internal validation fields)
         socket.userId = user.id
         socket.userRole = user.role
         socket.userNamespace = userNamespace
-        socket.user = user
+        socket.user = {
+          id: user.id,
+          email: user.email,
+          firstName: user.firstName,
+          lastName: user.lastName,
+          role: user.role
+        }
 
         next()
       } catch (error) {
@@ -121,8 +172,13 @@ export class SocketService {
 
       logger.info(`🔌 User connected: ${authSocket.user.email} (${authSocket.id})`)
 
-      // Store connected user
-      this.connectedUsers.set(authSocket.userId, authSocket)
+      // Track socket ID per user (supports multiple open tabs without clobbering)
+      let userSockets = this.connectedUsers.get(authSocket.userId)
+      if (!userSockets) {
+        userSockets = new Set<string>()
+        this.connectedUsers.set(authSocket.userId, userSockets)
+      }
+      userSockets.add(authSocket.id)
 
       // Join user to their personal namespace room
       socket.join(authSocket.userNamespace)
@@ -135,7 +191,13 @@ export class SocketService {
       // Handle disconnection
       socket.on('disconnect', (reason: string) => {
         logger.info(`🔌 User disconnected: ${authSocket.user.email} (${reason})`)
-        this.connectedUsers.delete(authSocket.userId)
+        const sockets = this.connectedUsers.get(authSocket.userId)
+        if (sockets) {
+          sockets.delete(authSocket.id)
+          if (sockets.size === 0) {
+            this.connectedUsers.delete(authSocket.userId)
+          }
+        }
       })
 
       // Send welcome message with namespace info
@@ -181,9 +243,9 @@ export class SocketService {
 
   // Send event to specific user by userId
   sendToUser (userId: string, resource: string, action: string, payload: any): void {
-    const connectedUser = this.connectedUsers.get(userId)
-    if (connectedUser) {
-      this.sendToUserNamespace(connectedUser.userNamespace, resource, action, payload)
+    const userSockets = this.connectedUsers.get(userId)
+    if (userSockets && userSockets.size > 0) {
+      this.sendToUserNamespace(this.generateUserNamespace(userId), resource, action, payload)
     }
   }
 

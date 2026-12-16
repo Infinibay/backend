@@ -4,10 +4,10 @@ import { InfinibayContext } from '@utils/context'
 import { getPackageManager } from '@services/packages/PackageManager'
 import { PackageType, PackageCheckerType, PackageStatusType } from '../../types/PluginPackageTypes'
 import { Can } from '@main/permissions'
-import * as fs from 'fs'
+import * as fs from 'fs/promises'
 import * as path from 'path'
 
-const EXTERNAL_PACKAGES_DIR = '/var/infinibay/packages'
+const EXTERNAL_PACKAGES_DIR = process.env.INFINIBAY_PACKAGES_DIR || '/var/infinibay/packages'
 
 @Resolver()
 export class PluginPackageResolver {
@@ -196,14 +196,23 @@ export class PluginPackageResolver {
       throw new Error('Cannot uninstall built-in packages')
     }
 
+    // Verify target path stays strictly confined within EXTERNAL_PACKAGES_DIR
+    const baseDir = path.resolve(EXTERNAL_PACKAGES_DIR)
+    const packagePath = path.resolve(baseDir, name)
+    if (!packagePath.startsWith(baseDir + path.sep)) {
+      throw new Error(`Invalid package path for package: ${name}`)
+    }
+
     // Delete from database (cascade will delete checkers)
     await ctx.prisma.package.delete({ where: { name } })
 
-    // Delete package files
-    const packagePath = path.join(EXTERNAL_PACKAGES_DIR, name)
-    if (fs.existsSync(packagePath)) {
-      fs.rmSync(packagePath, { recursive: true })
+    // Delete package files asynchronously
+    try {
+      await fs.access(packagePath)
+      await fs.rm(packagePath, { recursive: true, force: true })
       logger.debug('Deleted package directory: %s', packagePath)
+    } catch {
+      // Directory already absent — nothing to remove
     }
 
     return true

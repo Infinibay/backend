@@ -1,5 +1,5 @@
 import logger from '@main/logger'
-import { Prisma } from '@prisma/client'
+import { Prisma, User } from '@prisma/client'
 import bcrypt from 'bcrypt'
 import jwt from 'jsonwebtoken'
 import {
@@ -9,17 +9,23 @@ import {
   Query,
   Resolver
 } from 'type-graphql'
-import { UserInputError, AuthenticationError } from '@utils/errors'
+import { UserInputError, AuthenticationError, ForbiddenError } from '@utils/errors'
 import { UserType, LoginResponse, RefreshAuthResponse, UserOrderByInputType, CreateUserInputType, UpdateUserInputType, UserRole } from './type'
 import { PaginationInputType, MAX_TAKE } from '@utils/pagination'
 import { InfinibayContext } from '@utils/context'
 import { getEventManager } from '../../../services/EventManager'
-import { Can } from '@main/permissions'
+import { Can, PermissionService, presetGrants, Scope } from '@main/permissions'
 import { IdentityProviderService } from '../../../services/identity/IdentityProviderService'
-import { getJWTSecret } from '@utils/jwtAuth'
+import {
+  clearAuthCookies,
+  extractRefreshTokenFromRequest,
+  getJWTSecret,
+  setAuthCookies
+} from '@utils/jwtAuth'
 import { checkLoginAllowed, recordLoginFailure, recordLoginSuccess } from '@utils/loginRateLimiter'
 import {
   ACCESS_TOKEN_TTL_SECONDS,
+  REFRESH_TOKEN_TTL_DAYS,
   issueRefreshToken,
   rotateRefreshToken,
   revokeAllForUser
@@ -28,6 +34,56 @@ import {
 // Constant bcrypt hash used to perform a dummy comparison for unknown users so
 // login timing does not reveal whether an account exists (user-enumeration fix).
 const DUMMY_PASSWORD_HASH = '$2b$10$CwTycUXWue0Thq9StjUM0uJ8DiZ8oP0K1g5sQ9qXp3Z5Z5Z5Z5Z5'
+const MIN_PASSWORD_LENGTH = 8
+
+type UserRecord = Pick<User, 'id' | 'email' | 'firstName' | 'lastName' | 'role' | 'createdAt'> & {
+  roleId?: string | null
+  avatar?: string | null
+}
+
+function toUserType (user: UserRecord, namespace?: string): UserType {
+  return {
+    id: user.id,
+    email: user.email,
+    firstName: user.firstName,
+    lastName: user.lastName,
+    role: user.role,
+    roleId: user.roleId ?? undefined,
+    avatar: user.avatar ?? undefined,
+    createdAt: user.createdAt,
+    ...(namespace !== undefined ? { namespace } : {})
+  }
+}
+
+async function assertCanAssignUserRole (context: InfinibayContext, targetRole: UserRole): Promise<void> {
+  if (targetRole === UserRole.SUPER_ADMIN && context.user?.role !== 'SUPER_ADMIN') {
+    throw new ForbiddenError('Only SUPER_ADMIN users can assign SUPER_ADMIN role.')
+  }
+  if (targetRole === UserRole.ADMIN || targetRole === UserRole.SUPER_ADMIN) {
+    const actor = context.user
+    if (!actor) {
+      throw new ForbiddenError('Authentication required to assign administrative roles.')
+    }
+    const svc = context.permissions ?? new PermissionService(context.prisma)
+    const actorGrants = context.permissionGrants
+      ? await context.permissionGrants()
+      : await svc.effectiveGrants(actor.id)
+
+    const targetRoleRecord = await context.prisma.role.findUnique({
+      where: { key: targetRole },
+      include: { permissions: { select: { permission: true, scope: true } } }
+    })
+    const targetGrants = targetRoleRecord?.permissions ?? presetGrants(targetRole)
+
+    if (actorGrants.size > 0) {
+      for (const g of targetGrants) {
+        await svc.assertCanGrant(actor.id, g.permission, g.scope as Scope, actorGrants)
+      }
+    } else if (actor.role !== 'ADMIN' && actor.role !== 'SUPER_ADMIN') {
+      throw new ForbiddenError('You do not have permission to assign administrative roles.')
+    }
+  }
+}
 
 export interface UserResolverInterface {
   currentUser(context: InfinibayContext): Promise<UserType | null>;
@@ -38,7 +94,7 @@ export interface UserResolverInterface {
     context: InfinibayContext
   ): Promise<UserType[]>;
   login(email: string, password: string, context: InfinibayContext): Promise<LoginResponse | null>;
-  refreshToken(refreshToken: string, context: InfinibayContext): Promise<RefreshAuthResponse>;
+  refreshToken(refreshToken: string | null | undefined, context: InfinibayContext): Promise<RefreshAuthResponse>;
   logout(context: InfinibayContext): Promise<boolean>;
   createUser(
     input: CreateUserInputType,
@@ -64,13 +120,10 @@ export class UserResolver implements UserResolverInterface {
     }
 
     // Generate namespace for the user (same format as SocketService)
-    const namespace = `user_${context.user.id.substring(0, 8)}`
+    const namespace = `user_${context.user.id}`
 
     // Return the user with namespace
-    return {
-      ...context.user,
-      namespace
-    } as unknown as UserType
+    return toUserType(context.user, namespace)
   }
 
   /*
@@ -92,7 +145,7 @@ export class UserResolver implements UserResolverInterface {
     if (!user || user.deleted) {
       return null
     }
-    return user as unknown as UserType
+    return toUserType(user)
   }
 
   /*
@@ -125,7 +178,7 @@ export class UserResolver implements UserResolverInterface {
     }
     // Cap the page size so `take: 2e9` can't drive an unbounded user fetch (DoS).
     const take = Math.min(rawTake, MAX_TAKE)
-    let order: Record<string, string> = {}
+    let order: Prisma.UserOrderByWithRelationInput = {}
     if (orderBy && orderBy.fieldName && orderBy.direction) {
       order = {
         [orderBy.fieldName]: orderBy.direction
@@ -148,7 +201,7 @@ export class UserResolver implements UserResolverInterface {
         createdAt: true
       }
     })
-    return (users || []) as unknown as UserType[]
+    return (users || []).map(u => toUserType(u))
   }
 
   // Login mutation, requires email and password, returns { user, token, refreshToken, expiresIn }
@@ -212,8 +265,20 @@ export class UserResolver implements UserResolverInterface {
     // Issue a refresh token for obtaining future access tokens without re-login.
     const refresh = await issueRefreshToken(prisma, user.id)
 
+    // Set HttpOnly session cookies for browser clients alongside JSON payload.
+    setAuthCookies(
+      context.res,
+      {
+        accessToken: token,
+        refreshToken: refresh.token,
+        accessTokenMaxAgeSeconds: ACCESS_TOKEN_TTL_SECONDS,
+        refreshTokenMaxAgeSeconds: REFRESH_TOKEN_TTL_DAYS * 24 * 60 * 60
+      },
+      context.req
+    )
+
     return {
-      user: user as unknown as UserType,
+      user: toUserType(user),
       token,
       refreshToken: refresh.token,
       expiresIn: ACCESS_TOKEN_TTL_SECONDS
@@ -222,16 +287,26 @@ export class UserResolver implements UserResolverInterface {
 
   // refreshToken mutation: exchange a valid refresh token for a fresh access token.
   // Public (no @Can), like login — the refresh token itself is the credential.
+  // Accepts either an explicit `refreshToken` GraphQL argument or falls back to
+  // the HttpOnly `infinibay_refresh_token` cookie when omitted/empty.
   @Mutation(() => RefreshAuthResponse)
   async refreshToken (
-    @Arg('refreshToken') refreshToken: string,
+    @Arg('refreshToken', () => String, { nullable: true }) refreshToken: string | null | undefined,
     @Ctx() context: InfinibayContext
   ): Promise<RefreshAuthResponse> {
     const { prisma } = context
 
+    const effectiveRefreshToken =
+      (typeof refreshToken === 'string' && refreshToken.trim().length > 0 ? refreshToken.trim() : null) ??
+      extractRefreshTokenFromRequest(context.req)
+
+    if (!effectiveRefreshToken) {
+      throw new AuthenticationError('Invalid refresh token')
+    }
+
     // Rotate atomically: the old token is revoked and a new one returned, or null
     // when the supplied token is invalid/expired/revoked.
-    const rotated = await rotateRefreshToken(prisma, refreshToken)
+    const rotated = await rotateRefreshToken(prisma, effectiveRefreshToken)
     if (!rotated) {
       throw new AuthenticationError('Invalid refresh token')
     }
@@ -243,6 +318,18 @@ export class UserResolver implements UserResolverInterface {
     }
 
     const token = jwt.sign({ userId: user.id, userRole: user.role }, getJWTSecret(), { expiresIn: ACCESS_TOKEN_TTL_SECONDS })
+
+    // Rotate HttpOnly session cookies alongside the JSON response.
+    setAuthCookies(
+      context.res,
+      {
+        accessToken: token,
+        refreshToken: rotated.token,
+        accessTokenMaxAgeSeconds: ACCESS_TOKEN_TTL_SECONDS,
+        refreshTokenMaxAgeSeconds: REFRESH_TOKEN_TTL_DAYS * 24 * 60 * 60
+      },
+      context.req
+    )
 
     return {
       token,
@@ -270,6 +357,7 @@ export class UserResolver implements UserResolverInterface {
       data: { tokenInvalidatedAt: new Date() }
     })
     await revokeAllForUser(prisma, context.user.id)
+    clearAuthCookies(context.res, context.req)
 
     return true
   }
@@ -293,9 +381,13 @@ export class UserResolver implements UserResolverInterface {
   ): Promise<UserType> {
     const prisma = context.prisma
 
-    // Protection: Only SUPER_ADMIN can create SUPER_ADMIN users
-    if (input.role === UserRole.SUPER_ADMIN && context.user?.role !== 'SUPER_ADMIN') {
-      throw new UserInputError('Only SUPER_ADMIN users can create other SUPER_ADMIN users.')
+    // Protection: Only SUPER_ADMIN can create SUPER_ADMIN users, and assigning
+    // ADMIN (or higher) requires grant authority covering the target role.
+    await assertCanAssignUserRole(context, input.role)
+
+    // Enforce minimum password length
+    if (!input.password || input.password.length < MIN_PASSWORD_LENGTH) {
+      throw new UserInputError(`Password must be at least ${MIN_PASSWORD_LENGTH} characters`)
     }
 
     // Check if password and password confirmation match
@@ -339,7 +431,7 @@ export class UserResolver implements UserResolverInterface {
       // Don't fail the main operation if event triggering fails
     }
 
-    return Promise.resolve(user as unknown as UserType)
+    return toUserType(user)
   }
 
   /*
@@ -385,6 +477,11 @@ export class UserResolver implements UserResolverInterface {
       throw new UserInputError('User not found')
     }
 
+    // Protection: Non-SUPER_ADMIN callers cannot modify ANY field of a SUPER_ADMIN target
+    if (user.role === 'SUPER_ADMIN' && context.user?.role !== 'SUPER_ADMIN') {
+      throw new ForbiddenError('Only SUPER_ADMIN users can modify a SUPER_ADMIN account.')
+    }
+
     // Check if this is a self-update
     const isSelfUpdate = context.user?.id === id
 
@@ -398,13 +495,16 @@ export class UserResolver implements UserResolverInterface {
       throw new UserInputError('Cannot modify SUPER_ADMIN role. SUPER_ADMIN users cannot be demoted.')
     }
 
-    // Protection: Only SUPER_ADMIN can create other SUPER_ADMIN users
-    if (input.role === UserRole.SUPER_ADMIN && context.user?.role !== 'SUPER_ADMIN') {
-      throw new UserInputError('Only SUPER_ADMIN users can assign SUPER_ADMIN role to other users.')
+    // Protection: Verify grant authority when changing role to ADMIN or higher
+    if (input.role !== undefined && input.role !== user.role) {
+      await assertCanAssignUserRole(context, input.role)
     }
 
     // Current password validation for password updates
     if (input.password) {
+      if (input.password.length < MIN_PASSWORD_LENGTH) {
+        throw new UserInputError(`Password must be at least ${MIN_PASSWORD_LENGTH} characters`)
+      }
       if (!input.passwordConfirmation) {
         throw new UserInputError('Password confirmation is required')
       }
@@ -430,6 +530,7 @@ export class UserResolver implements UserResolverInterface {
     // Only update password if provided
     if (input.password) {
       updateData.password = await bcrypt.hash(input.password, parseInt(process.env.BCRYPT_ROUNDS || '10'))
+      updateData.tokenInvalidatedAt = new Date()
     }
 
     // Only update fields that are explicitly provided (not undefined)
@@ -452,12 +553,16 @@ export class UserResolver implements UserResolverInterface {
       }
     }
 
-    logger.info('📦 Final update data to be sent to database:', updateData)
+    logger.info('📦 Final update fields to be sent to database:', Object.keys(updateData))
 
     const updatedUser = await prisma.user.update({
       where: { id },
       data: updateData
     })
+
+    if (input.password) {
+      await revokeAllForUser(prisma, id)
+    }
 
     logger.info('✅ User updated successfully:', {
       userId: updatedUser.id,
@@ -474,7 +579,7 @@ export class UserResolver implements UserResolverInterface {
       // Don't fail the main operation if event triggering fails
     }
 
-    return updatedUser as unknown as UserType
+    return toUserType(updatedUser)
   }
 
   /*

@@ -1,0 +1,274 @@
+import crypto from 'crypto'
+import os from 'os'
+import logger from '@main/logger'
+import prisma from '@utils/database'
+
+const INSTALL_LOG_TOKEN_TTL_MS = 24 * 60 * 60 * 1000 // 24 hours
+const MAX_INSTALL_LOG_MESSAGE_LENGTH = 4000
+const DEFAULT_TOKEN_SECRET = 'infinibay-install-log-dev'
+
+export type InstallLogLevel = 'debug' | 'info' | 'warn' | 'error'
+
+export interface AppendInstallLogInput {
+  machineId: string
+  phase: string
+  level?: string
+  source?: string
+  message: string
+}
+
+export interface InstallLogEntry {
+  id: string
+  machineId: string
+  phase: string
+  level: string
+  source: string
+  message: string
+  createdAt: Date
+}
+
+export interface ParsedInstallLogPayload {
+  phase: string
+  level: InstallLogLevel
+  source: string
+  message: string
+}
+
+function getInstallLogSecret (): string {
+  return process.env.TOKENKEY || DEFAULT_TOKEN_SECRET
+}
+
+function signPayload (machineId: string, expiresAtMs: string): string {
+  return crypto
+    .createHmac('sha256', getInstallLogSecret())
+    .update(`${machineId}:${expiresAtMs}`)
+    .digest('hex')
+}
+
+/**
+ * Mints a 24h HMAC-SHA256 token scoped to a single machineId for guest-side
+ * installation log reporting. Format: `<expiresAtMs>.<hmacHex>`.
+ */
+export function mintInstallLogToken (machineId: string): string {
+  const expiresAtMs = String(Date.now() + INSTALL_LOG_TOKEN_TTL_MS)
+  const signature = signPayload(machineId, expiresAtMs)
+  return `${expiresAtMs}.${signature}`
+}
+
+/**
+ * Verifies an HMAC-SHA256 install log token for `machineId` using constant-time
+ * comparison and rejects expired or malformed tokens.
+ */
+export function verifyInstallLogToken (machineId: string, token: string): boolean {
+  if (!machineId || !token || typeof machineId !== 'string' || typeof token !== 'string') {
+    return false
+  }
+
+  const parts = token.trim().split('.')
+  if (parts.length !== 2) {
+    return false
+  }
+
+  const [expiresAtStr, providedSigHex] = parts
+  if (!/^\d+$/.test(expiresAtStr) || !/^[0-9a-f]+$/i.test(providedSigHex)) {
+    return false
+  }
+
+  const expiresAtMs = Number(expiresAtStr)
+  if (!Number.isFinite(expiresAtMs) || expiresAtMs <= Date.now()) {
+    return false
+  }
+
+  const expectedSigHex = signPayload(machineId, expiresAtStr)
+  const providedBuf = Buffer.from(providedSigHex, 'hex')
+  const expectedBuf = Buffer.from(expectedSigHex, 'hex')
+
+  if (providedBuf.length === 0 || providedBuf.length !== expectedBuf.length) {
+    return false
+  }
+
+  return crypto.timingSafeEqual(providedBuf, expectedBuf)
+}
+
+function resolveGuestReachableHost (): string {
+  const explicit = process.env.INSTALL_LOG_HOST?.trim()
+  if (explicit) return explicit
+
+  const appHost = (process.env.APP_HOST || '').trim()
+  if (appHost && appHost !== 'localhost' && appHost !== '127.0.0.1' && appHost !== '::1') {
+    return appHost
+  }
+
+  // From inside a VM on a department bridge (infinibr-*), `localhost` is the guest itself.
+  // Pick the bridge gateway IPv4 (e.g. 10.10.1.1) so guest installers can reach the backend.
+  const ifaces = os.networkInterfaces()
+  for (const [name, addrs] of Object.entries(ifaces)) {
+    if (!name.startsWith('infinibr-') || !addrs) continue
+    const v4 = addrs.find((a) => a.family === 'IPv4' && !a.internal)
+    if (v4?.address) return v4.address
+  }
+  return appHost || '127.0.0.1'
+}
+
+/**
+ * Builds the backend install-log reporting URL for a given machineId.
+ */
+export function buildInstallLogUrl (machineId: string): string {
+  const host = resolveGuestReachableHost()
+  const port = process.env.PORT || '4000'
+  const token = mintInstallLogToken(machineId)
+  return `http://${host}:${port}/api/install-logs/${encodeURIComponent(machineId)}?token=${token}`
+}
+
+function normalizeLevel (raw: unknown): InstallLogLevel {
+  const val = typeof raw === 'string' ? raw.trim().toLowerCase() : ''
+  if (val === 'error' || val === 'err' || val === 'fatal' || val === 'critical') return 'error'
+  if (val === 'warn' || val === 'warning') return 'warn'
+  if (val === 'debug' || val === 'trace') return 'debug'
+  return 'info'
+}
+
+function truncateMessage (message: string): string {
+  if (message.length <= MAX_INSTALL_LOG_MESSAGE_LENGTH) {
+    return message
+  }
+  return message.slice(0, MAX_INSTALL_LOG_MESSAGE_LENGTH)
+}
+
+/**
+ * Normalizes both our standard `{ phase, level, source, message }` payload AND
+ * Ubuntu Curtin / Cloud-init native reporting webhook payloads
+ * (`{ event_type, name, description, level, result }`).
+ */
+export function parseIncomingInstallPayload (
+  body: unknown,
+  defaultSource: string = 'guest'
+): ParsedInstallLogPayload {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    return {
+      phase: 'install',
+      level: 'info',
+      source: defaultSource,
+      message: typeof body === 'string' ? truncateMessage(body) : String(body ?? '')
+    }
+  }
+
+  const record = body as Record<string, unknown>
+
+  // Detect Ubuntu Curtin / Cloud-init / Subiquity native webhook shape
+  const isCurtinWebhook =
+    record.message === undefined &&
+    (record.event_type !== undefined ||
+      record.result !== undefined ||
+      (record.name !== undefined && record.description !== undefined))
+
+  if (isCurtinWebhook) {
+    const eventType = typeof record.event_type === 'string' ? record.event_type.trim() : ''
+    const name = typeof record.name === 'string' ? record.name.trim() : ''
+    const description = typeof record.description === 'string' ? record.description.trim() : ''
+    const result = typeof record.result === 'string' ? record.result.trim() : ''
+    const origin = typeof record.origin === 'string' && record.origin.trim()
+      ? record.origin.trim()
+      : (defaultSource === 'guest' ? 'curtin' : defaultSource)
+
+    let level = normalizeLevel(record.level)
+    if (result.toUpperCase() === 'FAIL' || result.toUpperCase() === 'ERROR') {
+      level = 'error'
+    }
+
+    const phase = name || eventType || 'curtin'
+    const parts: string[] = []
+    if (eventType) parts.push(`[${eventType}]`)
+    if (name) parts.push(name)
+    if (description) parts.push(name ? `- ${description}` : description)
+    if (result) parts.push(`(${result})`)
+
+    const message = parts.length > 0 ? parts.join(' ') : JSON.stringify(record)
+
+    return {
+      phase: phase.slice(0, 128),
+      level,
+      source: origin.slice(0, 64),
+      message: truncateMessage(message)
+    }
+  }
+
+  const phase = typeof record.phase === 'string' && record.phase.trim()
+    ? record.phase.trim().slice(0, 128)
+    : 'install'
+  const level = normalizeLevel(record.level)
+  const source = typeof record.source === 'string' && record.source.trim()
+    ? record.source.trim().slice(0, 64)
+    : defaultSource
+  const rawMessage = typeof record.message === 'string'
+    ? record.message
+    : typeof record.description === 'string'
+      ? record.description
+      : JSON.stringify(record)
+
+  return {
+    phase,
+    level,
+    source,
+    message: truncateMessage(rawMessage)
+  }
+}
+
+/**
+ * Persists a single installation log entry to `MachineInstallLog`.
+ * Swallows DB errors gracefully (e.g. if the machine was deleted) so callers
+ * like VM creation never crash due to logging failures.
+ */
+export async function appendInstallLog (input: AppendInstallLogInput): Promise<void> {
+  if (!input.machineId) return
+
+  const phase = (input.phase || 'install').trim().slice(0, 128)
+  const level = normalizeLevel(input.level)
+  const source = (input.source || 'host').trim().slice(0, 64)
+  const message = truncateMessage(String(input.message ?? ''))
+
+  try {
+    const delegate = (prisma as any).machineInstallLog
+    if (!delegate || typeof delegate.create !== 'function') {
+      return
+    }
+    await delegate.create({
+      data: {
+        machineId: input.machineId,
+        phase,
+        level,
+        source,
+        message
+      }
+    })
+  } catch (error) {
+    logger.debug(
+      `[installLogs] Failed to persist install log for machine ${input.machineId}: ${error instanceof Error ? error.message : String(error)}`
+    )
+  }
+}
+
+/**
+ * Returns chronological installation logs for a machine.
+ */
+export async function getInstallLogs (
+  machineId: string,
+  limit: number = 500
+): Promise<InstallLogEntry[]> {
+  if (!machineId) return []
+
+  const clampedLimit = Number.isFinite(limit)
+    ? Math.min(Math.max(1, Math.floor(limit)), 2000)
+    : 500
+
+  const delegate = (prisma as any).machineInstallLog
+  if (!delegate || typeof delegate.findMany !== 'function') {
+    return []
+  }
+
+  return delegate.findMany({
+    where: { machineId },
+    orderBy: { createdAt: 'asc' },
+    take: clampedLimit
+  })
+}

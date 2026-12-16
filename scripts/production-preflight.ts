@@ -105,6 +105,41 @@ async function checkEnvironment (): Promise<void> {
     'Per-provider tlsInsecureSkipVerify is ignored in production; certificate validation is always enforced when NODE_ENV=production'
   )
 
+  if (process.env.NODE_ENV === 'production' && process.env.RATE_LIMIT_ENABLED === '0') {
+    addResult(
+      strictStatus(),
+      'Rate limiting',
+      'RATE_LIMIT_ENABLED=0 disables per-IP and auth rate limiting in production'
+    )
+  } else {
+    addResult(
+      'pass',
+      'Rate limiting',
+      'Per-IP and strict GraphQL auth rate limiting are enabled by default in production',
+      {
+        authRateLimitMax: process.env.AUTH_RATE_LIMIT_MAX || '20',
+        authRateLimitWindowMs: process.env.AUTH_RATE_LIMIT_WINDOW_MS || '900000'
+      }
+    )
+  }
+
+  if (process.env.NODE_ENV === 'production' && process.env.COOKIE_SECURE === 'false') {
+    addResult(
+      strictStatus(),
+      'Session cookie security',
+      'COOKIE_SECURE=false disables the Secure flag on HttpOnly session cookies in production'
+    )
+  } else {
+    addResult(
+      'pass',
+      'Session cookie security',
+      'HttpOnly SameSite=Lax session cookies enabled (Secure enforced over HTTPS or when COOKIE_SECURE=true)',
+      {
+        cookieSecure: process.env.COOKIE_SECURE || 'auto'
+      }
+    )
+  }
+
   // Source shared-ness through the StorageProvider abstraction and, for a shared
   // mount, actually VERIFY the mount (closes the old honor-system gap where a
   // declared-but-missing mount passed silently). See app/services/storage.
@@ -336,9 +371,25 @@ async function checkPermissions (): Promise<void> {
   })
 }
 
+function hasFailures (): boolean {
+  return results.some(result => result.status === 'fail' || (strict && result.status === 'warn'))
+}
+
 function printResults (): void {
   if (json) {
-    console.log(JSON.stringify({ strict, minOnlineNodes, results }, null, 2))
+    const summary = {
+      pass: results.filter(r => r.status === 'pass').length,
+      warn: results.filter(r => r.status === 'warn').length,
+      fail: results.filter(r => r.status === 'fail').length
+    }
+    console.log(JSON.stringify({
+      ok: !hasFailures(),
+      timestamp: new Date().toISOString(),
+      strict,
+      minOnlineNodes,
+      summary,
+      results
+    }, null, 2))
     return
   }
 
@@ -365,7 +416,7 @@ async function main (): Promise<void> {
 
   printResults()
 
-  const failed = results.some(result => result.status === 'fail')
+  const failed = hasFailures()
   await prisma.$disconnect()
   process.exit(failed ? 1 : 0)
 }

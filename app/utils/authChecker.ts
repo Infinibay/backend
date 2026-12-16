@@ -16,6 +16,14 @@ export const authChecker: AuthChecker<InfinibayContext> = async (
     : resolverData as InfinibayContext
   const debugAuth = process.env.DEBUG_AUTH === '1' || process.env.NODE_ENV !== 'production'
 
+  // Allow SETUP_MODE endpoints without requiring a JWT when setup is open
+  if (roles.includes('SETUP_MODE') && checkSetupModeAccess(context)) {
+    if (debugAuth) {
+      logger.info('🔐 AuthChecker Debug - SETUP_MODE access granted')
+    }
+    return true
+  }
+
   // Check if user is already populated in context (from index.ts)
   if (context.user) {
     if (debugAuth) {
@@ -122,43 +130,38 @@ function checkAccess (decoded: DecodedToken, roles: string[], context: Infinibay
     }
   }
 
-  if (roles.includes('ADMIN')) {
-    if (debugAuth) {
-      logger.info('🔐 AuthChecker Debug - Checking ADMIN access')
-    }
-    const adminResult = checkAdminAccess(decoded)
-    if (debugAuth) {
-      logger.info('🔐 AuthChecker Debug - ADMIN access result:', adminResult)
-    }
-    return adminResult
+  if (roles.length === 0) {
+    return checkUserAccess(decoded)
   }
 
-  if (roles.includes('USER')) {
-    if (debugAuth) {
-      logger.info('🔐 AuthChecker Debug - Checking USER access')
+  // Evaluate multiple required roles with logical OR
+  for (const role of roles) {
+    if (role === 'ADMIN' && checkAdminAccess(decoded)) {
+      if (debugAuth) {
+        logger.info('🔐 AuthChecker Debug - ADMIN access granted')
+      }
+      return true
     }
-    const userResult = checkUserAccess(decoded)
-    if (debugAuth) {
-      logger.info('🔐 AuthChecker Debug - USER access result:', userResult)
-    }
-    return userResult
-  }
 
-  if (roles.includes('SETUP_MODE')) {
-    if (debugAuth) {
-      logger.info('🔐 AuthChecker Debug - Checking SETUP_MODE access')
+    if (role === 'USER' && checkUserAccess(decoded)) {
+      if (debugAuth) {
+        logger.info('🔐 AuthChecker Debug - USER access granted')
+      }
+      return true
     }
-    const setupResult = checkSetupModeAccess(context)
-    if (debugAuth) {
-      logger.info('🔐 AuthChecker Debug - SETUP_MODE access result:', setupResult)
+
+    if (role === 'SETUP_MODE' && checkSetupModeAccess(context)) {
+      if (debugAuth) {
+        logger.info('🔐 AuthChecker Debug - SETUP_MODE access granted')
+      }
+      return true
     }
-    return setupResult
   }
 
   if (debugAuth) {
-    logger.info('🔐 AuthChecker Debug - No valid role found, access denied')
+    logger.info('🔐 AuthChecker Debug - No matching role satisfied, access denied')
   }
-  debug.debug('No valid role found, access denied.')
+  debug.debug('No matching role satisfied, access denied.')
   return false
 }
 

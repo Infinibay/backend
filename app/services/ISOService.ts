@@ -1,12 +1,11 @@
 import logger from '@main/logger'
-import { PrismaClient, ISO } from '@prisma/client'
+import { ISO } from '@prisma/client'
+import prisma from '@utils/database'
 import * as fs from 'fs/promises'
 import * as path from 'path'
 import * as crypto from 'crypto'
 import { ISOEventManager } from './EventManagers/ISOEventManager'
 import { UserInputError } from '@utils/errors'
-
-const prisma = new PrismaClient()
 
 export interface ISOStatus {
   os: string;

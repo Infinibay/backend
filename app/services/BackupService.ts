@@ -366,6 +366,33 @@ export class BackupService {
       throw new Error(`VM ${params.vmId} not found`)
     }
 
+    if (params.parentBackupId !== undefined) {
+      if (
+        typeof params.parentBackupId !== 'string' ||
+        params.parentBackupId.trim() === '' ||
+        params.parentBackupId.includes('..') ||
+        params.parentBackupId.includes('/') ||
+        params.parentBackupId.includes('\\') ||
+        params.parentBackupId.includes('\0') ||
+        params.parentBackupId.startsWith('-')
+      ) {
+        throw new UserInputError('Invalid parentBackupId')
+      }
+      const parentBackup = await this.prisma.backup.findFirst({
+        where: {
+          vmId: params.vmId,
+          OR: [
+            { backupId: params.parentBackupId },
+            { id: params.parentBackupId }
+          ]
+        },
+        select: { id: true }
+      })
+      if (!parentBackup) {
+        throw new ForbiddenError(`Parent backup ${params.parentBackupId} does not exist or does not belong to VM ${params.vmId}`)
+      }
+    }
+
     // Treat an empty array the same as "not provided": the UI sends [] to mean
     // "all of the VM's disks". Without this, `[] ?? default` keeps the empty
     // array and the operation fails the length check below.

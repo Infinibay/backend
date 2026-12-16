@@ -1,6 +1,5 @@
 import logger from '@main/logger'
-import { exec as execLocal, spawn } from 'child_process'
-import { Client } from 'ssh2'
+import { spawn } from 'child_process'
 import si from 'systeminformation'
 
 /*
@@ -91,7 +90,7 @@ class SetupService {
 	 * Installs missing dependencies required for the setup.
 	 * This includes applications like PostgreSQL, Btrfs tools, etc.
 	 */
-  installDependencies (): void {
+  async installDependencies (): Promise<void> {
     // Determine missing dependencies
     // Execute system commands to install them
     const dependencies = [
@@ -119,7 +118,7 @@ class SetupService {
 
     const installCmd = ['sudo', 'apt', 'install', '-y', ...dependencies]
 
-    this.exec(installCmd)
+    await this.exec(installCmd)
   }
 
   /**
@@ -139,15 +138,6 @@ class SetupService {
       this.debug.error(`Error listing block devices: ${error}`)
       return []
     }
-  }
-
-  /**
-	 * Saves the detected block devices into the database.
-	 * This requires the database to be already set up and connected.
-	 */
-  saveBlockDevices (): void {
-    // Iterate over `this.blockDevices`
-    // Save each device to the database
   }
 
   /**
@@ -210,84 +200,39 @@ class SetupService {
   }
 
   /**
-	 * Configures PostgreSQL to run and store databases in /mnt/storage/postgresql.
-	 * This is necessary for the first node (master/controller).
-	 */
-  configurePsql (): void {
-    // Execute system commands to configure PostgreSQL
-    // Ensure databases are stored in the specified directory
-  }
-
-  /**
-	 * Creates the application database.
-	 */
-  createDatabase (): void {
-    // Execute system commands or use a library to create the database
-  }
-
-  /**
-	 * Migrates the database schema using Prisma.
-	 */
-  migrateDatabase (): void {
-    // Execute Prisma migration commands
-  }
-
-  /**
 	 * Executes a series of commands.
 	 * This can be used for running commands over SSH or locally.
 	 * @param {string[]} commands - The commands to execute.
 	 */
   exec (args: string[] = []): Promise<string> {
     if (this.connection) {
-      // Handle SSH connection
       this.debug.debug('Executing commands over SSH not supported yet')
-      // const conn = new Client();
-      // conn.on('ready', () => {
-      // 	this.debug.debug('Client :: ready');
-      // 	commands.forEach((command) => {
-      // 		conn.exec(command, (err, stream) => {
-      // 			if (err) {
-      // 				this.debug.error(`SSH exec error: ${err}`);
-      // 				return;
-      // 			}
-      // 			stream.on('close', (code, signal) => {
-      // 				this.debug.debug(`Stream :: close :: code: ${code}, signal: ${signal}`);
-      // 				conn.end();
-      // 			}).on('data', (data) => {
-      // 				this.debug.debug(`SSH STDOUT: ${data}`);
-      // 			}).stderr.on('data', (data) => {
-      // 				this.debug.error(`SSH STDERR: ${data}`);
-      // 			});
-      // 		});
-      // 	});
-      // }).connect({
-      // 	// Connection configuration
-      // 	host: 'YOUR_SSH_SERVER',
-      // 	port: 22,
-      // 	username: 'YOUR_SSH_USERNAME',
-      // 	privateKey: require('fs').readFileSync('path/to/your/private/key')
-      // 	// You can also use password instead of privateKey
-      // });
-      return new Promise((resolve, reject) => {
-        reject('Not implemented yet')
-      })
+      return Promise.reject(new Error('Executing commands over SSH is not implemented yet'))
     } else {
+      if (args.length === 0) {
+        return Promise.reject(new Error('No command provided'))
+      }
       // Execute commands locally
       return new Promise((resolve, reject) => {
         this.debug.debug('Executing command: ', args.join(' '))
-        const process = spawn(args[0], args.slice(1))
+        const child = spawn(args[0], args.slice(1))
         let output = ''
 
-        process.stdout.on('data', (data) => {
+        child.on('error', (error) => {
+          this.debug.error(`Error occurred while executing command: ${args.join(' ')}`)
+          reject(error)
+        })
+
+        child.stdout.on('data', (data) => {
           this.debug.debug(`stdout: ${data}`)
           output += data
         })
 
-        process.stderr.on('data', (data) => {
+        child.stderr.on('data', (data) => {
           this.debug.error(`stderr: ${data}`)
         })
 
-        process.on('close', (code) => {
+        child.on('close', (code) => {
           if (code === 0) {
             this.debug.debug(`Command executed successfully: ${args.join(' ')}`)
             resolve(output)
@@ -295,11 +240,6 @@ class SetupService {
             this.debug.error(`Command failed with exit code ${code}: ${args.join(' ')}`)
             reject(new Error(`Command failed with exit code ${code}`))
           }
-        })
-
-        process.on('error', (error) => {
-          this.debug.error(`Error occurred while executing command: ${args.join(' ')}`)
-          reject(error)
         })
       })
     }

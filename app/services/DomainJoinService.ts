@@ -17,6 +17,8 @@ import type { SafeCommandType } from './VirtioSocketWatcherService'
 import { VMOperationsService } from './VMOperationsService'
 import { decryptSecret } from './identity/IdentityProviderService'
 import { getEventManager } from './EventManager'
+import { ForbiddenError } from '@utils/errors'
+import { PermissionService } from '@main/permissions'
 
 const JOIN_COMMAND_TIMEOUT_MS = 5 * 60 * 1000 // realm/Add-Computer + package install can be slow
 
@@ -79,6 +81,9 @@ export class DomainJoinService {
     if (!provider) {
       return { success: false, error: 'Identity provider not found' }
     }
+    if (!provider.enabled) {
+      throw new ForbiddenError('Identity provider is disabled')
+    }
     const domain = provider.domain?.trim()
     if (!domain) {
       return { success: false, error: 'Selected identity provider has no domain configured' }
@@ -91,6 +96,26 @@ export class DomainJoinService {
 
     let password = params.password
     if (!password) {
+      // Defense-in-depth: never hand stored corporate AD/LDAP bind credentials
+      // to a non-admin / non-identity-manage actor.
+      if (!params.triggeredBy) {
+        throw new ForbiddenError('An administrator or identity manager is required to use stored bind credentials')
+      }
+      const actor = await this.prisma.user.findUnique({
+        where: { id: params.triggeredBy },
+        select: { id: true, role: true, deleted: true }
+      })
+      if (!actor || actor.deleted) {
+        throw new ForbiddenError('Actor is not authorized to use stored bind credentials')
+      }
+      const isAdminRole = actor.role === 'ADMIN' || actor.role === 'SUPER_ADMIN'
+      if (!isAdminRole) {
+        const permSvc = new PermissionService(this.prisma)
+        const canManageIdentity = await permSvc.can(actor.id, 'identityProvider:manage')
+        if (!canManageIdentity) {
+          throw new ForbiddenError('Only administrators or identity managers may use stored bind credentials')
+        }
+      }
       if (!provider.bindPasswordSecret) {
         return { success: false, error: 'No join password: provide one or store a bind password on the provider' }
       }

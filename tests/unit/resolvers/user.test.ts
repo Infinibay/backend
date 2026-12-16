@@ -44,7 +44,7 @@ describe('UserResolver — real database', () => {
 
       expect(result).toBeTruthy()
       expect(result?.id).toBe(contextUser.id)
-      expect(result?.namespace).toBe(`user_${contextUser.id.substring(0, 8)}`)
+      expect(result?.namespace).toBe(`user_${contextUser.id}`)
     })
 
     it('returns null when the context has no user', async () => {

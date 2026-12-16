@@ -5,6 +5,16 @@ import bodyParser from 'body-parser'
 import cors, { CorsOptions } from 'cors'
 import timeout from 'connect-timeout'
 import { Server } from 'node:http'
+import prisma from '@utils/database'
+import { GpuPoolManager } from '@services/gpu/GpuPoolManager'
+import { getInfiniGpuSessionManager } from '@services/console/InfiniGpuSessionManager'
+import {
+  appendInstallLog,
+  getInstallLogs,
+  parseIncomingInstallPayload,
+  verifyInstallLogToken
+} from '@services/installLogs/InstallLogService'
+import { verifyRequestAuth } from '@utils/jwtAuth'
 
 // Constants
 const ONE_HOUR_MS = 60 * 60 * 1000
@@ -40,17 +50,46 @@ export const buildCorsOptions = (): CorsOptions => {
   return { origin: true, credentials: false }
 }
 
+const parsePositiveInt = (raw: string | undefined, fallback: number): number => {
+  const n = parseInt(raw ?? '', 10)
+  return Number.isFinite(n) && n > 0 ? n : fallback
+}
+
 /**
- * Minimal in-house per-IP fixed-window rate limiter. OPT-IN and OFF BY DEFAULT
- * (only mounted when RATE_LIMIT_ENABLED === '1'), so current production
- * behavior is unchanged. Generous, env-tunable limits. WebSocket upgrades never
- * traverse Express middleware, so GraphQL subscriptions are unaffected. This is
- * a coarse flood/brute-force blunt instrument, not a substitute for per-account
- * lockout in the login resolver.
+ * Returns true if an Express request targets a GraphQL `login` or `refreshToken`
+ * mutation (single or batched payload). Must run after `bodyParser.json()`.
+ */
+export const isAuthGraphqlOperation = (body: unknown): boolean => {
+  if (!body || typeof body !== 'object') {
+    return false
+  }
+  const items = Array.isArray(body) ? body : [body]
+  for (const item of items) {
+    if (!item || typeof item !== 'object') continue
+    const opName = (item as { operationName?: unknown }).operationName
+    if (typeof opName === 'string' && /^(login|refreshToken)$/i.test(opName.trim())) {
+      return true
+    }
+    const query = (item as { query?: unknown }).query
+    if (typeof query === 'string' && /\bmutation\b[\s\S]*\b(login|refreshToken)\s*(?:\(|\{)/i.test(query)) {
+      return true
+    }
+  }
+  return false
+}
+
+/**
+ * Minimal in-house per-IP fixed-window rate limiter. Enabled by default in
+ * production (opt-out via RATE_LIMIT_ENABLED === '0'), opt-in in development
+ * (RATE_LIMIT_ENABLED === '1'), and ALWAYS disabled in tests. Generous,
+ * env-tunable limits (default 300 req/min) avoid throttling normal SPA/GraphQL
+ * usage. WebSocket upgrades never traverse Express middleware, so GraphQL
+ * subscriptions are unaffected. This is a coarse flood/brute-force blunt
+ * instrument, not a substitute for per-account lockout in the login resolver.
  */
 const createRateLimiter = (): ((req: Request, res: Response, next: NextFunction) => void) => {
-  const windowMs = (() => { const n = parseInt(process.env.RATE_LIMIT_WINDOW_MS ?? '', 10); return Number.isFinite(n) && n > 0 ? n : 60_000 })()
-  const maxReq = (() => { const n = parseInt(process.env.RATE_LIMIT_MAX ?? '', 10); return Number.isFinite(n) && n > 0 ? n : 300 })()
+  const windowMs = parsePositiveInt(process.env.RATE_LIMIT_WINDOW_MS, 60_000)
+  const maxReq = parsePositiveInt(process.env.RATE_LIMIT_MAX, 300)
   const buckets = new Map<string, { count: number, resetAt: number }>()
 
   // Evict expired buckets so the map cannot grow unbounded under IP churn.
@@ -72,6 +111,53 @@ const createRateLimiter = (): ((req: Request, res: Response, next: NextFunction)
     if (bucket.count > maxReq) {
       res.setHeader('Retry-After', String(Math.ceil((bucket.resetAt - now) / 1000)))
       res.status(429).json({ error: 'Too many requests' })
+      return
+    }
+    next()
+  }
+}
+
+/**
+ * Stricter per-IP fixed-window rate limiter specifically for GraphQL `login`
+ * and `refreshToken` mutations (default 20 requests per 15 minutes per IP,
+ * tunable via AUTH_RATE_LIMIT_MAX and AUTH_RATE_LIMIT_WINDOW_MS).
+ */
+export const createAuthRateLimiter = (): ((req: Request, res: Response, next: NextFunction) => void) => {
+  const windowMs = parsePositiveInt(process.env.AUTH_RATE_LIMIT_WINDOW_MS, 15 * 60 * 1000)
+  const maxReq = parsePositiveInt(process.env.AUTH_RATE_LIMIT_MAX, 20)
+  const buckets = new Map<string, { count: number, resetAt: number }>()
+
+  const sweeper = setInterval(() => {
+    const now = Date.now()
+    for (const [ip, b] of buckets) if (b.resetAt <= now) buckets.delete(ip)
+  }, windowMs)
+  sweeper.unref?.()
+
+  return (req: Request, res: Response, next: NextFunction): void => {
+    if (req.method !== 'POST' || !isAuthGraphqlOperation(req.body)) {
+      next()
+      return
+    }
+
+    const ip = req.ip || req.socket.remoteAddress || 'unknown'
+    const now = Date.now()
+    let bucket = buckets.get(ip)
+    if (!bucket || bucket.resetAt <= now) {
+      bucket = { count: 0, resetAt: now + windowMs }
+      buckets.set(ip, bucket)
+    }
+    bucket.count++
+    if (bucket.count > maxReq) {
+      res.setHeader('Retry-After', String(Math.ceil((bucket.resetAt - now) / 1000)))
+      res.status(429).json({
+        error: 'Too many authentication requests, try again later',
+        errors: [
+          {
+            message: 'Too many authentication requests, try again later',
+            extensions: { code: 'TOO_MANY_REQUESTS' }
+          }
+        ]
+      })
       return
     }
     next()
@@ -120,13 +206,21 @@ const configureMiddleware = (app: Express): void => {
   app.use(cors({
     ...buildCorsOptions(),
     methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
-    allowedHeaders: ['Content-Type', 'Authorization'],
+    allowedHeaders: ['Content-Type', 'Authorization', 'X-Install-Token'],
     exposedHeaders: ['Content-Length', 'Content-Range'],
     maxAge: ONE_HOUR_MS / 1000 // Convert to seconds for CORS
   }))
 
-  // Optional per-IP rate limiting — opt-in, off by default, never in tests.
-  if (process.env.RATE_LIMIT_ENABLED === '1' && process.env.NODE_ENV !== 'test') {
+  // Per-IP rate limiting: enabled by default in production (opt-out with
+  // RATE_LIMIT_ENABLED=0), opt-in in non-production (RATE_LIMIT_ENABLED=1),
+  // and always disabled when NODE_ENV === 'test'.
+  const isRateLimitEnabled =
+    process.env.NODE_ENV !== 'test' &&
+    (process.env.NODE_ENV === 'production'
+      ? process.env.RATE_LIMIT_ENABLED !== '0'
+      : process.env.RATE_LIMIT_ENABLED === '1')
+
+  if (isRateLimitEnabled) {
     app.use(createRateLimiter())
     logger.info('🛡️ Per-IP rate limiting enabled')
   }
@@ -144,6 +238,107 @@ const configureMiddleware = (app: Express): void => {
   // cap small; large ISO uploads use the streaming multer disk-storage router.
   app.use(bodyParser.json({ limit: BODY_LIMIT }))
   app.use(bodyParser.urlencoded({ limit: BODY_LIMIT, extended: true }))
+
+  // Stricter per-IP rate limiting for GraphQL auth mutations (login / refreshToken).
+  // Registered after bodyParser.json() so the GraphQL payload is inspectable.
+  if (isRateLimitEnabled) {
+    app.use('/graphql', createAuthRateLimiter())
+    logger.info('🛡️ Strict per-IP auth rate limiting enabled on /graphql')
+  }
+
+  // Lightweight InfiniGPU health and ephemeral session ticket verification routes
+  app.get('/infinigpu/health', async (_req: Request, res: Response) => {
+    try {
+      const poolManager = new GpuPoolManager(prisma)
+      const telemetry = await poolManager.getGpuTelemetry()
+      res.status(200).json({
+        enabled: telemetry.enabled,
+        driDir: telemetry.driDir,
+        totalVramMb: telemetry.totalVramMb,
+        totalUsableVramMb: telemetry.totalUsableVramMb,
+        totalReservedMinVramMb: telemetry.totalReservedMinVramMb,
+        totalBurstFreeVramMb: telemetry.totalBurstFreeVramMb,
+        gpus: telemetry.gpus,
+        activeSessions: getInfiniGpuSessionManager().getActiveSessionCount()
+      })
+    } catch (error) {
+      logger.error('Failed to collect InfiniGPU health status:', error)
+      res.status(500).json({ error: 'Failed to query InfiniGPU health' })
+    }
+  })
+
+  app.get('/infinigpu/session/:ticket', (req: Request, res: Response) => {
+    const ticket = req.params.ticket
+    if (!ticket) {
+      res.status(404).json({ error: 'Session ticket missing' })
+      return
+    }
+    const verified = getInfiniGpuSessionManager().verifyTicket(ticket)
+    if (!verified) {
+      res.status(401).json({ error: 'Invalid or expired InfiniGPU session ticket' })
+      return
+    }
+    res.status(200).json({
+      machineId: verified.machineId,
+      renderNode: verified.renderNode,
+      protocol: verified.protocol,
+      expiresAt: verified.expiresAt,
+      fallbackSpiceAvailable: verified.fallbackSpiceAvailable
+    })
+  })
+
+  // VM installation log ingestion (authenticated via per-VM HMAC token in header or query)
+  app.post('/api/install-logs/:machineId', async (req: Request, res: Response) => {
+    const machineId = req.params.machineId
+    const headerToken = req.header('x-install-token')
+    const queryToken = typeof req.query.token === 'string' ? req.query.token : ''
+    const token = (headerToken || queryToken || '').trim()
+
+    if (!machineId || !verifyInstallLogToken(machineId, token)) {
+      res.status(401).json({ error: 'Invalid or expired install log token' })
+      return
+    }
+
+    try {
+      const parsed = parseIncomingInstallPayload(req.body, 'guest')
+      await appendInstallLog({
+        machineId,
+        phase: parsed.phase,
+        level: parsed.level,
+        source: parsed.source,
+        message: parsed.message
+      })
+      res.status(201).json({ ok: true })
+    } catch (error) {
+      logger.error(`Failed to ingest install log for machine ${machineId}:`, error)
+      res.status(500).json({ error: 'Failed to record installation log' })
+    }
+  })
+
+  // VM installation log retrieval (authenticated via Bearer JWT or HttpOnly access cookie)
+  app.get('/api/install-logs/:machineId', async (req: Request, res: Response) => {
+    const machineId = req.params.machineId
+    if (!machineId) {
+      res.status(400).json({ error: 'Machine ID is required' })
+      return
+    }
+
+    const { user } = await verifyRequestAuth(req, { method: 'fallback' })
+    if (!user) {
+      res.status(401).json({ error: 'Unauthorized' })
+      return
+    }
+
+    try {
+      const rawLimit = typeof req.query.limit === 'string' ? parseInt(req.query.limit, 10) : 500
+      const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? rawLimit : 500
+      const logs = await getInstallLogs(machineId, limit)
+      res.status(200).json({ logs })
+    } catch (error) {
+      logger.error(`Failed to fetch install logs for machine ${machineId}:`, error)
+      res.status(500).json({ error: 'Failed to fetch installation logs' })
+    }
+  })
 
   // Add global timeout middleware
   app.use(timeout(ONE_HOUR_MS))

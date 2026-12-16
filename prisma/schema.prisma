@@ -370,10 +370,24 @@ model Machine {
   windowsServices    WindowsService[]
   scriptExecutions   ScriptExecution[]
   agentEvents        AgentEvent[]
+  installLogs        MachineInstallLog[]
   backups            Backup[]
   backupSchedules    BackupSchedule[]
 
   @@index([nodeId])
+}
+
+model MachineInstallLog {
+  id        String   @id @default(uuid())
+  machineId String
+  phase     String
+  level     String   @default("info")
+  source    String   @default("host")
+  message   String
+  createdAt DateTime @default(now())
+  machine   Machine  @relation(fields: [machineId], references: [id], onDelete: Cascade)
+
+  @@index([machineId, createdAt])
 }
 
 /// Structured event/log entry forwarded by the in-VM agent (infiniservice).
@@ -502,10 +516,19 @@ model MachineConfiguration {
   lastError String?
 
   // GPU configuration (ADDITIONAL)
+  // GPU attachment mode: 'none' | 'vfio' | 'shared' (InfiniGPU)
+  gpuMode           String  @default("none")
+  // Host DRM render node for shared GPU mode (e.g. '/dev/dri/renderD128')
+  gpuRenderNode     String?
+  // Optional active InfiniGPU stream identifier
+  infinigpuStreamId String?
+  // Elastic GPU VRAM bounds in MB for shared InfiniGPU mode (min guaranteed, max burst)
+  gpuVramMinMb      Int?
+  gpuVramMaxMb      Int?
   // Path to GPU ROM file for passthrough (needed for some GPUs)
-  gpuRomFile  String?
+  gpuRomFile        String?
   // PCI address for GPU audio device passthrough
-  gpuAudioBus String?
+  gpuAudioBus       String?
 
   // Performance features (MEDIUM PRIORITY)
   // Enable dynamic memory management via balloon device

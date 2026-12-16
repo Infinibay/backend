@@ -25,6 +25,7 @@ const SCRIPTS_BASE_DIR = process.env.INFINIBAY_BASE_DIR
   : '/opt/infinibay/scripts';
 const LIBRARY_DIR = path.join(SCRIPTS_BASE_DIR, 'library');
 const TEMPLATES_DIR = path.join(SCRIPTS_BASE_DIR, 'templates');
+const BUNDLED_TEMPLATES_DIR = path.resolve(__dirname, '../../../scripts/templates');
 
 // Input types for script operations
 export interface CreateScriptInput {
@@ -453,16 +454,23 @@ export class ScriptManager {
     try {
       content = await fs.readFile(filePath, 'utf-8');
     } catch (error) {
-      // If file not found in library, try templates directory (for system templates)
+      // If file not found in library, try templates directory (for system templates),
+      // then fall back to the bundled scripts/templates directory shipped with the backend.
       const templatePath = path.join(TEMPLATES_DIR, script.fileName);
       try {
         content = await fs.readFile(templatePath, 'utf-8');
-        filePath = templatePath; // Update path for error messages
+        filePath = templatePath;
       } catch (templateError) {
-        // Log the full fs errors (with absolute host paths) server-side only; the
-        // client-facing message must not leak the backend filesystem layout.
-        logger.error('Failed to read script file from both library and templates directories', { id, error, templateError });
-        throw new Error(`Failed to read script file: ${sanitizeErrorForUser((error as Error).message)}`);
+        const bundledPath = path.join(BUNDLED_TEMPLATES_DIR, script.fileName);
+        try {
+          content = await fs.readFile(bundledPath, 'utf-8');
+          filePath = bundledPath;
+        } catch (bundledError) {
+          // Log the full fs errors (with absolute host paths) server-side only; the
+          // client-facing message must not leak the backend filesystem layout.
+          logger.error('Failed to read script file from library, templates, and bundled directories', { id, error, templateError, bundledError });
+          throw new Error(`Failed to read script file: ${sanitizeErrorForUser((error as Error).message)}`);
+        }
       }
     }
 

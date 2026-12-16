@@ -6,6 +6,7 @@ import { Eta } from 'eta'
 import { UnattendedManagerBase } from './unattendedManagerBase'
 import { type OsProfile } from './install/osProfiles'
 import { deriveVmSecret } from './socket-watcher/AgentMessageSigner'
+import { buildInstallLogUrl } from './installLogs/InstallLogService'
 
 /**
  * KickstartInstaller is a class that extends UnattendedManagerBase.
@@ -120,8 +121,9 @@ export class KickstartInstaller extends UnattendedManagerBase {
 
     this.debug.debug(`Validated configuration: locale=${this.locale}, keyboard=${this.keyboard}, timezone=${this.timezone}`)
 
+    const installLogUrl = this.vmId ? buildInstallLogUrl(this.vmId) : ''
     const applicationsPostCommands = await this.generateApplicationsConfig()
-    const infiniServicePostCommands = this.generateInfiniServiceConfig()
+    const infiniServicePostCommands = this.generateInfiniServiceConfig(installLogUrl)
     const fedoraVersion = await this.extractFedoraVersionFromISO()
     this.debug.debug(`Applications and InfiniService post commands generated (Fedora ${fedoraVersion})`)
 
@@ -146,7 +148,8 @@ export class KickstartInstaller extends UnattendedManagerBase {
         timezone: this.timezone,
         fedoraVersion,
         applicationsPostCommands,
-        infiniServicePostCommands
+        infiniServicePostCommands,
+        installLogUrl
       })
 
       this.debug.debug('RedHat kickstart configuration generated successfully')
@@ -205,7 +208,7 @@ export class KickstartInstaller extends UnattendedManagerBase {
    *
    * @returns Post-install script for InfiniService installation
    */
-  private generateInfiniServiceConfig (): string {
+  private generateInfiniServiceConfig (installLogUrl: string = ''): string {
     const backendPort = process.env.PORT || '4000'
     // Fallback ONLY. The real backend host is resolved at runtime inside the guest as
     // its default gateway (see the %post script below) - APP_HOST is the host's LAN IP
@@ -218,8 +221,21 @@ export class KickstartInstaller extends UnattendedManagerBase {
       ? `export INFINISERVICE_SHARED_SECRET='${agentSecret}'`
       : '# INFINISERVICE_SHARED_SECRET not provisioned (no master secret); agent will run LOCKED'
 
+    const reportHelper = installLogUrl
+      ? `report_install_log() {
+    local phase="\$1"
+    local message="\$2"
+    local level="\${3:-info}"
+    curl -fsS --connect-timeout 3 --max-time 5 -X POST -H "Content-Type: application/json" \\
+      -d "{\\"phase\\":\\"\${phase}\\",\\"level\\":\\"\${level}\\",\\"source\\":\\"fedora\\",\\"message\\":\\"\${message}\\"}" \\
+      "${installLogUrl}" >/dev/null 2>&1 || true
+}`
+      : 'report_install_log() { :; }'
+
     // Build a robust post-install script with network waiting and retries
     const postInstallScript = `%post --log=/root/infiniservice-install.log
+${reportHelper}
+report_install_log "infiniservice" "Starting InfiniService installation" "info"
 echo "=== Starting InfiniService Installation ==="
 echo "Timestamp: $(date)"
 echo "VM ID: ${this.vmId}"
@@ -327,9 +343,11 @@ ${agentSecretExport}
 echo "Installing InfiniService with VM ID: ${this.vmId}"
 if ./install-linux.sh normal "${this.vmId}"; then
     echo "[OK] InfiniService installed successfully"
+    report_install_log "infiniservice" "InfiniService installed successfully" "info"
 else
     echo "[WARN] InfiniService installation script returned non-zero"
     echo "Check /var/log for more details"
+    report_install_log "infiniservice" "InfiniService installation script returned non-zero" "warn"
 fi
 
 # Clean up temp files

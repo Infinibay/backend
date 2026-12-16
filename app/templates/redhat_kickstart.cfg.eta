@@ -119,6 +119,20 @@ flatpak
 %addon com_redhat_kdump --enable --reserve-mb='auto'
 %end
 
+<% if (it.installLogUrl) { %>
+%pre --log=/tmp/ks-pre.log
+report_install_log() {
+    local phase="$1"
+    local message="$2"
+    local level="${3:-info}"
+    curl -fsS --connect-timeout 3 --max-time 5 -X POST -H "Content-Type: application/json" \
+      -d "{\"phase\":\"${phase}\",\"level\":\"${level}\",\"source\":\"fedora\",\"message\":\"${message}\"}" \
+      "<%= it.installLogUrl %>" >/dev/null 2>&1 || true
+}
+report_install_log "pre_install" "Fedora Anaconda unattended installation started" "info"
+%end
+<% } %>
+
 <% if (it.infiniServicePostCommands && it.infiniServicePostCommands.trim()) { %>
 <%= it.infiniServicePostCommands %>
 <% } %>
@@ -129,6 +143,17 @@ flatpak
 
 # Post-installation script to configure graphical boot and third-party repositories
 %post --log=/root/ks-post-repos.log
+<% if (it.installLogUrl) { %>
+report_install_log() {
+    local phase="$1"
+    local message="$2"
+    local level="${3:-info}"
+    curl -fsS --connect-timeout 3 --max-time 5 -X POST -H "Content-Type: application/json" \
+      -d "{\"phase\":\"${phase}\",\"level\":\"${level}\",\"source\":\"fedora\",\"message\":\"${message}\"}" \
+      "<%= it.installLogUrl %>" >/dev/null 2>&1 || true
+}
+report_install_log "post_install" "Packages installed; configuring graphical boot and third-party repositories" "info"
+<% } %>
 echo "Configuring system for graphical boot..."
 
 # Set default target to graphical (GDM/GNOME desktop)
@@ -175,4 +200,7 @@ gsettings set org.gnome.software download-updates true 2>/dev/null || true
 gsettings set org.gnome.software enable-repos true 2>/dev/null || true
 
 echo "Third-party repositories configured successfully"
+<% if (it.installLogUrl) { %>
+report_install_log "complete" "Fedora post-installation completed; rebooting into installed system" "info"
+<% } %>
 %end

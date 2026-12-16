@@ -1,13 +1,13 @@
 import logger from '@main/logger'
 import express from 'express'
-import { PrismaClient } from '@prisma/client'
+import { ExecutionStatus } from '@prisma/client'
+import prisma from '@utils/database'
 import fs from 'fs/promises'
 import path from 'path'
 import { ScriptParser } from '../services/scripts/ScriptParser'
 import { TemplateEngine } from '../services/scripts/TemplateEngine'
 
 const router = express.Router()
-const prisma = new PrismaClient()
 const scriptParser = new ScriptParser()
 const templateEngine = new TemplateEngine()
 
@@ -43,9 +43,13 @@ router.get('/:scriptId/content', async (req, res) => {
     })
 
     // Fail closed with an IDENTICAL 404 for every mismatch (missing row, wrong
-    // scriptId, wrong machineId). Returning distinct 404-vs-403 codes previously
-    // formed an enumeration oracle for this unauthenticated endpoint.
-    if (!execution || execution.scriptId !== scriptId || execution.machineId !== vmId) {
+    // scriptId, wrong machineId, or non-active execution). Returning distinct
+    // 404-vs-403 codes previously formed an enumeration oracle for this
+    // unauthenticated endpoint, and serving completed/cancelled executions
+    // unnecessarily exposed interpolated script secrets after completion.
+    const isActiveExecution = execution?.status === ExecutionStatus.PENDING ||
+      execution?.status === ExecutionStatus.RUNNING
+    if (!execution || !isActiveExecution || execution.scriptId !== scriptId || execution.machineId !== vmId) {
       return res.status(404).json({ error: 'Script execution not found' })
     }
 

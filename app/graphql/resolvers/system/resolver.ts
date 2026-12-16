@@ -3,11 +3,12 @@ import { Resolver, Query, Ctx } from 'type-graphql'
 import * as si from 'systeminformation'
 import * as fs from 'fs'
 import * as path from 'path'
-import { SystemResources, GPU } from './type'
+import { SystemResources, GPU, GpuPoolTelemetry } from './type'
 import { InfinibayContext } from '../../../utils/context'
 import { Can } from '@main/permissions'
 import { ApolloError } from '@utils/errors'
 import { sanitizeErrorForUser } from '@utils/sanitizeError'
+import { GpuPoolManager } from '@services/gpu/GpuPoolManager'
 
 /**
  * Mirrors CreateMachineServiceV2.validateGpuPassthrough. Returns a non-null
@@ -139,42 +140,154 @@ export class SystemResolver {
   @Can('system:view')
   async getGraphics (@Ctx() context: InfinibayContext): Promise<GPU[]> {
     try {
-      // Fetch already assigned GPU buses
+      // Fetch already exclusively assigned GPU buses (VFIO passthrough)
       const assignments = await context.prisma.machineConfiguration.findMany({
         where: { assignedGpuBus: { not: null } },
         select: { assignedGpuBus: true }
       })
-      const usedBuses = assignments
-        .map(a => a.assignedGpuBus)
-        .filter((bus): bus is string => Boolean(bus))
+      const usedBuses = new Set(
+        assignments
+          .map(a => a.assignedGpuBus?.toLowerCase())
+          .filter((bus): bus is string => Boolean(bus))
+      )
+
+      // Collect InfiniGPU shared-GPU telemetry indexed by normalized PCI bus
+      const poolManager = new GpuPoolManager(context.prisma)
+      const sharedGpus = await poolManager.listSharedGpus()
+      const sharedByBus = new Map(
+        sharedGpus
+          .filter(g => Boolean(g.pciBus))
+          .map(g => [g.pciBus.toLowerCase(), g])
+      )
 
       // Get all GPU controllers
       const controllers = (await si.graphics()).controllers
 
-      // Filter out GPUs in use
-      const available = controllers.filter(ctrl => {
-        const bus = ctrl.pciBus || `0000:${ctrl.busAddress}` || ''
-        return !usedBuses.includes(bus)
-      })
+      const results: GPU[] = []
+      const seenBuses = new Set<string>()
 
-      // Map to GraphQL type, including VFIO passthrough readiness so the
-      // wizard can grey out GPUs that would fail the create-time pre-flight
-      // (CreateMachineServiceV2.validateGpuPassthrough). Same checks here.
-      return available.map(controller => {
-        const pciBus = controller.pciBus || `0000:${controller.busAddress}` || ''
+      for (const controller of controllers) {
+        const pciBus = controller.pciBus || (controller.busAddress ? `0000:${controller.busAddress}` : '')
+        const normalizedBus = pciBus.toLowerCase().includes(':')
+          ? pciBus.toLowerCase()
+          : (pciBus ? `0000:${pciBus.toLowerCase()}` : '')
+
+        const shared = normalizedBus ? sharedByBus.get(normalizedBus) : undefined
+        const hasSharedCapacity = Boolean(
+          shared &&
+          shared.sharedReady &&
+          (shared.vramUsableMb === 0
+            ? shared.activeVmCount < shared.maxSharedVms
+            : shared.vramReservedMinMb + 512 <= shared.vramUsableMb)
+        )
+        const isExclusivelyUsed = normalizedBus ? usedBuses.has(normalizedBus) : false
+
+        // Do NOT hide a GPU if InfiniGPU shared mode is ready and still has capacity
+        if (isExclusivelyUsed && !hasSharedCapacity) {
+          continue
+        }
+
+        if (normalizedBus) seenBuses.add(normalizedBus)
+
         const { ready, reason } = checkGpuPassthrough(pciBus)
-        return {
+        const vramTotalMb = shared?.vramTotalMb || controller.vram || 0
+
+        results.push({
           pciBus,
           vendor: controller.vendor,
           model: controller.name || controller.model,
-          memory: (controller.vram || 0) / 1024, // Convert MB to GB
+          memory: vramTotalMb / 1024, // Convert MB to GB
+          passthroughReady: ready && !isExclusivelyUsed,
+          passthroughBlockedReason: isExclusivelyUsed
+            ? 'GPU is currently assigned to another VM for VFIO passthrough.'
+            : reason,
+          renderNode: shared?.renderNode ?? null,
+          sharedReady: shared?.sharedReady ?? false,
+          vramTotalMb: shared ? shared.vramTotalMb : (controller.vram ?? null),
+          vramUsedMb: shared?.vramUsedMb ?? null,
+          vramUsableMb: shared?.vramUsableMb ?? null,
+          vramReservedMinMb: shared?.vramReservedMinMb ?? null,
+          vramAllocatedCurrentMb: shared?.vramAllocatedCurrentMb ?? null,
+          vramBurstFreeMb: shared?.vramBurstFreeMb ?? null,
+          utilizationPercent: shared?.utilizationPercent ?? null,
+          activeVmCount: shared?.activeVmCount ?? 0,
+          maxSharedVms: shared?.maxSharedVms ?? poolManager.getMaxVmsPerGpu()
+        })
+      }
+
+      // Include any /dev/dri/renderD* shared GPUs not reported by systeminformation
+      for (const shared of sharedGpus) {
+        const key = shared.pciBus.toLowerCase()
+        if (key && seenBuses.has(key)) continue
+        const { ready, reason } = checkGpuPassthrough(shared.pciBus)
+        results.push({
+          pciBus: shared.pciBus,
+          vendor: shared.vendor,
+          model: shared.model,
+          memory: shared.vramTotalMb / 1024,
           passthroughReady: ready,
-          passthroughBlockedReason: reason
-        }
-      })
+          passthroughBlockedReason: reason,
+          renderNode: shared.renderNode,
+          sharedReady: shared.sharedReady,
+          vramTotalMb: shared.vramTotalMb,
+          vramUsedMb: shared.vramUsedMb,
+          vramUsableMb: shared.vramUsableMb,
+          vramReservedMinMb: shared.vramReservedMinMb,
+          vramAllocatedCurrentMb: shared.vramAllocatedCurrentMb,
+          vramBurstFreeMb: shared.vramBurstFreeMb,
+          utilizationPercent: shared.utilizationPercent,
+          activeVmCount: shared.activeVmCount,
+          maxSharedVms: shared.maxSharedVms
+        })
+      }
+
+      return results
     } catch (error) {
       logger.error('Error getting graphics cards:', error)
       return []
+    }
+  }
+
+  @Query(() => GpuPoolTelemetry)
+  @Can('system:view')
+  async gpuPoolTelemetry (@Ctx() context: InfinibayContext): Promise<GpuPoolTelemetry> {
+    const poolManager = new GpuPoolManager(context.prisma)
+    const telemetry = await poolManager.getGpuTelemetry()
+    return {
+      enabled: telemetry.enabled,
+      driDir: telemetry.driDir,
+      maxVmsPerGpu: telemetry.maxVmsPerGpu,
+      totalGpus: telemetry.totalGpus,
+      sharedReadyGpus: telemetry.sharedReadyGpus,
+      totalVramMb: telemetry.totalVramMb,
+      usedVramMb: telemetry.usedVramMb,
+      totalUsableVramMb: telemetry.totalUsableVramMb,
+      totalReservedMinVramMb: telemetry.totalReservedMinVramMb,
+      totalBurstFreeVramMb: telemetry.totalBurstFreeVramMb,
+      totalActiveVms: telemetry.totalActiveVms,
+      totalCapacityVms: telemetry.totalCapacityVms,
+      gpus: telemetry.gpus.map((g) => {
+        const { ready, reason } = checkGpuPassthrough(g.pciBus)
+        return {
+          pciBus: g.pciBus,
+          vendor: g.vendor,
+          model: g.model,
+          memory: g.vramTotalMb / 1024,
+          passthroughReady: ready,
+          passthroughBlockedReason: reason,
+          renderNode: g.renderNode,
+          sharedReady: g.sharedReady,
+          vramTotalMb: g.vramTotalMb,
+          vramUsedMb: g.vramUsedMb,
+          vramUsableMb: g.vramUsableMb,
+          vramReservedMinMb: g.vramReservedMinMb,
+          vramAllocatedCurrentMb: g.vramAllocatedCurrentMb,
+          vramBurstFreeMb: g.vramBurstFreeMb,
+          utilizationPercent: g.utilizationPercent,
+          activeVmCount: g.activeVmCount,
+          maxSharedVms: g.maxSharedVms
+        }
+      })
     }
   }
 }

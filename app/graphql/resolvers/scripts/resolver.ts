@@ -24,7 +24,8 @@ import {
   ScheduleType
 } from './type';
 import { InfinibayContext, requireUser } from '../../../utils/context';
-import { ExecutionStatus, ExecutionType } from '@prisma/client';
+import { ExecutionStatus, ExecutionType, Prisma, Script, ScriptExecution } from '@prisma/client';
+import { ScriptInputDefinition } from '../../../services/scripts/ScriptParser';
 import { Can } from '@main/permissions';
 import { validateUsernameStrict } from '../../../services/shellEscape';
 
@@ -64,44 +65,100 @@ function extractRequestMetadata(ctx: InfinibayContext): { ipAddress?: string; us
   }
 }
 
-// Interface for scripts returned with _count from Prisma
-interface ScriptWithCount {
+// Interface for scripts returned with optional _count / parsed fields from Prisma or ScriptManager
+interface ScriptRecord extends Script {
+  content?: string;
+  parsedInputs?: ScriptInputDefinition[];
+  hasInputs?: boolean;
+  inputCount?: number;
+  createdBy?: unknown;
   _count?: {
     executions?: number;
     departmentAssignments?: number;
   };
-  [key: string]: unknown;
 }
 
 // Helper to extract count fields from a script that includes _count
-function getScriptCounts(script: ScriptWithCount): { executionCount: number; departmentCount: number } {
+function getScriptCounts(script: Pick<ScriptRecord, '_count'>): { executionCount: number; departmentCount: number } {
   return {
     executionCount: script._count?.executions || 0,
     departmentCount: script._count?.departmentAssignments || 0
   };
 }
 
-// Helper function to normalize execution inputValues (ensure never null)
-function normalizeExecution(execution: any): any {
+type ScriptExecutionWithRelations = ScriptExecution & {
+  script: ScriptRecord;
+  machine: {
+    id: string;
+    name: string;
+    status: string;
+    os: string;
+    department?: { id: string; name: string } | null;
+  };
+  triggeredBy?: {
+    id: string;
+    firstName: string;
+    lastName: string;
+    email: string;
+  } | null;
+};
+
+interface ScheduleTimingFields {
+  repeatIntervalMinutes: number | null;
+  scheduledFor: Date | string | null;
+  lastExecutedAt?: Date | string | null;
+}
+
+// Helper function to normalize execution inputValues (ensure never null) and nullable Prisma fields
+function normalizeExecution(execution: ScriptExecutionWithRelations): ScriptExecutionType {
+  const rawInputValues = execution.inputValues;
+  const inputValues =
+    rawInputValues !== null && typeof rawInputValues === 'object' && !Array.isArray(rawInputValues)
+      ? (rawInputValues as Record<string, unknown>)
+      : {};
+
   return {
     ...execution,
-    inputValues: execution.inputValues ?? {}
+    script: normalizeScript(execution.script),
+    machine: execution.machine as unknown as ScriptExecutionType['machine'],
+    triggeredBy: (execution.triggeredBy ?? undefined) as unknown as ScriptExecutionType['triggeredBy'],
+    inputValues,
+    startedAt: execution.startedAt ?? undefined,
+    completedAt: execution.completedAt ?? undefined,
+    exitCode: execution.exitCode ?? undefined,
+    stdout: execution.stdout ?? undefined,
+    stderr: execution.stderr ?? undefined,
+    error: execution.error ?? undefined,
+    executedAs: execution.executedAs ?? undefined,
+    scheduledFor: execution.scheduledFor ?? undefined,
+    repeatIntervalMinutes: execution.repeatIntervalMinutes ?? undefined,
+    lastExecutedAt: execution.lastExecutedAt ?? undefined,
+    maxExecutions: execution.maxExecutions ?? undefined
   };
 }
 
 // Helper function to normalize array of executions
-function normalizeExecutions(executions: any[]): any[] {
+function normalizeExecutions(executions: ScriptExecutionWithRelations[]): ScriptExecutionType[] {
   return executions.map(normalizeExecution);
 }
 
 // Helper function to normalize script (convert null to undefined for optional fields)
-function normalizeScript(script: any): any {
+function normalizeScript(script: ScriptRecord): ScriptType {
+  const { executionCount, departmentCount } = getScriptCounts(script);
   return {
     ...script,
     description: script.description ?? undefined,
     category: script.category ?? undefined,
-    createdBy: script.createdBy ?? undefined,
+    createdBy: (script.createdBy ?? undefined) as unknown as ScriptType['createdBy'],
+    hasInputs: script.hasInputs ?? false,
+    inputCount: script.inputCount ?? 0,
+    parsedInputs: (script.parsedInputs ?? []).map(input => ({
+      ...input,
+      required: input.required ?? false
+    })),
     isSystem: script.createdById == null,
+    executionCount,
+    departmentCount
   };
 }
 
@@ -115,19 +172,12 @@ export class ScriptResolver {
   async scripts(
     @Arg('filters', () => ScriptFiltersInput, { nullable: true }) filters: ScriptFiltersInput | null,
     @Ctx() ctx: InfinibayContext
-  ): Promise<any[]> {
+  ): Promise<ScriptType[]> {
     const scriptManager = new ScriptManager(ctx.prisma);
     const scripts = await scriptManager.listScripts(filters || undefined);
 
     // Map scripts to include computed fields
-    return scripts.map(script => ({
-      ...script,
-      hasInputs: false, // Will be computed when content is loaded
-      inputCount: 0,    // Will be computed when content is loaded
-      parsedInputs: [],
-      isSystem: (script as any).createdById == null,
-      ...getScriptCounts(script as unknown as ScriptWithCount)
-    }));
+    return scripts.map(script => normalizeScript(script));
   }
 
   /**
@@ -138,16 +188,12 @@ export class ScriptResolver {
   async script(
     @Arg('id', () => ID) id: string,
     @Ctx() ctx: InfinibayContext
-  ): Promise<any | null> {
+  ): Promise<ScriptType | null> {
     try {
       const scriptManager = new ScriptManager(ctx.prisma);
       const script = await scriptManager.getScript(id);
 
-      return {
-        ...script,
-        isSystem: (script as any).createdById == null,
-        ...getScriptCounts(script as unknown as ScriptWithCount)
-      };
+      return normalizeScript(script);
     } catch (error) {
       if ((error as Error).message.includes('not found')) {
         return null;
@@ -164,18 +210,11 @@ export class ScriptResolver {
   async departmentScripts(
     @Arg('departmentId', () => ID) departmentId: string,
     @Ctx() ctx: InfinibayContext
-  ): Promise<any[]> {
+  ): Promise<ScriptType[]> {
     const scriptManager = new ScriptManager(ctx.prisma);
     const scripts = await scriptManager.getDepartmentScripts(departmentId);
 
-    return scripts.map(script => ({
-      ...script,
-      hasInputs: false,
-      inputCount: 0,
-      parsedInputs: [],
-      isSystem: (script as any).createdById == null,
-      ...getScriptCounts(script as unknown as ScriptWithCount)
-    }));
+    return scripts.map(script => normalizeScript(script));
   }
 
   /**
@@ -188,7 +227,7 @@ export class ScriptResolver {
     @Arg('status', () => ExecutionStatus, { nullable: true }) status: ExecutionStatus | null,
     @Arg('limit', () => Int, { nullable: true, defaultValue: 50 }) limit: number,
     @Ctx() ctx: InfinibayContext
-  ): Promise<any[]> {
+  ): Promise<ScriptExecutionType[]> {
     // Bound the page size (mirrors scriptExecutionsFiltered) to prevent a single
     // request from forcing an arbitrarily large joined fetch.
     if (limit > 100) {
@@ -198,7 +237,7 @@ export class ScriptResolver {
       throw new UserInputError('Limit must be positive');
     }
 
-    const where: any = { machineId };
+    const where: Prisma.ScriptExecutionWhereInput = { machineId };
     if (status) {
       where.status = status;
     }
@@ -252,7 +291,7 @@ export class ScriptResolver {
   async scriptExecutionsFiltered(
     @Arg('filters', () => ScriptExecutionsFiltersInput) filters: ScriptExecutionsFiltersInput,
     @Ctx() ctx: InfinibayContext
-  ): Promise<any> {
+  ): Promise<ScriptExecutionsResponseType> {
     // Validate inputs
     if (filters.limit && filters.limit > 100) {
       throw new UserInputError('Limit cannot exceed 100');
@@ -270,7 +309,7 @@ export class ScriptResolver {
     }
 
     // Build Prisma where clause
-    const where: any = {};
+    const where: Prisma.ScriptExecutionWhereInput = {};
 
     // Filter by script ID
     if (filters.scriptId) {
@@ -298,13 +337,14 @@ export class ScriptResolver {
 
     // Filter by date range
     if (filters.startDate || filters.endDate) {
-      where.createdAt = {};
+      const createdAtFilter: Prisma.DateTimeFilter = {};
       if (filters.startDate) {
-        where.createdAt.gte = filters.startDate;
+        createdAtFilter.gte = filters.startDate;
       }
       if (filters.endDate) {
-        where.createdAt.lte = filters.endDate;
+        createdAtFilter.lte = filters.endDate;
       }
+      where.createdAt = createdAtFilter;
     }
 
     // Authorization check
@@ -436,7 +476,7 @@ export class ScriptResolver {
   async scriptExecution(
     @Arg('id', () => ID) id: string,
     @Ctx() ctx: InfinibayContext
-  ): Promise<any | null> {
+  ): Promise<ScriptExecutionType | null> {
     const execution = await ctx.prisma.scriptExecution.findUnique({
       where: { id },
       include: {
@@ -537,9 +577,11 @@ export class ScriptResolver {
 
       // Extract usernames from response
       // Infiniservice returns { users: [...], count: N } where each user has "name" field
-      const userData = response.data as { users?: any[], count?: number }
+      const userData = response.data as { users?: Array<{ name?: string }>, count?: number }
       const userList = userData.users || []
-      const users = userList.map((user: any) => user.name).filter(Boolean)
+      const users = userList
+        .map(user => user.name)
+        .filter((name): name is string => typeof name === 'string' && name.length > 0)
 
       // Always include OS-aware defaults
       const userSet = new Set([...defaultUsers, ...users])
@@ -593,13 +635,7 @@ export class ScriptResolver {
       return {
         success: true,
         message: 'Script created successfully',
-        script: {
-          ...script,
-          hasInputs: false,
-          inputCount: 0,
-          parsedInputs: [],
-          isSystem: (script as any).createdById == null
-        } as unknown as ScriptType
+        script: normalizeScript(script)
       };
     } catch (error) {
       return {
@@ -634,10 +670,7 @@ export class ScriptResolver {
       return {
         success: true,
         message: 'Script updated successfully',
-        script: normalizeScript({
-          ...updatedScript,
-          ...getScriptCounts(updatedScript as unknown as ScriptWithCount)
-        })
+        script: normalizeScript(updatedScript)
       };
     } catch (error) {
       return {
@@ -852,7 +885,7 @@ export class ScriptResolver {
       return {
         success: true,
         message: 'Script execution started',
-        execution: execution ? normalizeExecution(execution) : null
+        execution: execution ? normalizeExecution(execution) : undefined
       };
     } catch (error) {
       return {
@@ -933,7 +966,7 @@ export class ScriptResolver {
       return {
         success: true,
         message: 'Script execution cancelled',
-        execution: updatedExecution ? normalizeExecution(updatedExecution) : null
+        execution: updatedExecution ? normalizeExecution(updatedExecution) : undefined
       };
     } catch (error) {
       return {
@@ -950,9 +983,13 @@ export class ScriptResolver {
   /**
    * Helper: Compute schedule type from execution record
    */
-  private computeScheduleType(execution: any): ScheduleType {
+  private computeScheduleType(execution: ScheduleTimingFields): ScheduleType {
     if (execution.repeatIntervalMinutes !== null) {
       return ScheduleType.PERIODIC;
+    }
+
+    if (!execution.scheduledFor) {
+      return ScheduleType.IMMEDIATE;
     }
 
     const now = new Date();
@@ -968,9 +1005,9 @@ export class ScriptResolver {
   /**
    * Helper: Compute next execution time for periodic schedules
    */
-  private computeNextExecutionAt(execution: any): Date | null {
+  private computeNextExecutionAt(execution: ScheduleTimingFields): Date | undefined {
     if (!execution.repeatIntervalMinutes) {
-      return null;
+      return undefined;
     }
 
     const lastExecuted = execution.lastExecutedAt ? new Date(execution.lastExecutedAt) : new Date();
@@ -988,7 +1025,7 @@ export class ScriptResolver {
   async scheduledScripts(
     @Arg('filters', () => ScheduledScriptsFiltersInput, { nullable: true }) filters: ScheduledScriptsFiltersInput | null,
     @Ctx() ctx: InfinibayContext
-  ): Promise<any[]> {
+  ): Promise<ScheduledScriptType[]> {
     // scopedWhere requires an authenticated user; bail closed otherwise.
     if (!ctx.user) {
       return [];
@@ -1005,19 +1042,25 @@ export class ScriptResolver {
     const scheduler = new ScriptScheduler(ctx.prisma);
 
     // Convert ScheduleType enum to query filters
-    const queryFilters: any = { ...filters };
-    if (filters?.scheduleType) {
-      queryFilters.scheduleType = filters.scheduleType === ScheduleType.PERIODIC ? 'periodic' : 'one-time';
-    }
+    type ScheduledScriptsQueryFilters = Parameters<ScriptScheduler['getScheduledScripts']>[0];
+    const queryFilters: ScheduledScriptsQueryFilters = {
+      machineId: filters?.machineId,
+      departmentId: filters?.departmentId,
+      scriptId: filters?.scriptId,
+      status: filters?.status,
+      limit: filters?.limit,
+      scheduleType: filters?.scheduleType
+        ? (filters.scheduleType === ScheduleType.PERIODIC ? 'periodic' : 'one-time')
+        : undefined,
+      // Row-level scope narrowing: constrain results to the machines the caller may
+      // view (own/department/any). Without this the list leaked every tenant's
+      // scheduled executions (including their inputValues). Any machineId/departmentId
+      // filter is intersected with this scope inside getScheduledScripts, so an
+      // out-of-scope target simply yields no rows.
+      machineWhere: (await ctx.scopedWhere!('script:view', {})) as Prisma.MachineWhereInput
+    };
 
-    // Row-level scope narrowing: constrain results to the machines the caller may
-    // view (own/department/any). Without this the list leaked every tenant's
-    // scheduled executions (including their inputValues). Any machineId/departmentId
-    // filter is intersected with this scope inside getScheduledScripts, so an
-    // out-of-scope target simply yields no rows.
-    queryFilters.machineWhere = await ctx.scopedWhere!('script:view', {});
-
-    const executions = await scheduler.getScheduledScripts(queryFilters);
+    const executions = await scheduler.getScheduledScripts(queryFilters) as ScriptExecutionWithRelations[];
 
     // Map to ScheduledScriptType with computed fields
     return executions.map(execution => ({
@@ -1036,7 +1079,7 @@ export class ScriptResolver {
   async scheduledScript(
     @Arg('id', () => ID) id: string,
     @Ctx() ctx: InfinibayContext
-  ): Promise<any | null> {
+  ): Promise<ScheduledScriptType | null> {
     const execution = await ctx.prisma.scriptExecution.findUnique({
       where: { id },
       include: {

@@ -15,28 +15,35 @@
 
 import { PrismaClient, Department, RuleSetType } from '@prisma/client'
 import { BridgeManager, DepartmentNatService, TapDeviceManager, KeyedMutex } from '@infinibay/infinization'
-import { exec, spawn } from 'child_process'
-import { promisify } from 'util'
-import { createHash } from 'crypto'
-
-const execAsync = promisify(exec)
-
-/**
- * Sanitize a string for safe interpolation into shell commands.
- * Throws if the string contains characters outside [a-zA-Z0-9._-].
- */
-function sanitizeShellArg (value: string, label = 'argument'): string {
-  if (!/^[a-zA-Z0-9._-]+$/.test(value)) {
-    throw new Error(`Unsafe shell ${label}: "${value}" contains disallowed characters`)
-  }
-  return value
-}
+import { spawn } from 'child_process'
 import { promises as fs } from 'fs'
 import path from 'path'
 import logger from '@main/logger'
 import { FirewallPolicyService } from '../firewall/FirewallPolicyService'
 import { FirewallRuleService } from '../firewall/FirewallRuleService'
 import { FirewallOrchestrationService } from '../firewall/FirewallOrchestrationService'
+import {
+  RESERVED_SUBNETS,
+  SubnetConfig,
+  calculateNetworkAddresses,
+  execAsync,
+  execFileAsync,
+  generateBridgeName,
+  isValidIPv4,
+  parseSubnet,
+  saltedBridgeName,
+  sanitizeShellArg,
+  subnetsOverlap
+} from './networkShellHelpers'
+import {
+  DNSMASQ_CONFIG_DIR,
+  DNSMASQ_LOG_DIR,
+  DNSMASQ_RUN_DIR,
+  buildDnsmasqConfig,
+  getDnsmasqPaths
+} from './dnsmasqConfigBuilder'
+
+export type { SubnetConfig }
 
 // ===========================================================================
 // Network Cleanup Types
@@ -78,38 +85,10 @@ export interface ForceDestroyResult {
 const debug = logger.child({ module: 'dept-network' })
 
 /** Configuration directories */
-const DNSMASQ_CONFIG_DIR = '/etc/infinibay/dnsmasq.d'
-const DNSMASQ_RUN_DIR = '/opt/infinibay/run/dnsmasq'
-const DNSMASQ_LOG_DIR = '/var/log/infinibay'
 const SYSCTL_CONFIG_DIR = '/etc/sysctl.d'
 const SYSCTL_CONFIG_FILE = '/etc/sysctl.d/99-infinibay-bridge.conf'
 const MODULES_LOAD_DIR = '/etc/modules-load.d'
 const MODULES_LOAD_FILE = '/etc/modules-load.d/infinibay-bridge.conf'
-
-/** Bridge name prefix (max 15 chars total for Linux) */
-const BRIDGE_PREFIX = 'infinibr-'
-
-/** Reserved subnets that cannot be used */
-const RESERVED_SUBNETS = [
-  '127.0.0.0/8',      // Loopback
-  '169.254.0.0/16',   // Link-local
-  '224.0.0.0/4',      // Multicast
-  '240.0.0.0/4',      // Reserved
-  '0.0.0.0/8'         // Invalid
-]
-
-export interface SubnetConfig {
-  subnet: string          // "10.10.100.0/24"
-  networkAddress: string  // "10.10.100.0"
-  gatewayIP: string       // "10.10.100.1"
-  dhcpStart: string       // "10.10.100.10"
-  dhcpEnd: string         // "10.10.100.254"
-  netmask: string         // "24"
-  bridgeName: string      // "infinibr-abc123"
-  dnsServers?: string[]   // DNS servers for DHCP clients (defaults to Google/Cloudflare)
-  ntpServers?: string[]   // NTP servers (IP addresses only) for DHCP option 42 (hostnames will be filtered out)
-  mtu?: number            // MTU for network interfaces (default: 1500)
-}
 
 // ===========================================================================
 // Diagnostic Types
@@ -1075,44 +1054,7 @@ export class DepartmentNetworkService {
    * Parses a CIDR subnet string into configuration.
    */
   private parseSubnet (subnet: string, departmentId: string): SubnetConfig {
-    // Validate CIDR format
-    const match = subnet.match(/^(\d+\.\d+\.\d+\.\d+)\/(\d+)$/)
-    if (!match) {
-      throw new Error(`Invalid subnet format: ${subnet}. Expected CIDR notation (e.g., 10.10.100.0/24)`)
-    }
-
-    const [, networkAddress, netmask] = match
-    const netmaskNum = parseInt(netmask, 10)
-
-    if (netmaskNum < 8 || netmaskNum > 30) {
-      throw new Error(`Invalid netmask /${netmask}. Must be between /8 and /30`)
-    }
-
-    // Parse network address octets
-    const octets = networkAddress.split('.').map(Number)
-    if (octets.some(o => o < 0 || o > 255)) {
-      throw new Error(`Invalid IP address in subnet: ${subnet}`)
-    }
-
-    // Gateway is .1 of the subnet
-    const gatewayIP = `${octets[0]}.${octets[1]}.${octets[2]}.1`
-
-    // DHCP range: .10 to .254
-    const dhcpStart = `${octets[0]}.${octets[1]}.${octets[2]}.10`
-    const dhcpEnd = `${octets[0]}.${octets[1]}.${octets[2]}.254`
-
-    // Generate bridge name (max 15 chars for Linux)
-    const bridgeName = this.generateBridgeName(departmentId)
-
-    return {
-      subnet,
-      networkAddress,
-      gatewayIP,
-      dhcpStart,
-      dhcpEnd,
-      netmask,
-      bridgeName
-    }
+    return parseSubnet(subnet, departmentId)
   }
 
   /**
@@ -1123,31 +1065,7 @@ export class DepartmentNetworkService {
     subnetMask: string
     broadcastAddress: string
   } {
-    const netmaskNum = parseInt(config.netmask, 10)
-
-    // Calculate subnet mask from CIDR notation
-    // e.g., /24 -> 255.255.255.0, /16 -> 255.255.0.0
-    const maskBits = netmaskNum === 0 ? 0 : ~((1 << (32 - netmaskNum)) - 1) >>> 0
-    const subnetMask = [
-      (maskBits >>> 24) & 255,
-      (maskBits >>> 16) & 255,
-      (maskBits >>> 8) & 255,
-      maskBits & 255
-    ].join('.')
-
-    // Calculate broadcast address from network address and netmask
-    const octets = config.networkAddress.split('.').map(Number)
-    const networkNum = (octets[0] << 24) | (octets[1] << 16) | (octets[2] << 8) | octets[3]
-    const hostBits = ~maskBits >>> 0
-    const broadcastNum = (networkNum | hostBits) >>> 0
-    const broadcastAddress = [
-      (broadcastNum >>> 24) & 255,
-      (broadcastNum >>> 16) & 255,
-      (broadcastNum >>> 8) & 255,
-      broadcastNum & 255
-    ].join('.')
-
-    return { subnetMask, broadcastAddress }
+    return calculateNetworkAddresses(config)
   }
 
   /**
@@ -1155,7 +1073,7 @@ export class DepartmentNetworkService {
    * "infinibr-" (9 chars) + 6 chars = 15 chars (Linux IFNAMSIZ limit).
    */
   private generateBridgeName (departmentId: string): string {
-    return `${BRIDGE_PREFIX}${departmentId.substring(0, 6)}`
+    return generateBridgeName(departmentId)
   }
 
   /**
@@ -1163,8 +1081,7 @@ export class DepartmentNetworkService {
    * resolve a collision when the primary candidate is already taken by another dept.
    */
   private saltedBridgeName (departmentId: string, salt: number): string {
-    const hash = createHash('sha256').update(`${departmentId}:${salt}`).digest('hex').substring(0, 6)
-    return `${BRIDGE_PREFIX}${hash}`
+    return saltedBridgeName(departmentId, salt)
   }
 
   /**
@@ -1220,19 +1137,7 @@ export class DepartmentNetworkService {
    * Checks if two CIDR subnets overlap.
    */
   private subnetsOverlap (subnet1: string, subnet2: string): boolean {
-    const parse = (cidr: string) => {
-      const [ip, mask] = cidr.split('/')
-      const octets = ip.split('.').map(Number)
-      const ipNum = (octets[0] << 24) | (octets[1] << 16) | (octets[2] << 8) | octets[3]
-      const maskBits = parseInt(mask, 10)
-      const maskNum = maskBits === 0 ? 0 : ~((1 << (32 - maskBits)) - 1)
-      return { start: ipNum & maskNum, end: (ipNum & maskNum) + ~maskNum }
-    }
-
-    const r1 = parse(subnet1)
-    const r2 = parse(subnet2)
-
-    return r1.start <= r2.end && r2.start <= r1.end
+    return subnetsOverlap(subnet1, subnet2)
   }
 
   /**
@@ -1427,7 +1332,7 @@ net.bridge.bridge-nf-call-arptables=0
    */
   private async validateDnsmasqConfig (configPath: string): Promise<void> {
     try {
-      await execAsync(`dnsmasq --test --conf-file=${configPath}`, {
+      await execFileAsync('dnsmasq', ['--test', `--conf-file=${configPath}`], {
         encoding: 'utf8'
       })
       debug.info(`dnsmasq config validated: ${configPath}`)
@@ -1443,16 +1348,7 @@ net.bridge.bridge-nf-call-arptables=0
    * @returns true if valid IPv4 address, false otherwise
    */
   private isValidIPv4 (ip: string): boolean {
-    const ipv4Regex = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/
-    const match = ip.match(ipv4Regex)
-    if (!match) return false
-
-    // Check each octet is 0-255
-    for (let i = 1; i <= 4; i++) {
-      const octet = parseInt(match[i], 10)
-      if (octet < 0 || octet > 255) return false
-    }
-    return true
+    return isValidIPv4(ip)
   }
 
   /**
@@ -1460,159 +1356,37 @@ net.bridge.bridge-nf-call-arptables=0
    * Configures optimized DHCP settings for VM compatibility, especially Ubuntu autoinstall.
    */
   private async startDnsmasq (config: SubnetConfig): Promise<number> {
-    const configPath = path.join(DNSMASQ_CONFIG_DIR, `${config.bridgeName}.conf`)
-    const pidPath = path.join(DNSMASQ_RUN_DIR, `${config.bridgeName}.pid`)
-    const leasePath = path.join(DNSMASQ_RUN_DIR, `${config.bridgeName}.leases`)
-    const logPath = path.join(DNSMASQ_LOG_DIR, `dnsmasq-${config.bridgeName}.log`)
+    const { configPath, pidPath, leasePath, logPath } = getDnsmasqPaths(config.bridgeName)
 
-    // Calculate network addresses for DHCP options
-    const networkAddresses = this.calculateNetworkAddresses(config)
+    const {
+      configContent,
+      subnetMask,
+      droppedDnsServers,
+      ntpServers,
+      droppedNtpServers
+    } = buildDnsmasqConfig(config, { leasePath, logPath })
 
-    // DNS and NTP servers with fallback to public defaults.
-    // Defense-in-depth: dnsmasq's `dhcp-option=6` / `server=` directives require IP
-    // addresses. The updateDepartmentNetwork resolver accepts hostnames for dnsServers,
-    // and a non-IP value here makes `dnsmasq --test` (validateDnsmasqConfig) fail — which
-    // aborts startDnsmasq and tears down the whole department network on a restart/reboot.
-    // Filter to valid IPv4 only (mirroring the ntpServers handling below) and fall back to
-    // public defaults if nothing valid remains, so the config always starts.
-    const validDnsServers = (config.dnsServers ?? []).filter(dns => this.isValidIPv4(dns))
-    const dnsServers = validDnsServers.length > 0
-      ? validDnsServers
-      : ['8.8.8.8', '8.8.4.4', '1.1.1.1']
-    if (config.dnsServers && config.dnsServers.length > validDnsServers.length) {
-      const droppedDns = config.dnsServers.filter(dns => !this.isValidIPv4(dns))
-      debug.warn(`Filtered out invalid DNS servers (not IP addresses): ${droppedDns.join(', ')}`)
+    if (droppedDnsServers.length > 0) {
+      debug.warn(`Filtered out invalid DNS servers (not IP addresses): ${droppedDnsServers.join(', ')}`)
     }
-    // Filter NTP servers to only include valid IP addresses (DHCP option 42 requires IPs, not hostnames)
-    const ntpServers = config.ntpServers && config.ntpServers.length > 0
-      ? config.ntpServers.filter(ntp => this.isValidIPv4(ntp))
-      : [] // Empty array if no valid IPs - we'll skip DHCP option 42
-
-    // Log if NTP servers were filtered out
     if (config.ntpServers && config.ntpServers.length > 0 && ntpServers.length === 0) {
       debug.warn(`All NTP servers filtered out (DHCP option 42 requires IP addresses): ${config.ntpServers.join(', ')}`)
-    } else if (config.ntpServers && config.ntpServers.length > ntpServers.length) {
-      const filtered = config.ntpServers.filter(ntp => !this.isValidIPv4(ntp))
-      debug.warn(`Filtered out invalid NTP servers (not IP addresses): ${filtered.join(', ')}`)
+    } else if (droppedNtpServers.length > 0) {
+      debug.warn(`Filtered out invalid NTP servers (not IP addresses): ${droppedNtpServers.join(', ')}`)
     }
 
-    // MTU configuration with fallback to standard Ethernet MTU
-    const mtu = config.mtu ?? 1500
-
-    // Create config file with optimized DHCP settings
-    // See: https://thekelleys.org.uk/dnsmasq/docs/dnsmasq-man.html
-    const configContent = `# ============================================================================
-# Infinibay dnsmasq Configuration - ${config.bridgeName}
-# ============================================================================
-# Auto-generated configuration file - DO NOT EDIT MANUALLY
-# Optimized for VM environments with fast DHCP acquisition
-# Documentation: https://thekelleys.org.uk/dnsmasq/docs/dnsmasq-man.html
-# ============================================================================
-
-# ----------------------------------------------------------------------------
-# Interface Binding
-# ----------------------------------------------------------------------------
-# Bind only to the department bridge interface
-interface=${config.bridgeName}
-except-interface=lo
-bind-interfaces
-
-# ----------------------------------------------------------------------------
-# DHCP Server Configuration
-# ----------------------------------------------------------------------------
-# Authoritative mode: respond immediately without waiting for other DHCP servers
-# This significantly reduces IP acquisition time (from ~10s to ~2s)
-dhcp-authoritative
-
-# DHCP address pool and lease configuration
-# Lease time: 4h (suitable for development/lab environments)
-dhcp-range=${config.dhcpStart},${config.dhcpEnd},${networkAddresses.subnetMask},4h
-dhcp-lease-max=253
-
-# ----------------------------------------------------------------------------
-# DHCP Options (RFC 2132)
-# ----------------------------------------------------------------------------
-# Using numeric option codes for maximum client compatibility
-
-# Option 1: Subnet Mask
-dhcp-option=1,${networkAddresses.subnetMask}
-
-# Option 3: Default Gateway/Router
-dhcp-option=3,${config.gatewayIP}
-
-# Option 6: DNS Servers (configurable per department)
-dhcp-option=6,${dnsServers.join(',')}
-
-# Option 15: Domain Name
-dhcp-option=15,infinibay.local
-
-# Option 26: Interface MTU (Maximum Transmission Unit)
-dhcp-option=26,${mtu}
-
-# Option 28: Broadcast Address
-dhcp-option=28,${networkAddresses.broadcastAddress}
-
-# Option 42: NTP Servers (configurable per department, requires IP addresses)
-${ntpServers.length > 0 ? `dhcp-option=42,${ntpServers.join(',')}` : '# NTP servers not configured (requires IP addresses, not hostnames)'}
-
-# ----------------------------------------------------------------------------
-# DHCP Optimization for Virtual Machines
-# ----------------------------------------------------------------------------
-# Always broadcast DHCP responses (required for VMs without IP yet)
-dhcp-broadcast
-
-# Enable rapid commit (2-message exchange instead of 4-message)
-# Speeds up DHCP for RFC 4039 compliant clients
-dhcp-rapid-commit
-
-# Force DHCP responses even without ARP entry
-# Helps with VMs that have slow network stack initialization
-dhcp-no-override
-
-# No artificial delay in DHCP responses
-dhcp-reply-delay=0
-
-# Ignore client-provided hostnames to avoid naming conflicts
-dhcp-ignore-names
-
-# ----------------------------------------------------------------------------
-# DNS Configuration
-# ----------------------------------------------------------------------------
-# Don't read /etc/resolv.conf for upstream DNS servers
-no-resolv
-
-# Query upstream servers in strict order (with timeout fallback)
-strict-order
-
-# Upstream DNS servers (configurable per department)
-${dnsServers.map(dns => `server=${dns}`).join('\n')}
-
-# DNS cache size (number of entries)
-cache-size=1000
-
-# ----------------------------------------------------------------------------
-# File Paths
-# ----------------------------------------------------------------------------
-# DHCP lease database
-dhcp-leasefile=${leasePath}
-
-# Logging configuration
-log-facility=${logPath}
-log-dhcp
-log-queries
-`
     await fs.writeFile(configPath, configContent)
 
     debug.info(`Created dnsmasq config: ${configPath}`)
     debug.info(`DHCP range: ${config.dhcpStart} - ${config.dhcpEnd}`)
-    debug.info(`Gateway: ${config.gatewayIP}, Subnet: ${networkAddresses.subnetMask}`)
+    debug.info(`Gateway: ${config.gatewayIP}, Subnet: ${subnetMask}`)
 
     // Validate configuration before starting
     await this.validateDnsmasqConfig(configPath)
 
     // Start dnsmasq
     try {
-      await execAsync(`dnsmasq --conf-file=${configPath} --pid-file=${pidPath}`)
+      await execFileAsync('dnsmasq', [`--conf-file=${configPath}`, `--pid-file=${pidPath}`])
 
       // Read PID from file
       const pidContent = await fs.readFile(pidPath, 'utf8')
@@ -1629,7 +1403,7 @@ log-queries
 
       // Log DHCP leases for debugging
       try {
-        const { stdout: leasesContent } = await execAsync(`cat ${leasePath} 2>/dev/null || echo "No leases yet"`)
+        const leasesContent = await fs.readFile(leasePath, 'utf8').catch(() => 'No leases yet')
         debug.info(`[DHCP] Current leases:\n${leasesContent}`)
       } catch {
         debug.info('[DHCP] Lease file not accessible yet')
@@ -1660,7 +1434,7 @@ log-queries
       }
 
       // Log bridge configuration for debugging
-      const { stdout: bridgeInfo } = await execAsync(`ip addr show ${bridgeName} 2>/dev/null || true`)
+      const { stdout: bridgeInfo } = await execFileAsync('ip', ['addr', 'show', bridgeName]).catch(() => ({ stdout: '' }))
       if (bridgeInfo) {
         debug.info(`[BRIDGE] Configuration for ${bridgeName}:`)
         debug.info(bridgeInfo.trim())
@@ -1891,14 +1665,19 @@ log-queries
   private async verifyDnsmasqStopped (bridgeName: string): Promise<boolean> {
     try {
       // Check using pgrep
-      const { stdout: output } = await execAsync(`pgrep -f "dnsmasq.*${bridgeName}" || true`)
+      const safeBridge = sanitizeShellArg(bridgeName, 'bridgeName')
+      const { stdout: output } = await execFileAsync('pgrep', ['-f', `dnsmasq.*${safeBridge}`]).catch(() => ({ stdout: '' }))
       if (output.trim()) {
         debug.warn(`dnsmasq still running for ${bridgeName}: PIDs ${output.trim()}`)
         return false
       }
 
       // Also check if port 67 is still in use by dnsmasq for this bridge
-      const { stdout: ssOutput } = await execAsync(`ss -ulnp | grep ":67 " | grep "${bridgeName}" || true`)
+      const { stdout: ssRaw } = await execFileAsync('ss', ['-ulnp']).catch(() => ({ stdout: '' }))
+      const ssOutput = ssRaw
+        .split('\n')
+        .filter(line => line.includes(':67 ') && line.includes(safeBridge))
+        .join('\n')
       if (ssOutput.trim()) {
         debug.warn(`dnsmasq may still be listening for ${bridgeName}`)
         return false
@@ -2008,7 +1787,7 @@ log-queries
     // Check dnsmasq
     // Check dnsmasq
     try {
-      const { stdout: psOutput } = await execAsync(`pgrep -f "dnsmasq.*${bridgeName}" || true`)
+      const { stdout: psOutput } = await execFileAsync('pgrep', ['-f', `dnsmasq.*${sanitizeShellArg(bridgeName, 'bridgeName')}`]).catch(() => ({ stdout: '' }))
       if (psOutput.trim()) {
         result.dnsmasqStopped = false
         result.allClean = false
@@ -2111,7 +1890,7 @@ log-queries
       }
       // Then force kill by name
       try {
-        await execAsync(`pkill -9 -f "dnsmasq.*${bridgeName}"`)
+        await execFileAsync('pkill', ['-9', '-f', `dnsmasq.*${sanitizeShellArg(bridgeName, 'bridgeName')}`])
       } catch {
         // No process found - OK
       }
@@ -2140,8 +1919,8 @@ log-queries
     } catch (error) {
       // Try aggressive deletion with ip link
       try {
-        await execAsync(`ip link set ${bridgeName} down 2>/dev/null || true`)
-        await execAsync(`ip link del ${bridgeName} 2>/dev/null || true`)
+        await execFileAsync('ip', ['link', 'set', bridgeName, 'down']).catch(() => {})
+        await execFileAsync('ip', ['link', 'del', bridgeName]).catch(() => {})
         result.operations.bridgeDestruction.success = true
       } catch {
         result.operations.bridgeDestruction.error = error instanceof Error ? error.message : String(error)
@@ -2225,7 +2004,7 @@ log-queries
     if (created.dnsmasq) {
       // Try to kill dnsmasq by name
       try {
-        await execAsync(`pkill -f "dnsmasq.*${config.bridgeName}"`)
+        await execFileAsync('pkill', ['-f', `dnsmasq.*${sanitizeShellArg(config.bridgeName, 'bridgeName')}`])
       } catch {
         // Ignore
       }
@@ -2275,7 +2054,7 @@ log-queries
       // Get detailed status from ip command
       // Get detailed status from ip command
       try {
-        const { stdout: ipOutput } = await execAsync(`ip -details link show ${bridgeName}`)
+        const { stdout: ipOutput } = await execFileAsync('ip', ['-details', 'link', 'show', bridgeName])
 
         // Check if UP (admin state)
         // Bridge can be administratively UP but operationally DOWN (no carrier/no VMs attached)
@@ -2348,7 +2127,7 @@ log-queries
 
         // Read last 50 lines of log
         try {
-          const { stdout: logContent } = await execAsync(`tail -50 ${logPath}`)
+          const { stdout: logContent } = await execFileAsync('tail', ['-n', '50', logPath])
           result.recentLogLines = logContent.split('\n').filter(line => line.trim() !== '')
         } catch {
           // Ignore read errors
@@ -2374,7 +2153,7 @@ log-queries
       // Check if any dnsmasq is running for this bridge
       if (!result.isRunning && department.bridgeName) {
         try {
-          const { stdout: psOutput } = await execAsync(`pgrep -f "dnsmasq.*${department.bridgeName}" || true`)
+          const { stdout: psOutput } = await execFileAsync('pgrep', ['-f', `dnsmasq.*${sanitizeShellArg(department.bridgeName, 'bridgeName')}`]).catch(() => ({ stdout: '' }))
           if (psOutput.trim()) {
             result.isRunning = true
             result.pidMatches = false // Running but PID doesn't match stored

@@ -5,6 +5,10 @@ import { sanitizeErrorForUser } from '@utils/sanitizeError'
 import { resolveConnectHost, hostFromHeader } from '@utils/resolveConnectHost'
 import { getSpiceProxyService } from '../../../services/console/SpiceProxyService'
 import {
+  getInfiniGpuSessionManager,
+  notifyHostDaemonAttach
+} from '../../../services/console/InfiniGpuSessionManager'
+import {
   Machine,
   MachineOrderBy,
   CreateMachineInputType,
@@ -111,11 +115,10 @@ async function transformMachine (prismaMachine: MachineWithRelations, prisma?: P
     }
     if (graphicPort && graphicPort > 0) {
       const protocol = prismaMachine.configuration.graphicProtocol || 'vnc'
-      const password = prismaMachine.configuration.graphicPassword
-      // Build URL without embedding literal 'null' - omit password portion if not set
-      cfg.graphic = password
-        ? `${protocol}://${password}@${graphicHost}:${graphicPort}`
-        : `${protocol}://${graphicHost}:${graphicPort}`
+      // Never embed graphicPassword in configuration.graphic (exposed by vm:view
+      // list/detail queries). Console credentials are served exclusively via the
+      // graphicConnection query gated by @Can('vm:console').
+      cfg.graphic = `${protocol}://${graphicHost}:${graphicPort}`
     }
     if (Object.keys(cfg).length > 0) configurationField = cfg
   }
@@ -247,7 +250,7 @@ export class MachineQueries {
   @Can('vm:console', { id: (a) => a.id })
   async graphicConnection (
     @Arg('id') id: string,
-    @Ctx() { prisma, req }: InfinibayContext
+    @Ctx() { prisma, req, user }: InfinibayContext
   ): Promise<GraphicConfigurationType | null> {
     const machine = await prisma.machine.findFirst({
       where: { id },
@@ -280,8 +283,10 @@ export class MachineQueries {
       )
     }
 
-    const protocol = machine.configuration.graphicProtocol || 'vnc'
+    const storedProtocol = machine.configuration.graphicProtocol || 'vnc'
     const password = machine.configuration.graphicPassword || ''
+    const infiniGpuEnabled = (process.env.INFINIGPU_ENABLED ?? 'false').toLowerCase() === 'true'
+    const fallbackProtocol = storedProtocol === 'infinigpu' ? 'spice' : storedProtocol
 
     // The address the CLIENT dials is always the master (where the relay runs),
     // resolved from the host it reached the API on (never the node — that is the
@@ -299,6 +304,9 @@ export class MachineQueries {
     const isLocal = machine.node == null || machine.node.role === 'master'
     const upstreamHost = isLocal ? '127.0.0.1' : (machine.node?.address ?? '')
 
+    // Build SPICE/VNC fallback link first so InfiniGPU sessions can advertise
+    // fallbackSpiceAvailable and seamlessly degrade if InfiniGPU is disabled/unavailable.
+    let fallbackLink: string
     const proxyEnabled = (process.env.SPICE_PROXY_ENABLED ?? '1') !== '0'
     if (proxyEnabled) {
       if (!isLocal && (upstreamHost === '' || upstreamHost === '0.0.0.0')) {
@@ -306,30 +314,55 @@ export class MachineQueries {
       }
       try {
         const session = await getSpiceProxyService().ensureSession(id, upstreamHost, port)
-        return {
-          link: `${protocol}://${ingressHost}:${session.listenPort}`,
-          password,
-          protocol
-        }
+        fallbackLink = `${fallbackProtocol}://${ingressHost}:${session.listenPort}`
       } catch (err) {
         // The relay is an enhancement, not a hard dependency: on capacity/bind
         // failure fall back to a direct link so the console still works where the
         // node is directly reachable.
         this.debug.warn(`SPICE proxy session failed for VM ${id}, falling back to direct: ${(err as Error).message}`)
+        const directHost = resolveConnectHost({
+          configuredHost: machine.configuration.graphicHost,
+          nodeAddress: machine.node?.address,
+          envHost: process.env.GRAPHIC_HOST,
+          requestHost: hostFromHeader(req?.headers['x-forwarded-host'] ?? req?.headers.host)
+        })
+        fallbackLink = `${fallbackProtocol}://${directHost}:${port}`
+      }
+    } else {
+      // Direct fallback (proxy disabled or unavailable): dial the hosting host.
+      const directHost = resolveConnectHost({
+        configuredHost: machine.configuration.graphicHost,
+        nodeAddress: machine.node?.address,
+        envHost: process.env.GRAPHIC_HOST,
+        requestHost: hostFromHeader(req?.headers['x-forwarded-host'] ?? req?.headers.host)
+      })
+      fallbackLink = `${fallbackProtocol}://${directHost}:${port}`
+    }
+
+    // InfiniGPU ephemeral signed session ticket when enabled & configured
+    if (storedProtocol === 'infinigpu' && infiniGpuEnabled) {
+      try {
+        const session = getInfiniGpuSessionManager().createSession({
+          machineId: machine.id,
+          userId: user?.id ?? null,
+          renderNode: machine.configuration.gpuRenderNode ?? null,
+          fallbackSpiceLink: fallbackLink
+        })
+        await notifyHostDaemonAttach(machine.id, port)
+        return {
+          link: `infinigpu://${session.ticket}@${ingressHost}/infinigpu/session/${session.ticket}`,
+          password,
+          protocol: 'infinigpu'
+        }
+      } catch (err) {
+        this.debug.warn(`InfiniGPU session minting failed for VM ${id}, falling back to SPICE: ${(err as Error).message}`)
       }
     }
 
-    // Direct fallback (proxy disabled or unavailable): dial the hosting host.
-    const directHost = resolveConnectHost({
-      configuredHost: machine.configuration.graphicHost,
-      nodeAddress: machine.node?.address,
-      envHost: process.env.GRAPHIC_HOST,
-      requestHost: hostFromHeader(req?.headers['x-forwarded-host'] ?? req?.headers.host)
-    })
     return {
-      link: `${protocol}://${directHost}:${port}`,
+      link: fallbackLink,
       password,
-      protocol
+      protocol: fallbackProtocol
     }
   }
 }

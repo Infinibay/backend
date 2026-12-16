@@ -1,9 +1,11 @@
 import logger from '@main/logger'
+import { Prisma } from '@prisma/client'
 import { Builder, parseString } from 'xml2js'
-import { exec } from 'child_process'
+import { exec, execFile } from 'child_process'
 import { promisify } from 'util'
 
 const execAsync = promisify(exec)
+const execFileAsync = promisify(execFile)
 import * as fs from 'fs'
 import * as path from 'path'
 
@@ -11,6 +13,7 @@ import { UnattendedManagerBase } from './unattendedManagerBase'
 import { escapeForCmd, escapeForPowerShellArg } from './shellEscape'
 import { deriveVmSecret } from './socket-watcher/AgentMessageSigner'
 import { ianaToWindowsTimeZone } from '@utils/ianaToWindowsTimeZone'
+import { buildInstallLogUrl } from './installLogs/InstallLogService'
 
 export interface ComponentConfig {
   name: string;
@@ -26,6 +29,45 @@ export interface LanguageConfig {
   inputLocale: string;
   systemLocale: string;
   userLocale: string;
+}
+
+interface UnattendedApplication {
+  name?: string | null;
+  installCommand?: Prisma.JsonValue | { windows?: string } | null;
+  parameters?: Prisma.JsonValue | Record<string, unknown> | null;
+}
+
+interface SynchronousCommandEntry {
+  $: { 'wcm:action': 'add' };
+  Order: number;
+  Description: string;
+  RequiresUserInput: boolean;
+  CommandLine: string;
+}
+
+interface UnattendSettingsPass {
+  $: { pass: string };
+  component: Array<Record<string, unknown>>;
+}
+
+interface UnattendRootDocument {
+  unattend: {
+    $: {
+      xmlns: string;
+      'xmlns:wcm': string;
+    };
+    settings: UnattendSettingsPass[];
+  };
+}
+
+interface ParsedSettingsNode {
+  $?: { pass?: string };
+}
+
+interface ParsedUnattendXml {
+  unattend?: {
+    settings?: ParsedSettingsNode | ParsedSettingsNode[];
+  };
 }
 
 /**
@@ -171,21 +213,70 @@ export class UnattendedWindowsManager extends UnattendedManagerBase {
   private username: string = ''
   private password: string = ''
   private productKey: string | undefined = undefined
-  private applications: any[] = []
-  private scripts: any[] = []
+  private applications: UnattendedApplication[] = []
+  private scripts: unknown[] = []
   private vmId: string = ''
   private timezone: string = 'UTC' // IANA zone from the create flow; mapped to a Windows zone id for <TimeZone>
   private languageConfig: LanguageConfig
   private enableCommandLogging: boolean = true
+  private _installLogUrl?: string
+
+  private getInstallLogUrl (): string | undefined {
+    if (!this.vmId) return undefined
+    if (!this._installLogUrl) {
+      this._installLogUrl = buildInstallLogUrl(this.vmId)
+    }
+    return this._installLogUrl
+  }
+
+  /**
+   * Builds a lightweight, non-blocking PowerShell `Send-InstallLog` FirstLogon
+   * command encoded as UTF-16LE Base64 (-EncodedCommand) to avoid XML escaping
+   * pitfalls. Never fails or blocks the unattended Windows installation.
+   */
+  private createInstallLogCommand (
+    order: number,
+    description: string,
+    phase: string,
+    message: string,
+    level: 'info' | 'warn' | 'error' = 'info'
+  ): SynchronousCommandEntry | null {
+    const installLogUrl = this.getInstallLogUrl()
+    if (!installLogUrl) return null
+
+    const safeUrl = installLogUrl.replace(/'/g, "''")
+    const safePhase = phase.replace(/'/g, "''")
+    const safeLevel = level.replace(/'/g, "''")
+    const safeMessage = message.replace(/'/g, "''")
+
+    const scriptLines = [
+      'function Send-InstallLog {',
+      '  param([string]$Url, [string]$Phase, [string]$Level, [string]$Message)',
+      '  try {',
+      '    $body = @{ phase = $Phase; level = $Level; source = \'windows\'; message = $Message } | ConvertTo-Json -Compress',
+      '    Invoke-RestMethod -Uri $Url -Method Post -ContentType \'application/json\' -Body $body -TimeoutSec 5 -ErrorAction SilentlyContinue | Out-Null',
+      '  } catch {}',
+      '}',
+      `Send-InstallLog -Url '${safeUrl}' -Phase '${safePhase}' -Level '${safeLevel}' -Message '${safeMessage}'`
+    ]
+
+    return {
+      $: { 'wcm:action': 'add' },
+      Order: order,
+      Description: description,
+      RequiresUserInput: false,
+      CommandLine: this.buildPowerShellScript(scriptLines)
+    }
+  }
 
   constructor (
     version: number,
     username: string,
     password: string,
     productKey: string | undefined,
-    applications: any[],
+    applications: UnattendedApplication[],
     vmId?: string,
-    scripts: any[] = [],
+    scripts: unknown[] = [],
     enableCommandLogging: boolean = true,
     timezone: string = 'UTC'
   ) {
@@ -431,11 +522,15 @@ export class UnattendedWindowsManager extends UnattendedManagerBase {
 
       // Try to extract ISO info using isoinfo if available
       try {
-        const { stdout: isoInfo } = await execAsync(
-          `isoinfo -d -i "${this.isoPath}" 2>/dev/null | grep -i "volume id" || true`,
+        const { stdout: isoInfo } = await execFileAsync(
+          'isoinfo',
+          ['-d', '-i', this.isoPath],
           { encoding: 'utf-8', timeout: 30000 }
         )
-        const volumeId = isoInfo.toLowerCase()
+        const volumeIdLine = isoInfo
+          .split(/\r?\n/)
+          .find(line => line.toLowerCase().includes('volume id')) || ''
+        const volumeId = volumeIdLine.toLowerCase()
 
         for (const [pattern, language] of Object.entries(languagePatterns)) {
           if (volumeId.includes(pattern)) {
@@ -501,8 +596,8 @@ export class UnattendedWindowsManager extends UnattendedManagerBase {
     }
   }
 
-  private getFirstLogonCommands (): any[] {
-    let commands = [
+  private getFirstLogonCommands (): SynchronousCommandEntry[] {
+    let commands: SynchronousCommandEntry[] = [
       {
         $: { 'wcm:action': 'add' },
         Description: 'Control Panel View',
@@ -568,20 +663,56 @@ export class UnattendedWindowsManager extends UnattendedManagerBase {
       }
     ]
 
+    let nextOrder = commands.length + 1
+
+    const firstLogonReport = this.createInstallLogCommand(
+      nextOrder,
+      'Report VirtIO and FirstLogon start',
+      'first_logon',
+      'Windows FirstLogon started; VirtIO drivers and guest tools installed'
+    )
+    if (firstLogonReport) {
+      commands.push(firstLogonReport)
+      nextOrder++
+    }
+
+    const infiniServiceStartReport = this.createInstallLogCommand(
+      nextOrder,
+      'Report InfiniService installation start',
+      'infiniservice',
+      'Downloading and installing InfiniService agent'
+    )
+    if (infiniServiceStartReport) {
+      commands.push(infiniServiceStartReport)
+      nextOrder++
+    }
+
     // Add InfiniService installation commands
-    const infiniServiceCommands = this.generateInfiniServiceInstallCommands(10)
+    const infiniServiceCommands = this.generateInfiniServiceInstallCommands(nextOrder)
     commands = commands.concat(infiniServiceCommands)
+    nextOrder += infiniServiceCommands.length
 
     // Application installations intentionally remain in FirstLogon.
     // Custom scripts (from blueprint) are handled by InfiniService post-boot
     // via VirtioSocketWatcherService — this is the standard path for ALL OS types.
-    const apps = this.generateAppsToInstallScripts(10 + infiniServiceCommands.length)
-
+    const apps = this.generateAppsToInstallScripts(nextOrder)
     commands = commands.concat(apps)
+    nextOrder += apps.length
+
+    const completeReport = this.createInstallLogCommand(
+      nextOrder,
+      'Report Windows unattended setup complete',
+      'complete',
+      'Windows unattended FirstLogon setup completed; restarting system'
+    )
+    if (completeReport) {
+      commands.push(completeReport)
+      nextOrder++
+    }
 
     commands.push({
       $: { 'wcm:action': 'add' },
-      Order: 10 + infiniServiceCommands.length + apps.length,
+      Order: nextOrder,
       Description: 'Restart System',
       RequiresUserInput: false,
       CommandLine: 'shutdown /r /t 0'
@@ -596,7 +727,7 @@ export class UnattendedWindowsManager extends UnattendedManagerBase {
    * @param idx - The starting order index for the commands
    * @returns Array of FirstLogonCommands for InfiniService installation
    */
-  private generateInfiniServiceInstallCommands (idx: number): any[] {
+  private generateInfiniServiceInstallCommands (idx: number): SynchronousCommandEntry[] {
     const backendPort = process.env.PORT || '4000'
     // Fallback ONLY. The real backend host is resolved at runtime inside the guest as
     // its default gateway (the department bridge IP, where the backend also binds
@@ -623,7 +754,7 @@ export class UnattendedWindowsManager extends UnattendedManagerBase {
       ? `$env:INFINISERVICE_SHARED_SECRET='${agentSecret}'; `
       : ''
 
-    const commands = [
+    const commands: SynchronousCommandEntry[] = [
       {
         $: { 'wcm:action': 'add' },
         Order: idx,
@@ -720,10 +851,14 @@ export class UnattendedWindowsManager extends UnattendedManagerBase {
    * For more information on the 'FirstLogonCommands' component, refer to:
    * https://docs.microsoft.com/en-us/windows-hardware/customize/desktop/unattend/microsoft-windows-shell-setup-firstlogoncommands
    */
-  private generateAppsToInstallScripts (idx: number): any[] {
+  private generateAppsToInstallScripts (idx: number): SynchronousCommandEntry[] {
     return this.applications
-      .map((app, localIndex) => {
-        const installCommand = app.installCommand?.windows
+      .map((app, localIndex): SynchronousCommandEntry | null => {
+        const installCommandObj =
+          app.installCommand && typeof app.installCommand === 'object' && !Array.isArray(app.installCommand)
+            ? (app.installCommand as Record<string, unknown>)
+            : null
+        const installCommand = typeof installCommandObj?.windows === 'string' ? installCommandObj.windows : null
         if (!installCommand) {
           return null
         }
@@ -735,19 +870,19 @@ export class UnattendedWindowsManager extends UnattendedManagerBase {
 
         return {
           $: { 'wcm:action': 'add' },
-          Description: `Install ${app.name}`,
+          Description: `Install ${app.name ?? 'Application'}`,
           Order: idx + localIndex,
           CommandLine: commandLine,
           RequiresUserInput: false
         }
       })
-      .filter(app => app !== null)
+      .filter((entry): entry is SynchronousCommandEntry => entry !== null)
   }
 
-  private parseInstallCommand (command: string, parameters: any = null): string {
+  private parseInstallCommand (command: string, parameters: unknown = null): string {
     // Replace placeholders in the command with actual parameters
     let parsedCommand = command
-    if (parameters) {
+    if (parameters && typeof parameters === 'object' && !Array.isArray(parameters)) {
       for (const [key, value] of Object.entries(parameters)) {
         const placeholder = `{{${key}}}`
         // Security: use literal split/join instead of `new RegExp(placeholder)`.
@@ -762,7 +897,7 @@ export class UnattendedWindowsManager extends UnattendedManagerBase {
     return parsedCommand
   }
 
-  private getWindowsPEConfig (): any {
+  private getWindowsPEConfig (): UnattendSettingsPass {
     return {
       $: {
         pass: 'windowsPE'
@@ -966,7 +1101,7 @@ export class UnattendedWindowsManager extends UnattendedManagerBase {
     }
   }
 
-  private getOfflineServicingConfig (): any {
+  private getOfflineServicingConfig (): UnattendSettingsPass {
     return {
       $: {
         pass: 'offlineServicing'
@@ -986,7 +1121,7 @@ export class UnattendedWindowsManager extends UnattendedManagerBase {
     }
   }
 
-  private getGeneralizeConfig (): any {
+  private getGeneralizeConfig (): UnattendSettingsPass {
     return {
       $: {
         pass: 'generalize'
@@ -1006,7 +1141,7 @@ export class UnattendedWindowsManager extends UnattendedManagerBase {
     }
   }
 
-  private getSpecializeConfig (): any {
+  private getSpecializeConfig (): UnattendSettingsPass {
     return {
       $: {
         pass: 'specialize'
@@ -1087,7 +1222,7 @@ export class UnattendedWindowsManager extends UnattendedManagerBase {
     }
   }
 
-  private getOobeSystemConfig (): any {
+  private getOobeSystemConfig (): UnattendSettingsPass {
     return {
       $: {
         pass: 'oobeSystem'
@@ -1173,7 +1308,7 @@ export class UnattendedWindowsManager extends UnattendedManagerBase {
    */
   async generateConfig (): Promise<string> {
     const builder = new Builder()
-    const settings: any[] = []
+    const settings: UnattendSettingsPass[] = []
 
     settings.push(this.getWindowsPEConfig())
     settings.push(this.getOfflineServicingConfig())
@@ -1181,7 +1316,7 @@ export class UnattendedWindowsManager extends UnattendedManagerBase {
     settings.push(this.getSpecializeConfig())
     settings.push(this.getOobeSystemConfig())
 
-    const root: any = {
+    const root: UnattendRootDocument = {
       unattend: {
         $: {
           xmlns: 'urn:schemas-microsoft-com:unattend',
@@ -1264,14 +1399,15 @@ export class UnattendedWindowsManager extends UnattendedManagerBase {
         }
 
         try {
+          const parsed = result as ParsedUnattendXml | null | undefined
           // Check required root element
-          if (!result || !result.unattend) {
+          if (!parsed || !parsed.unattend) {
             errors.push('Missing required "unattend" root element')
             resolve({ valid: false, errors })
             return
           }
 
-          const unattend = result.unattend
+          const unattend = parsed.unattend
 
           // Check for settings elements
           if (!unattend.settings) {
@@ -1280,7 +1416,7 @@ export class UnattendedWindowsManager extends UnattendedManagerBase {
             const settings = Array.isArray(unattend.settings) ? unattend.settings : [unattend.settings]
 
             // Check for required passes
-            const passes = settings.map((s: any) => s.$.pass)
+            const passes = settings.map((s: ParsedSettingsNode) => s.$?.pass)
             const requiredPasses = ['windowsPE', 'specialize', 'oobeSystem']
 
             for (const pass of requiredPasses) {

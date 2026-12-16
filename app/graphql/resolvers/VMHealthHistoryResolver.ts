@@ -308,7 +308,7 @@ export class VMHealthHistoryResolver {
   }
 
   @Query(() => QueueStatsType)
-  @Can('vmHealth:view')
+  @Can('vmHealth:view', { minScope: 'ANY' })
   async healthCheckQueueStats (@Ctx() context: InfinibayContext): Promise<QueueStatsType> {
     const today = new Date()
     today.setHours(0, 0, 0, 0)

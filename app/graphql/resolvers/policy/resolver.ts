@@ -360,7 +360,10 @@ export class PolicyResolver {
     const rows = await ctx.prisma.userPermissionOverride.findMany({ where: { userId, permission }, select: { permission: true, scope: true, effect: true } })
     if (rows.length === 0) return false
     for (const r of rows) {
-      if (r.effect === 'DENY') await assertActorCanGrant(ctx, [{ permission: r.permission, scope: r.scope }])
+      // A DENY override suppresses the leaf regardless of its stored scope, so
+      // clearing it can restore up to the full scope granted by the target's role.
+      // Validate against 'ANY' instead of r.scope to prevent scope escalation.
+      if (r.effect === 'DENY') await assertActorCanGrant(ctx, [{ permission: r.permission, scope: 'ANY' }])
     }
     const res = await ctx.prisma.userPermissionOverride.deleteMany({ where: { userId, permission } })
     if (res.count > 0) {

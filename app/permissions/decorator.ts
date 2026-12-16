@@ -18,6 +18,7 @@
  */
 import { UseMiddleware, MiddlewareFn } from 'type-graphql'
 import { InfinibayContext, requireUser } from '@utils/context'
+import { ForbiddenError } from '@utils/errors'
 import { attachPermissionHelpers } from './helpers'
 import { LOADERS } from './scope'
 import { resourceOf, isScopedPermission, Scope } from './registry'
@@ -48,6 +49,9 @@ export function Can (permission: string, opts: CanOptions = {}) {
         const loaderName = opts.scopeVia ?? resourceOf(permission) ?? ''
         const loader = LOADERS[loaderName]
         const instance = loader ? await loader(context.prisma, id) : null
+        if (!instance && opts.minScope !== 'ANY') {
+          throw new ForbiddenError(`Not authorized: requires ${permission}`)
+        }
         await svc.assert(user.id, permission, instance, grants, opts.minScope)
         return next()
       }

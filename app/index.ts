@@ -109,8 +109,18 @@ async function bootstrap (): Promise<void> {
       {
         schema,
         context: async (ctx: any) => {
-          // Re-use the same auth verification as HTTP queries
-          const req = ctx.extra.request as express.Request
+          // Re-use the same auth verification as HTTP queries.
+          // Browser WebSocket clients pass tokens via connectionParams since
+          // the WebSocket API cannot set arbitrary HTTP upgrade headers.
+          const rawReq = ctx.extra.request as express.Request
+          const connAuth =
+            ctx.connectionParams?.authorization ??
+            ctx.connectionParams?.Authorization
+          const req = (typeof connAuth === 'string' && connAuth.trim().length > 0 && !rawReq.headers?.authorization)
+            ? Object.assign(Object.create(rawReq), {
+              headers: { ...rawReq.headers, authorization: connAuth }
+            }) as express.Request
+            : rawReq
           const debugAuth = process.env.DEBUG_AUTH === '1' || process.env.NODE_ENV !== 'production'
           const authResult = await verifyRequestAuth(req, { method: 'context', debugAuth })
           const userHelpers = createUserValidationHelpers(authResult.user, authResult.meta)

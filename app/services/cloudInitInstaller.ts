@@ -11,6 +11,7 @@ import { deriveVmSecret } from './socket-watcher/AgentMessageSigner'
 import { UnattendedManagerBase } from './unattendedManagerBase'
 import { type OsProfile } from './install/osProfiles'
 import { parseInstallSources, selectInstallSource, type NormalizedInstallSource } from './install/installSources'
+import { buildInstallLogUrl } from './installLogs/InstallLogService'
 
 export interface CloudInitInstallerOptions {
   /** The resolved OS profile (distro/family/version), drives ISO + source choices. */
@@ -44,6 +45,15 @@ export class CloudInitInstaller extends UnattendedManagerBase {
   private detectedSourceInfo?: NormalizedInstallSource
   // All normalized sources parsed from the ISO (for layered base-layer lookup).
   private allSources: NormalizedInstallSource[] = []
+  private _installLogUrl?: string
+
+  private getInstallLogUrl (): string | undefined {
+    if (!this.vmId) return undefined
+    if (!this._installLogUrl) {
+      this._installLogUrl = buildInstallLogUrl(this.vmId)
+    }
+    return this._installLogUrl
+  }
 
   constructor (
     username: string,
@@ -174,6 +184,19 @@ export class CloudInitInstaller extends UnattendedManagerBase {
     // uses the ISO's own default source, which is correct for both editions.
     if (this.detectedSource) {
       autoinstall.source = { id: this.detectedSource, search_drivers: true }
+    }
+
+    // Native Curtin / Subiquity reporting webhook so live installation events
+    // stream into MachineInstallLog on the backend.
+    const installLogUrl = this.getInstallLogUrl()
+    if (installLogUrl) {
+      autoinstall.reporting = {
+        webhook: {
+          type: 'webhook',
+          endpoint: installLogUrl,
+          level: 'INFO'
+        }
+      }
     }
 
     // Append '#cloud-config' to the beginning of the config
@@ -517,7 +540,10 @@ chmod +x /target/var/lib/cloud/scripts/per-instance/${scriptName}`
       const templateContent = fs.readFileSync(templatePath, 'utf8')
 
       // Render the template with our data
-      return eta.renderString(templateContent, { appScripts })
+      return eta.renderString(templateContent, {
+        appScripts,
+        installLogUrl: this.getInstallLogUrl() ?? ''
+      })
     } catch (error) {
       this.debug.error(`Failed to render post_install template: ${error}`)
       throw error

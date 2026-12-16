@@ -158,7 +158,9 @@ export class PermissionService {
       const depts = await getUserAccessibleDepartments(this.prisma, userId)
       if (depts.length) ors.push({ [deptField]: { in: depts } })
     }
-    return { ...baseWhere, OR: ors }
+    const scopeFilter = { OR: ors }
+    if (Object.keys(baseWhere).length === 0) return scopeFilter
+    return { AND: [baseWhere, scopeFilter] }
   }
 
   /**

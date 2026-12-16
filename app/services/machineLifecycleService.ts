@@ -9,6 +9,7 @@ import { MachineCleanupServiceV2 } from './cleanup/machineCleanupServiceV2'
 import { HardwareUpdateService } from './vm/hardwareUpdateService'
 import { getEventManager } from '../services/EventManager'
 import { CreateMachineServiceV2 } from './CreateMachineServiceV2'
+import { DEFAULT_VM_VRAM_MIN_MB, DEFAULT_VM_VRAM_MAX_MB } from './gpu/GpuPoolManager'
 import { NodePlacementService } from './node/NodePlacementService'
 import { CreateMachineInputType, UpdateMachineHardwareInput, UpdateMachineNameInput, UpdateMachineUserInput, SuccessType, FirstBootScriptInputType } from '../graphql/resolvers/machine/type'
 import { DELETING_STATUS, REBUILDING_STATUS, MOVING_STATUS, GOLDEN_IMAGE_BUILD_BUSY_MESSAGE } from '../constants/machine-status'
@@ -82,6 +83,23 @@ export class MachineLifecycleService {
       cpuCores = template.cores
       ramGB = template.ram
       diskSizeGB = template.storage
+    }
+
+    // Validate elastic GPU VRAM bounds when shared GPU mode or explicit bounds are supplied
+    let resolvedGpuVramMinMb: number | null = null
+    let resolvedGpuVramMaxMb: number | null = null
+    if (input.gpuMode === 'shared' || input.gpuVramMinMb != null || input.gpuVramMaxMb != null) {
+      const minMb = input.gpuVramMinMb ?? DEFAULT_VM_VRAM_MIN_MB
+      const maxMb = input.gpuVramMaxMb ?? Math.max(minMb, DEFAULT_VM_VRAM_MAX_MB)
+      if (!Number.isInteger(minMb) || !Number.isInteger(maxMb) || minMb < 512 || minMb > maxMb) {
+        throw new UserInputError(
+          'Invalid GPU VRAM bounds: require integers with 512 <= gpuVramMinMb <= gpuVramMaxMb'
+        )
+      }
+      if (input.gpuMode === 'shared') {
+        resolvedGpuVramMinMb = minMb
+        resolvedGpuVramMaxMb = maxMb
+      }
     }
 
     // Effective golden image: an explicit override wins over the blueprint's
@@ -338,7 +356,7 @@ export class MachineLifecycleService {
       }
 
       return createdMachine
-    })
+    }, { maxWait: 10000, timeout: 30000 })
 
     setImmediate(() => {
       this.backgroundCode(
@@ -350,7 +368,11 @@ export class MachineLifecycleService {
         localeSettings.locale,
         localeSettings.keyboard,
         localeSettings.timezone,
-        effectiveGoldenImageId
+        effectiveGoldenImageId,
+        input.gpuMode as 'none' | 'vfio' | 'shared' | undefined,
+        input.gpuRenderNode ?? null,
+        resolvedGpuVramMinMb,
+        resolvedGpuVramMaxMb
       ).catch(err => {
         logger.error(`[backgroundCode] Unhandled error for machine ${machine.id}:`, err)
       })
@@ -628,7 +650,11 @@ export class MachineLifecycleService {
     locale: string,
     keyboard: string,
     timezone: string,
-    goldenImageId: string | null = null
+    goldenImageId: string | null = null,
+    gpuMode?: 'none' | 'vfio' | 'shared',
+    gpuRenderNode: string | null = null,
+    gpuVramMinMb: number | null = null,
+    gpuVramMaxMb: number | null = null
   ) {
     logger.info(`[backgroundCode] Starting VM creation for ${id}`)
     try {
@@ -654,7 +680,11 @@ export class MachineLifecycleService {
         locale,
         keyboard,
         timezone,
-        goldenImageId
+        goldenImageId,
+        gpuMode,
+        gpuRenderNode,
+        gpuVramMinMb,
+        gpuVramMaxMb
       )
 
       logger.info(`[backgroundCode] CreateMachineServiceV2.create() completed for ${machine.name}`)
