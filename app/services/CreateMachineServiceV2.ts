@@ -668,7 +668,7 @@ export class CreateMachineServiceV2 {
       // Determine if Windows (for VirtIO drivers ISO — Linux ships VirtIO in-kernel).
       // Auto-download stable virtio-win.iso if missing so Windows Setup always sees VirtIO disks.
       const isWindows = effectiveOs.toLowerCase().includes('windows')
-      virtioDriversIso = isWindows ? await this.ensureVirtioDriversIsoPath(machineId) : undefined
+      virtioDriversIso = isWindows ? await this.ensureVirtioDriversIsoPath(machine.id) : undefined
     }
 
     // Build base directories
