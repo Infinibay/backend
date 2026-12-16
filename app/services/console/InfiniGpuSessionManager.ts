@@ -202,6 +202,19 @@ export async function notifyHostDaemonAttach (
   }
 
   const rfbPort = Math.max(6000, displayPort + 100)
+  const containerDbusDir = process.env.INFINIGPU_DBUS_DIR ?? '/run/infinigpu-dbus'
+  const hostDbusDir = process.env.INFINIGPU_HOST_DBUS_DIR ?? '/tmp/infinigpu-dbus'
+  const containerSock = `${containerDbusDir}/${machineId}.sock`
+  let bridgeAddr = `127.0.0.1:${rfbPort}`
+  try {
+    const fs = await import('fs')
+    if (process.env.INFINIGPU_DBUS_DISPLAY === 'true' && fs.existsSync(containerSock)) {
+      bridgeAddr = `dbus:${hostDbusDir}/${machineId}.sock`
+    }
+  } catch {
+    // Fall back to loopback RFB
+  }
+
   const url = `${baseUrl.replace(/\/+$/, '')}/vm/${encodeURIComponent(machineId)}/attach`
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), 1000)
@@ -210,7 +223,7 @@ export async function notifyHostDaemonAttach (
     const res = await fetch(url, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ rfb_addr: `127.0.0.1:${rfbPort}` }),
+      body: JSON.stringify({ rfb_addr: bridgeAddr }),
       signal: controller.signal
     })
     return res.ok

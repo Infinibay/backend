@@ -119,10 +119,16 @@ export function classifyVmStatuses (
         suspendedVmIds.push(vm.id)
       }
     } else if (desired === 'off') {
-      // Demote to 'off' ONLY from a previously-live state. When the process is
-      // alive, desired is 'running'/'suspended', not 'off', so a live-but-paused
-      // VM is never demoted here.
-      if (vm.status === 'running' || vm.status === 'suspended') {
+      // Demote to 'off' from any stale active/suspended/degraded state when QEMU is dead.
+      // When the process is alive, desired is 'running'/'suspended' or null, so a live VM
+      // is never demoted here.
+      if (
+        vm.status === 'running' ||
+        vm.status === 'suspended' ||
+        vm.status === 'stopped' ||
+        vm.status === 'degraded' ||
+        vm.status === 'crashed'
+      ) {
         stoppedVmIds.push(vm.id)
       }
     }
@@ -132,9 +138,15 @@ export function classifyVmStatuses (
   return { runningVmIds, stoppedVmIds, suspendedVmIds }
 }
 
-// Run every 5 minutes as a fallback safety net.
-// Primary status updates now come from QMP events via InfinizationService.
-const UpdateVmStatusJob = new CronJob('*/5 * * * *', async () => {
+let isReconciling = false
+
+/**
+ * Reconciles all VM statuses in Postgres against live QEMU processes and QMP run-state.
+ * Safe to invoke concurrently (skips if a pass is already in flight).
+ */
+export async function reconcileVmStatuses (): Promise<void> {
+  if (isReconciling) return
+  isReconciling = true
   try {
     // Get singleton instances
     const eventManager = getEventManager()
@@ -255,7 +267,23 @@ const UpdateVmStatusJob = new CronJob('*/5 * * * *', async () => {
     }
   } catch (error) {
     debug.error(`Error in UpdateVmStatusJob: ${error}`)
+  } finally {
+    isReconciling = false
   }
+}
+
+// Run every 15 seconds to quickly detect dead/crashed QEMU processes and reconcile DB state.
+const UpdateVmStatusJob = new CronJob('*/15 * * * * *', () => {
+  void reconcileVmStatuses()
 })
+
+// Run one reconciliation pass shortly after backend startup so VMs orphaned by a
+// host or container restart immediately transition to 'off' instead of staying stale.
+const startupReconcileTimer = setTimeout(() => {
+  void reconcileVmStatuses()
+}, 2000)
+if (typeof startupReconcileTimer.unref === 'function') {
+  startupReconcileTimer.unref()
+}
 
 export default UpdateVmStatusJob
