@@ -7,7 +7,8 @@ import {
   RecommendationFilterInput,
   GlobalRecommendationType,
   DismissRecommendationResult,
-  SnoozeRecommendationResult
+  SnoozeRecommendationResult,
+  FleetRecommendationsSummary
 } from '../types/RecommendationTypes'
 import { VMRecommendationService } from '../../services/VMRecommendationService'
 import { UserInputError } from '../../utils/errors'
@@ -161,6 +162,121 @@ export class VMRecommendationResolver {
         createdAt: new Date(rec.createdAt)
       }
     })
+  }
+
+  @Query(() => FleetRecommendationsSummary, {
+    description: 'Get fleet-wide summary of pending recommendations and reclaimable resources across accessible VMs'
+  })
+  @Can('recommendation:view')
+  async fleetRecommendationsSummary(
+    @Ctx() context: InfinibayContext
+  ): Promise<FleetRecommendationsSummary> {
+    const now = new Date()
+
+    const whereClause: any = {
+      dismissedAt: null,
+      OR: [
+        { snoozedUntil: null },
+        { snoozedUntil: { lt: now } }
+      ]
+    }
+
+    whereClause.machine = await context.scopedWhere!('recommendation:view', {})
+
+    const recs = await context.prisma.vMRecommendation.findMany({
+      where: whereClause,
+      select: {
+        machineId: true,
+        type: true,
+        data: true
+      }
+    })
+
+    let criticalCount = 0
+    let highCount = 0
+    let mediumCount = 0
+    let lowCount = 0
+    let reclaimableRamGB = 0
+    let reclaimableCores = 0
+    let reclaimableDiskGB = 0
+    let unusedAppsCount = 0
+
+    const affectedVmIds = new Set<string>()
+    const idleVmIds = new Set<string>()
+    const criticalTypes = ['DEFENDER_DISABLED', 'DEFENDER_THREAT']
+    const highTypes = ['DISK_SPACE_LOW', 'OS_UPDATE_AVAILABLE']
+
+    for (const rec of recs) {
+      affectedVmIds.add(rec.machineId)
+      const data = (rec.data || {}) as Record<string, any>
+
+      let severity = 'MEDIUM'
+      if (data._severity) {
+        severity = String(data._severity).toUpperCase()
+      } else if (data.severity) {
+        severity = String(data.severity).toUpperCase()
+      } else if (criticalTypes.includes(rec.type)) {
+        severity = 'CRITICAL'
+      } else if (highTypes.includes(rec.type)) {
+        severity = 'HIGH'
+      }
+
+      if (severity === 'CRITICAL') criticalCount++
+      else if (severity === 'HIGH') highCount++
+      else if (severity === 'LOW') lowCount++
+      else mediumCount++
+
+      const subType = typeof data.subType === 'string'
+        ? data.subType
+        : typeof data.checkType === 'string'
+          ? data.checkType
+          : null
+
+      if (rec.type === 'OVER_PROVISIONED') {
+        if (data.resourceType === 'RAM' && typeof data.potentialSavingsGB === 'number') {
+          reclaimableRamGB += data.potentialSavingsGB
+        } else if (data.resourceType === 'CPU' && typeof data.potentialSavings === 'number') {
+          reclaimableCores += Math.round(data.potentialSavings)
+        } else if (data.resourceType === 'DISK' && typeof data.potentialSavingsGB === 'number') {
+          reclaimableDiskGB += data.potentialSavingsGB
+        }
+      }
+
+      if (subType === 'IDLE_VM') {
+        idleVmIds.add(rec.machineId)
+        if (typeof data.reclaimableRamGB === 'number') {
+          reclaimableRamGB += data.reclaimableRamGB
+        }
+        if (typeof data.reclaimableCores === 'number') {
+          reclaimableCores += Math.round(data.reclaimableCores)
+        }
+      }
+
+      if (subType === 'UNUSED_APPLICATION') {
+        if (typeof data.unusedCount === 'number') {
+          unusedAppsCount += Math.round(data.unusedCount)
+        }
+        if (typeof data.reclaimableGB === 'number') {
+          reclaimableDiskGB += data.reclaimableGB
+        } else if (typeof data.reclaimableMB === 'number') {
+          reclaimableDiskGB += data.reclaimableMB / 1024
+        }
+      }
+    }
+
+    return {
+      totalPending: recs.length,
+      criticalCount,
+      highCount,
+      mediumCount,
+      lowCount,
+      reclaimableRamGB: Math.round(reclaimableRamGB * 10) / 10,
+      reclaimableCores,
+      reclaimableDiskGB: Math.round(reclaimableDiskGB * 100) / 100,
+      unusedAppsCount,
+      idleVmsCount: idleVmIds.size,
+      affectedVmCount: affectedVmIds.size
+    }
   }
 
   // ==========================================================================

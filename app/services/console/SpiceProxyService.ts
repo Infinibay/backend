@@ -289,6 +289,12 @@ export class SpiceProxyService {
     return this.sessions.size
   }
 
+  /** Returns true if the VM currently has an active SPICE/VNC console client connected. */
+  hasActiveSession (vmId: string): boolean {
+    const s = this.sessions.get(vmId)
+    return Boolean(s && s.sockets.size > 0)
+  }
+
   private publicView (s: InternalSession): ProxySession {
     return { vmId: s.vmId, listenPort: s.listenPort, upstreamHost: s.upstreamHost, upstreamPort: s.upstreamPort, expiresAt: s.expiresAt }
   }

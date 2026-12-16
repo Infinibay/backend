@@ -1,5 +1,17 @@
 import logger from '@main/logger'
-import { PrismaClient, Machine, VMHealthSnapshot, SystemMetrics, ProcessSnapshot, PortUsage, VMRecommendation, RecommendationType } from '@prisma/client'
+import {
+  PrismaClient,
+  Machine,
+  MachineConfiguration,
+  ApplicationUsage,
+  VMHealthSnapshot,
+  SystemMetrics,
+  ProcessSnapshot,
+  PortUsage,
+  VMRecommendation,
+  RecommendationType
+} from '@prisma/client'
+import type { GpuPoolTelemetrySummary } from '../gpu/GpuPoolManager'
 
 export interface AppUpdateInfo {
   name: string | undefined
@@ -16,7 +28,7 @@ export interface ThreatTimelineInfo {
 }
 
 export interface RecommendationData {
-  [key: string]: string | number | boolean | null | undefined | (string | undefined)[] | AppUpdateInfo[] | ThreatTimelineInfo[] | string[]
+  [key: string]: unknown
 }
 
 export interface ProcessData {
@@ -66,6 +78,10 @@ export interface RecommendationContext {
   recentProcessSnapshots: ProcessSnapshot[]
   portUsage: PortUsage[]
   machineConfig: Machine | null
+  machineConfiguration?: MachineConfiguration | null
+  applicationUsage?: ApplicationUsage[]
+  gpuTelemetry?: GpuPoolTelemetrySummary | null
+  hasActiveConsoleSession?: boolean
 }
 
 export abstract class RecommendationChecker {

@@ -7,12 +7,22 @@ interface AppUpdateEntry {
   package?: string
   isSecurity?: boolean
   is_security?: boolean
+  isSecurityUpdate?: boolean
 }
 
 function extractUpdates (ctx: Parameters<ResolutionHandler['run']>[0]): AppUpdateEntry[] {
   const recData = (ctx.recommendation.data || {}) as Record<string, unknown>
-  const list = (recData.updates || recData.applications || recData.pending_updates) as AppUpdateEntry[] | undefined
-  return Array.isArray(list) ? list : []
+  const list = (recData.updates || recData.applications || recData.pending_updates || recData.topApps) as AppUpdateEntry[] | undefined
+  if (Array.isArray(list) && list.length > 0) {
+    return list
+  }
+  if (typeof recData.appName === 'string' && recData.appName.trim().length > 0) {
+    return [{
+      name: recData.appName.trim(),
+      isSecurity: Boolean(recData.isSecurityUpdate ?? recData.isSecurity ?? recData.is_security)
+    }]
+  }
+  return []
 }
 
 // Guest package commands run sequentially with a 5-minute timeout each, so an
@@ -27,7 +37,7 @@ const clip = (s?: string, max = 4000): string | undefined =>
 
 function eligibleNames (entries: AppUpdateEntry[], securityOnly?: boolean): string[] {
   const filtered = securityOnly
-    ? entries.filter(e => e.isSecurity === true || e.is_security === true)
+    ? entries.filter(e => e.isSecurity === true || e.is_security === true || e.isSecurityUpdate === true)
     : entries
   return filtered.map(e => e.package || e.name).filter((v): v is string => Boolean(v))
 }

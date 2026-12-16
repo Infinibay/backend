@@ -1,4 +1,4 @@
-import { ObjectType, Field, ID, registerEnumType, InputType } from 'type-graphql'
+import { ObjectType, Field, ID, Int, Float, registerEnumType, InputType } from 'type-graphql'
 import { GraphQLJSONObject } from 'graphql-type-json'
 import { RecommendationType } from '@prisma/client'
 
@@ -221,4 +221,43 @@ export class RecommendationStats {
 
   @Field(() => Number)
     resolvedCount!: number
+}
+
+/**
+ * Fleet-wide summary of pending VM recommendations and reclaimable resources
+ */
+@ObjectType({ description: 'Fleet-wide summary of pending VM recommendations and reclaimable resources' })
+export class FleetRecommendationsSummary {
+  @Field(() => Int)
+    totalPending!: number
+
+  @Field(() => Int)
+    criticalCount!: number
+
+  @Field(() => Int)
+    highCount!: number
+
+  @Field(() => Int)
+    mediumCount!: number
+
+  @Field(() => Int)
+    lowCount!: number
+
+  @Field(() => Float)
+    reclaimableRamGB!: number
+
+  @Field(() => Int)
+    reclaimableCores!: number
+
+  @Field(() => Float)
+    reclaimableDiskGB!: number
+
+  @Field(() => Int)
+    unusedAppsCount!: number
+
+  @Field(() => Int)
+    idleVmsCount!: number
+
+  @Field(() => Int)
+    affectedVmCount!: number
 }

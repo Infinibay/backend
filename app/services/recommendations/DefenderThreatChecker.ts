@@ -105,6 +105,14 @@ export class DefenderThreatChecker extends RecommendationChecker {
           threat.severity_id >= 2 && threat.severity_id < 4
         )
 
+        const formatThreats = (list: ThreatInfo[]) => list.slice(0, 20).map((t: ThreatInfo) => ({
+          name: t.name || t.threat_name || 'Unknown threat',
+          status: t.status || 'unknown',
+          severity: t.severity_id ?? null,
+          detectionTime: t.detection_time || t.detected_at || null,
+          quarantineTime: t.quarantine_time || null
+        }))
+
         if (activeThreats.length > 0) {
           const threatNames = activeThreats.slice(0, 3).map((t: ThreatInfo) => t.name || t.threat_name || 'Unknown threat')
 
@@ -116,6 +124,7 @@ export class DefenderThreatChecker extends RecommendationChecker {
               activeThreats: activeThreats.length,
               totalThreats: threatsDetected,
               threatNames,
+              threats: formatThreats(activeThreats),
               highSeverityCount: highSeverityThreats.length,
               detectionDates: activeThreats.slice(0, 5).map((t: ThreatInfo) => t.detection_time || t.detected_at),
               severity: 'critical'
@@ -132,6 +141,8 @@ export class DefenderThreatChecker extends RecommendationChecker {
               highSeverityThreats: highSeverityThreats.length,
               totalThreats: threatsDetected,
               threatName,
+              threatNames: highSeverityThreats.slice(0, 5).map((t: ThreatInfo) => t.name || t.threat_name || 'Unknown threat'),
+              threats: formatThreats(highSeverityThreats),
               severityId: highSeverityThreats[0].severity_id,
               detectionTime: highSeverityThreats[0].detection_time || highSeverityThreats[0].detected_at,
               status: highSeverityThreats[0].status,
@@ -147,6 +158,7 @@ export class DefenderThreatChecker extends RecommendationChecker {
               quarantinedThreats: quarantinedThreats.length,
               totalThreats: threatsDetected,
               threatNames: quarantinedThreats.slice(0, 5).map((t: ThreatInfo) => t.name || t.threat_name || 'Unknown threat'),
+              threats: formatThreats(quarantinedThreats),
               quarantineDates: quarantinedThreats.slice(0, 5).map((t: ThreatInfo) => t.quarantine_time || t.detection_time),
               severity: 'medium'
             }
@@ -166,6 +178,7 @@ export class DefenderThreatChecker extends RecommendationChecker {
                 totalThreats: threatsDetected,
                 recentActivity: true,
                 mediumSeverityCount: mediumSeverityThreats.length,
+                threats: formatThreats(recentThreats),
                 threatTimeline: recentThreats.slice(0, 5).map((t: ThreatInfo) => ({
                   name: t.name || t.threat_name || null,
                   detectionTime: t.detection_time || t.detected_at || null,

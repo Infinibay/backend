@@ -96,8 +96,17 @@ export class DiskIOBottleneckChecker extends RecommendationChecker {
     }
 
     try {
+      interface ParsedIoMetric {
+        readBytesPerSec: number
+        writeBytesPerSec: number
+        readOpsPerSec: number
+        writeOpsPerSec: number
+        ioUtilizationPercent?: number
+        timestamp: Date
+      }
+
       const ioMetrics = context.historicalMetrics
-        .map(m => {
+        .map((m): ParsedIoMetric | null => {
           if (m.diskIOStats) {
             try {
               const ioData = typeof m.diskIOStats === 'string'
@@ -105,19 +114,29 @@ export class DiskIOBottleneckChecker extends RecommendationChecker {
                 : m.diskIOStats
 
               if (ioData && typeof ioData === 'object') {
-                const readBytes = ioData.readBytes || ioData.diskReadBytes || ioData.bytesRead || 0
-                const writeBytes = ioData.writeBytes || ioData.diskWriteBytes || ioData.bytesWrite || 0
+                const rawReadBps = ioData.read_bytes_per_sec ?? ioData.readBytesPerSec
+                const rawWriteBps = ioData.write_bytes_per_sec ?? ioData.writeBytesPerSec
+                const rawReadOps = ioData.read_ops_per_sec ?? ioData.readOpsPerSec
+                const rawWriteOps = ioData.write_ops_per_sec ?? ioData.writeOpsPerSec
                 const ioUtilizationPercent: number | undefined =
                   typeof ioData.ioUtilizationPercent === 'number' ? ioData.ioUtilizationPercent
                     : typeof ioData.io_utilization_percent === 'number' ? ioData.io_utilization_percent
                       : undefined
 
-                if (readBytes > 0 || writeBytes > 0) {
+                const readBytesPerSec = typeof rawReadBps === 'number' && Number.isFinite(rawReadBps) ? Math.max(0, rawReadBps) : 0
+                const writeBytesPerSec = typeof rawWriteBps === 'number' && Number.isFinite(rawWriteBps) ? Math.max(0, rawWriteBps) : 0
+                const readOpsPerSec = typeof rawReadOps === 'number' && Number.isFinite(rawReadOps) ? Math.max(0, rawReadOps) : 0
+                const writeOpsPerSec = typeof rawWriteOps === 'number' && Number.isFinite(rawWriteOps) ? Math.max(0, rawWriteOps) : 0
+
+                const hasActivity = readBytesPerSec > 0 || writeBytesPerSec > 0 || readOpsPerSec > 0 || writeOpsPerSec > 0 || ioUtilizationPercent !== undefined
+                if (hasActivity) {
                   return {
-                    readBytes: readBytes as number,
-                    writeBytes: writeBytes as number,
+                    readBytesPerSec,
+                    writeBytesPerSec,
+                    readOpsPerSec,
+                    writeOpsPerSec,
                     ioUtilizationPercent,
-                    timestamp: m.timestamp
+                    timestamp: m.timestamp instanceof Date ? m.timestamp : new Date(m.timestamp)
                   }
                 }
               }
@@ -127,32 +146,30 @@ export class DiskIOBottleneckChecker extends RecommendationChecker {
           }
           return null
         })
-        .filter(m => m !== null) as { readBytes: number; writeBytes: number; ioUtilizationPercent?: number; timestamp: Date }[]
+        .filter((m): m is ParsedIoMetric => m !== null)
+        // Sort ascending by timestamp so chronological trend & high-utilization duration calculations are accurate
+        .sort((a, b) => a.timestamp.getTime() - b.timestamp.getTime())
 
       if (ioMetrics.length < 5) {
         return results
       }
 
-      // Calculate I/O rates between consecutive metrics (keep raw floats for precision)
-      const ioRates = []
-      for (let i = 1; i < ioMetrics.length; i++) {
-        const current = ioMetrics[i]
-        const previous = ioMetrics[i - 1]
-        const timeDiffSeconds = (current.timestamp.getTime() - previous.timestamp.getTime()) / 1000
-
-        if (timeDiffSeconds > 0 && timeDiffSeconds < 3600) {
-          const readRateMBs = Math.max(0, (current.readBytes - previous.readBytes) / (1024 * 1024)) / timeDiffSeconds
-          const writeRateMBs = Math.max(0, (current.writeBytes - previous.writeBytes) / (1024 * 1024)) / timeDiffSeconds
-          const totalRateMBs = readRateMBs + writeRateMBs
-
-          ioRates.push({
-            readRateMBs,
-            writeRateMBs,
-            totalRateMBs,
-            timestamp: current.timestamp
-          })
+      // Read instantaneous throughput rates directly (bytes/sec -> MB/s) without diffing cumulative counters
+      const ioRates = ioMetrics.map(m => {
+        const readRateMBs = m.readBytesPerSec / (1024 * 1024)
+        const writeRateMBs = m.writeBytesPerSec / (1024 * 1024)
+        const totalRateMBs = readRateMBs + writeRateMBs
+        const totalOpsPerSec = m.readOpsPerSec + m.writeOpsPerSec
+        return {
+          readRateMBs,
+          writeRateMBs,
+          totalRateMBs,
+          readOpsPerSec: m.readOpsPerSec,
+          writeOpsPerSec: m.writeOpsPerSec,
+          totalOpsPerSec,
+          timestamp: m.timestamp
         }
-      }
+      })
 
       if (ioRates.length < 3) {
         return results
@@ -161,6 +178,9 @@ export class DiskIOBottleneckChecker extends RecommendationChecker {
       const totalRates = ioRates.map(r => r.totalRateMBs)
       const avgTotalRate = totalRates.reduce((sum, rate) => sum + rate, 0) / totalRates.length
       const peakTotalRate = Math.max(...totalRates)
+      const avgReadOpsPerSec = ioRates.reduce((sum, r) => sum + r.readOpsPerSec, 0) / ioRates.length
+      const avgWriteOpsPerSec = ioRates.reduce((sum, r) => sum + r.writeOpsPerSec, 0) / ioRates.length
+      const peakIops = Math.max(...ioRates.map(r => r.totalOpsPerSec))
 
       const lowThroughputCount = totalRates.filter(rate => rate < 5).length
       const lowThroughputPercent = (lowThroughputCount / totalRates.length) * 100
@@ -262,6 +282,9 @@ export class DiskIOBottleneckChecker extends RecommendationChecker {
           checkType: 'DISK_IO_BOTTLENECK',
           avgThroughputMBs: Math.round(avgTotalRate * 10) / 10,
           peakThroughputMBs: Math.round(peakTotalRate * 10) / 10,
+          avgReadOpsPerSec: Math.round(avgReadOpsPerSec * 10) / 10,
+          avgWriteOpsPerSec: Math.round(avgWriteOpsPerSec * 10) / 10,
+          peakIops: Math.round(peakIops),
           lowThroughputPercent: Math.round(lowThroughputPercent),
           avgIoUtilPercent: Math.round(avgIoUtil * 10) / 10,
           highIoUtilHours: Math.round(highIoUtilHours * 10) / 10,

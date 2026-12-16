@@ -4,6 +4,13 @@ import { installAppUpdatesHandler, installSecurityUpdatesHandler } from './Insta
 import { rebootVMHandler } from './RebootVMHandler'
 import { scheduleRebootHandler } from './ScheduleRebootHandler'
 import { enableDefenderHandler } from './EnableDefenderHandler'
+import { balloonRAMHandler } from './BalloonRAMHandler'
+import { diskCleanupHandler } from './DiskCleanupHandler'
+import { uninstallUnusedAppsHandler } from './UninstallUnusedAppsHandler'
+import { suspendIdleVMHandler } from './SuspendIdleVMHandler'
+import { killProcessHandler } from './KillProcessHandler'
+import { defenderQuickScanHandler } from './DefenderQuickScanHandler'
+import { adjustGpuVramHandler } from './AdjustGpuVramHandler'
 
 export interface ResolutionHandlerContext {
   prisma: PrismaClient
@@ -35,7 +42,14 @@ const REGISTRY: ResolutionHandler[] = [
   installSecurityUpdatesHandler,
   rebootVMHandler,
   scheduleRebootHandler,
-  enableDefenderHandler
+  enableDefenderHandler,
+  balloonRAMHandler,
+  diskCleanupHandler,
+  uninstallUnusedAppsHandler,
+  suspendIdleVMHandler,
+  killProcessHandler,
+  defenderQuickScanHandler,
+  adjustGpuVramHandler
 ]
 
 export function getResolutionHandler (type: RecommendationType, actionKey: string): ResolutionHandler | undefined {

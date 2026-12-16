@@ -1,5 +1,5 @@
 import logger from '@main/logger'
-import { PrismaClient, VMRecommendation, RecommendationType, Prisma } from '@prisma/client'
+import { PrismaClient, VMRecommendation, RecommendationType, Prisma, SystemMetrics } from '@prisma/client'
 import { createHash } from 'crypto'
 import { RecommendationFilterInput } from '../graphql/types/RecommendationTypes'
 import { AppError, ErrorCode } from '../utils/errors/ErrorHandler'
@@ -16,8 +16,13 @@ import {
   OsUpdateChecker,
   AppUpdateChecker,
   DefenderDisabledChecker,
-  DefenderThreatChecker
+  DefenderThreatChecker,
+  UnusedApplicationsChecker,
+  IdleVMChecker,
+  GpuVramOptimizationChecker
 } from './recommendations'
+import { GpuPoolManager, GpuPoolTelemetrySummary } from './gpu/GpuPoolManager'
+import { getSpiceProxyService } from './console/SpiceProxyService'
 import { getPackageManager, PackageManager } from './packages/PackageManager'
 import {
   RecommendationOperationResult,
@@ -138,6 +143,9 @@ export class VMRecommendationService {
     registerIfEnabled('ENABLE_OVER_PROVISIONED_CHECKER', OverProvisionedChecker, 'OverProvisionedChecker')
     registerIfEnabled('ENABLE_UNDER_PROVISIONED_CHECKER', UnderProvisionedChecker, 'UnderProvisionedChecker')
     registerIfEnabled('ENABLE_DISK_IO_BOTTLENECK_CHECKER', DiskIOBottleneckChecker, 'DiskIOBottleneckChecker')
+    registerIfEnabled('ENABLE_UNUSED_APPLICATIONS_CHECKER', UnusedApplicationsChecker, 'UnusedApplicationsChecker')
+    registerIfEnabled('ENABLE_IDLE_VM_CHECKER', IdleVMChecker, 'IdleVMChecker')
+    registerIfEnabled('ENABLE_GPU_VRAM_OPTIMIZATION_CHECKER', GpuVramOptimizationChecker, 'GpuVramOptimizationChecker')
 
     // Security checkers (prioritized first for security recommendations)
     registerIfEnabled('ENABLE_DEFENDER_DISABLED_CHECKER', DefenderDisabledChecker, 'DefenderDisabledChecker')
@@ -340,24 +348,19 @@ export class VMRecommendationService {
         throw new AppError('Machine not found', ErrorCode.VM_RECOMMENDATION_SERVICE_ERROR, 404, true, { vmId, operation: 'getRecommendations' })
       }
 
-      // Fetch the latest snapshot for this VM to filter recommendations
+      // Fetch the latest snapshot for this VM (optional — metrics-based checkers can still run without a health snapshot)
       const latestSnapshot = await this.prisma.vMHealthSnapshot.findFirst({
         where: { machineId: vmId },
         orderBy: { snapshotDate: 'desc' }
       })
 
-      // If no latest snapshot exists, return empty array (no recommendations can exist without snapshots)
-      if (!latestSnapshot) {
-        return []
-      }
-
-      // Build where clause from filter, including snapshot filtering.
+      // Build where clause from filter, including snapshot filtering (or snapshotId: null when no snapshot exists yet).
       // Exclude dismissed and actively-snoozed recommendations, mirroring the
       // global queries in VMRecommendationResolver — otherwise a resolved rec
       // (e.g. "OS updates available") keeps re-appearing in the per-VM list.
       const where: Prisma.VMRecommendationWhereInput = {
         machineId: vmId,
-        snapshotId: latestSnapshot.id,
+        snapshotId: latestSnapshot ? latestSnapshot.id : null,
         dismissedAt: null,
         OR: [
           { snoozedUntil: null },
@@ -492,18 +495,117 @@ export class VMRecommendationService {
         orderBy: { snapshotDate: 'desc' }
       })
 
-    // Fetch historical metrics with configurable window and limit
+    // Fetch historical metrics across the full window using hourly SQL aggregates
+    // so 7-day analysis isn't truncated to the last 1,000 raw rows (~1.4 hours).
     const windowStart = new Date()
     windowStart.setDate(windowStart.getDate() - metricsWindowDays)
 
-    const historicalMetrics = await this.prisma.systemMetrics.findMany({
-      where: {
-        machineId: vmId,
-        timestamp: { gte: windowStart }
-      },
-      orderBy: { timestamp: 'desc' },
-      take: metricsMaxRows
-    })
+    let historicalMetrics: SystemMetrics[] = []
+    try {
+      interface HourlyMetricRow {
+        bucket: Date
+        cpu_usage_percent: number | null
+        total_memory_kb: number | string | bigint | null
+        used_memory_kb: number | string | bigint | null
+        available_memory_kb: number | string | bigint | null
+        swap_total_kb: number | string | bigint | null
+        swap_used_kb: number | string | bigint | null
+        read_bytes_per_sec: number | null
+        write_bytes_per_sec: number | null
+        read_ops_per_sec: number | null
+        write_ops_per_sec: number | null
+        io_utilization_percent: number | null
+        network_stats: Prisma.JsonValue | null
+        disk_usage_stats: Prisma.JsonValue | null
+        uptime: number | string | bigint | null
+      }
+
+      const hourlyRows = await this.prisma.$queryRaw<HourlyMetricRow[]>(Prisma.sql`
+        SELECT
+          DATE_TRUNC('hour', "timestamp") AS bucket,
+          AVG("cpuUsagePercent")::double precision AS cpu_usage_percent,
+          AVG("totalMemoryKB")::bigint AS total_memory_kb,
+          AVG("usedMemoryKB")::bigint AS used_memory_kb,
+          AVG("availableMemoryKB")::bigint AS available_memory_kb,
+          AVG("swapTotalKB")::bigint AS swap_total_kb,
+          AVG("swapUsedKB")::bigint AS swap_used_kb,
+          AVG(NULLIF(("diskIOStats"->>'read_bytes_per_sec'), '')::double precision) AS read_bytes_per_sec,
+          AVG(NULLIF(("diskIOStats"->>'write_bytes_per_sec'), '')::double precision) AS write_bytes_per_sec,
+          AVG(NULLIF(("diskIOStats"->>'read_ops_per_sec'), '')::double precision) AS read_ops_per_sec,
+          AVG(NULLIF(("diskIOStats"->>'write_ops_per_sec'), '')::double precision) AS write_ops_per_sec,
+          AVG(COALESCE(
+            NULLIF(("diskIOStats"->>'io_utilization_percent'), '')::double precision,
+            NULLIF(("diskIOStats"->>'ioUtilizationPercent'), '')::double precision
+          )) AS io_utilization_percent,
+          (ARRAY_AGG("networkStats" ORDER BY "timestamp" DESC))[1] AS network_stats,
+          (ARRAY_AGG("diskUsageStats" ORDER BY "timestamp" DESC))[1] AS disk_usage_stats,
+          MAX("uptime")::bigint AS uptime
+        FROM "SystemMetrics"
+        WHERE "machineId" = ${vmId}
+          AND "timestamp" >= ${windowStart}
+        GROUP BY DATE_TRUNC('hour', "timestamp")
+        ORDER BY bucket ASC
+      `)
+
+      if (Array.isArray(hourlyRows) && hourlyRows.length >= 10) {
+        const toBigInt = (v: number | string | bigint | null | undefined): bigint => {
+          if (typeof v === 'bigint') return v
+          if (typeof v === 'number' && Number.isFinite(v)) return BigInt(Math.round(v))
+          if (typeof v === 'string' && v.trim() !== '') {
+            const parsed = Number(v)
+            if (Number.isFinite(parsed)) return BigInt(Math.round(parsed))
+          }
+          return BigInt(0)
+        }
+
+        historicalMetrics = hourlyRows.map((row, idx) => {
+          const ts = row.bucket instanceof Date ? row.bucket : new Date(row.bucket)
+          const diskIOStats: Record<string, number> = {
+            read_bytes_per_sec: Number(row.read_bytes_per_sec ?? 0),
+            write_bytes_per_sec: Number(row.write_bytes_per_sec ?? 0),
+            read_ops_per_sec: Number(row.read_ops_per_sec ?? 0),
+            write_ops_per_sec: Number(row.write_ops_per_sec ?? 0)
+          }
+          if (row.io_utilization_percent !== null && row.io_utilization_percent !== undefined) {
+            diskIOStats.io_utilization_percent = Number(row.io_utilization_percent)
+          }
+          return {
+            id: `hourly-${vmId}-${idx}`,
+            machineId: vmId,
+            cpuUsagePercent: Number(row.cpu_usage_percent ?? 0),
+            cpuCoresUsage: [],
+            cpuTemperature: null,
+            totalMemoryKB: toBigInt(row.total_memory_kb),
+            usedMemoryKB: toBigInt(row.used_memory_kb),
+            availableMemoryKB: toBigInt(row.available_memory_kb),
+            swapTotalKB: row.swap_total_kb !== null ? toBigInt(row.swap_total_kb) : null,
+            swapUsedKB: row.swap_used_kb !== null ? toBigInt(row.swap_used_kb) : null,
+            diskUsageStats: row.disk_usage_stats ?? {},
+            diskIOStats,
+            networkStats: row.network_stats ?? {},
+            uptime: toBigInt(row.uptime),
+            loadAverage: null,
+            timestamp: ts,
+            createdAt: ts,
+            updatedAt: ts
+          } as SystemMetrics
+        })
+      }
+    } catch (error) {
+      logger.warn(`VMRecommendationService: Hourly metrics aggregation failed for VM ${vmId}, falling back to raw query:`, error)
+    }
+
+    // Fallback to raw metrics when < 10 hourly buckets exist (e.g. newly started VM) or raw SQL unavailable
+    if (historicalMetrics.length === 0) {
+      historicalMetrics = await this.prisma.systemMetrics.findMany({
+        where: {
+          machineId: vmId,
+          timestamp: { gte: windowStart }
+        },
+        orderBy: { timestamp: 'asc' },
+        take: metricsMaxRows
+      })
+    }
 
     // Fetch current port usage with configurable limit
     const portUsage = await this.prisma.portUsage.findMany({
@@ -512,11 +614,12 @@ export class VMRecommendationService {
       take: portUsageMaxRows
     })
 
-    // Fetch machine configuration
+    // Fetch machine configuration including MachineConfiguration (GPU, memoryBalloon, etc.)
     const machineWithDepartment = await this.prisma.machine.findUnique({
       where: { id: vmId },
       include: {
-        department: true
+        department: true,
+        configuration: true
       }
     })
 
@@ -533,6 +636,41 @@ export class VMRecommendationService {
       take: 1000 // Limit for performance
     })
 
+    // Fetch tracked application usage for UnusedApplicationsChecker
+    let applicationUsage = [] as Awaited<ReturnType<PrismaClient['applicationUsage']['findMany']>>
+    try {
+      applicationUsage = await this.prisma.applicationUsage.findMany({
+        where: {
+          machineId: vmId,
+          isActive: true
+        }
+      })
+    } catch (error) {
+      logger.warn(`VMRecommendationService: Failed to fetch applicationUsage for VM ${vmId}:`, error)
+    }
+
+    const machineConfiguration = machineWithDepartment?.configuration ?? null
+
+    // Fetch live GPU pool telemetry only for shared InfiniGPU VMs
+    let gpuTelemetry: GpuPoolTelemetrySummary | null = null
+    if (machineConfiguration?.gpuMode === 'shared') {
+      try {
+        gpuTelemetry = await new GpuPoolManager(this.prisma).getGpuTelemetry()
+      } catch (error) {
+        logger.warn(`VMRecommendationService: Failed to fetch GPU telemetry for VM ${vmId}:`, error)
+      }
+    }
+
+    // Check whether a live SPICE/VNC or InfiniGPU console session is active
+    let hasActiveConsoleSession = Boolean(machineConfiguration?.infinigpuStreamId)
+    if (!hasActiveConsoleSession) {
+      try {
+        hasActiveConsoleSession = getSpiceProxyService().hasActiveSession(vmId)
+      } catch {
+        hasActiveConsoleSession = false
+      }
+    }
+
     // Use the machine config we already fetched
     const machineConfig = machineWithDepartment
 
@@ -542,7 +680,11 @@ export class VMRecommendationService {
       historicalMetrics,
       recentProcessSnapshots,
       portUsage,
-      machineConfig
+      machineConfig,
+      machineConfiguration,
+      applicationUsage,
+      gpuTelemetry,
+      hasActiveConsoleSession
     }
   }
 
@@ -612,20 +754,18 @@ export class VMRecommendationService {
       // are dismissed or under an active snooze are preserved — they're already
       // hidden and must survive a transient empty scan so a just-resolved rec is
       // not un-suppressed.
-      if (snapshotId) {
-        const now = new Date()
-        await this.prisma.vMRecommendation.deleteMany({
-          where: {
-            machineId: vmId,
-            snapshotId,
-            dismissedAt: null,
-            OR: [
-              { snoozedUntil: null },
-              { snoozedUntil: { lte: now } }
-            ]
-          }
-        })
-      }
+      const now = new Date()
+      await this.prisma.vMRecommendation.deleteMany({
+        where: {
+          machineId: vmId,
+          snapshotId: snapshotId ?? null,
+          dismissedAt: null,
+          OR: [
+            { snoozedUntil: null },
+            { snoozedUntil: { lte: now } }
+          ]
+        }
+      })
       return []
     }
 
@@ -711,7 +851,7 @@ export class VMRecommendationService {
       await tx.vMRecommendation.deleteMany({
         where: {
           machineId: vmId,
-          ...(snapshotId ? { snapshotId } : {})
+          snapshotId: snapshotId ?? null
         }
       })
 
