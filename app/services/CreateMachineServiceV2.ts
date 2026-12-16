@@ -20,6 +20,8 @@
 import fs from 'fs'
 import path from 'path'
 import crypto from 'crypto'
+import { pipeline } from 'stream/promises'
+import { Readable } from 'stream'
 import { execFileSync } from 'child_process'
 import si from 'systeminformation'
 import portfinder from 'portfinder'
@@ -56,6 +58,10 @@ const ALLOWED_GPU_VENDORS = [
   'NVIDIA Corporation',
   'Advanced Micro Devices, Inc. [AMD/ATI]'
 ]
+
+const DEFAULT_VIRTIO_WIN_ISO_URL =
+  'https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/stable-virtio/virtio-win.iso'
+let pendingVirtioDownload: Promise<string | undefined> | null = null
 
 /**
  * Result of VM creation
@@ -659,9 +665,10 @@ export class CreateMachineServiceV2 {
         }
       }
 
-      // Determine if Windows (for VirtIO drivers ISO)
+      // Determine if Windows (for VirtIO drivers ISO — Linux ships VirtIO in-kernel).
+      // Auto-download stable virtio-win.iso if missing so Windows Setup always sees VirtIO disks.
       const isWindows = effectiveOs.toLowerCase().includes('windows')
-      virtioDriversIso = isWindows ? this.getVirtioDriversIsoPath() : undefined
+      virtioDriversIso = isWindows ? await this.ensureVirtioDriversIsoPath(machineId) : undefined
     }
 
     // Build base directories
@@ -847,6 +854,68 @@ export class CreateMachineServiceV2 {
 
     this.debug.warn('VirtIO drivers ISO not found in any standard location')
     return undefined
+  }
+
+  private async ensureVirtioDriversIsoPath (machineId?: string): Promise<string | undefined> {
+    const existing = this.getVirtioDriversIsoPath()
+    if (existing) return existing
+
+    if (process.env.VIRTIO_WIN_AUTO_DOWNLOAD === 'false') {
+      return undefined
+    }
+
+    const baseDir = process.env.INFINIBAY_BASE_DIR ?? '/opt/infinibay'
+    const targetDir = path.join(baseDir, 'iso', 'permanent')
+    const targetPath = path.join(targetDir, 'virtio-win.iso')
+    const partPath = `${targetPath}.part`
+    const url = process.env.VIRTIO_WIN_ISO_URL?.trim() || DEFAULT_VIRTIO_WIN_ISO_URL
+
+    if (machineId) {
+      await appendInstallLog({
+        machineId,
+        phase: 'iso_generation',
+        level: 'info',
+        source: 'host',
+        message: 'VirtIO Windows drivers ISO not found locally — auto-downloading stable virtio-win.iso…'
+      }).catch(() => {})
+    }
+
+    if (!pendingVirtioDownload) {
+      pendingVirtioDownload = (async () => {
+        try {
+          fs.mkdirSync(targetDir, { recursive: true })
+          const res = await fetch(url, { redirect: 'follow' })
+          if (!res.ok || !res.body) {
+            throw new Error(`HTTP ${res.status} downloading ${url}`)
+          }
+          const out = fs.createWriteStream(partPath)
+          await pipeline(Readable.fromWeb(res.body as any), out)
+          fs.renameSync(partPath, targetPath)
+          this.debug.info(`Auto-downloaded VirtIO drivers ISO to ${targetPath}`)
+          return targetPath
+        } catch (err) {
+          try { if (fs.existsSync(partPath)) fs.unlinkSync(partPath) } catch { /* ignore */ }
+          this.debug.error(`Failed to auto-download VirtIO drivers ISO: ${err instanceof Error ? err.message : String(err)}`)
+          return undefined
+        } finally {
+          pendingVirtioDownload = null
+        }
+      })()
+    }
+
+    const downloaded = await pendingVirtioDownload
+    if (machineId) {
+      await appendInstallLog({
+        machineId,
+        phase: 'iso_generation',
+        level: downloaded ? 'info' : 'warn',
+        source: 'host',
+        message: downloaded
+          ? `VirtIO Windows drivers ISO ready at ${downloaded}`
+          : 'Could not auto-download virtio-win.iso — Windows Setup may not detect VirtIO disks'
+      }).catch(() => {})
+    }
+    return downloaded
   }
 
   private async getOSIsoPath (os: string): Promise<string | undefined> {

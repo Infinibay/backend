@@ -381,7 +381,14 @@ export class MachineLifecycleService {
     return machine
   }
 
-  async destroyMachine (id: string): Promise<SuccessType> {
+  async destroyMachine (
+    id: string,
+    opts?: {
+      background?: boolean
+      onDeleted?: () => Promise<void> | void
+      onFailed?: (message: string) => Promise<void> | void
+    }
+  ): Promise<SuccessType> {
     const isAdmin = this.user?.role === 'ADMIN' || this.user?.role === 'SUPER_ADMIN'
     const whereClause = isAdmin ? { id } : { id, userId: this.user?.id }
     const machine = await this.prisma.machine.findFirst({
@@ -431,31 +438,44 @@ export class MachineLifecycleService {
       return { success: false, message: 'Machine is already being deleted or cannot be deleted right now' }
     }
 
-    try {
-      const cleanup = new MachineCleanupServiceV2(this.prisma)
-      await cleanup.cleanupVM(machine.id)
-      // Overlay lifecycle (07-networking.md §1): if this was the last VM of its
-      // department on that node, tear down the node's VXLAN segment and drop it from
-      // the surviving members' mesh (re-electing the gateway owner if it left).
-      // Best-effort and non-fatal — the VM is already deleted; the periodic reconcile
-      // is the backstop. Dynamic import avoids a static import cycle.
-      if (machine.nodeId && machine.departmentId) {
-        try {
-          const { OverlayCoordinatorService } = await import('./network/OverlayCoordinatorService')
-          await new OverlayCoordinatorService(this.prisma).teardownIfEmpty(machine.departmentId, machine.nodeId)
-        } catch (e) {
-          this.debug.debug(`Overlay teardown after delete of ${machine.id} failed (harmless, will reconcile): ${String(e)}`)
+    const runCleanup = async (): Promise<SuccessType> => {
+      try {
+        const cleanup = new MachineCleanupServiceV2(this.prisma)
+        await cleanup.cleanupVM(machine.id)
+        // Overlay lifecycle (07-networking.md §1): if this was the last VM of its
+        // department on that node, tear down the node's VXLAN segment and drop it from
+        // the surviving members' mesh (re-electing the gateway owner if it left).
+        // Best-effort and non-fatal — the VM is already deleted; the periodic reconcile
+        // is the backstop. Dynamic import avoids a static import cycle.
+        if (machine.nodeId && machine.departmentId) {
+          try {
+            const { OverlayCoordinatorService } = await import('./network/OverlayCoordinatorService')
+            await new OverlayCoordinatorService(this.prisma).teardownIfEmpty(machine.departmentId, machine.nodeId)
+          } catch (e) {
+            this.debug.debug(`Overlay teardown after delete of ${machine.id} failed (harmless, will reconcile): ${String(e)}`)
+          }
         }
+        await opts?.onDeleted?.()
+        return { success: true, message: 'Machine destroyed' }
+      } catch (error: unknown) {
+        // cleanupVM owns failure-state marking (DELETE_FAILED on physical-teardown
+        // failure); we don't revert DELETING here. On the happy path the row is
+        // already deleted, so DELETING is moot.
+        this.debug.debug(`Error destroying machine: ${String(error)}`)
+        const message = error instanceof Error ? error.message : String(error)
+        await opts?.onFailed?.(message)
+        return { success: false, message: `Error destroying machine: ${message}` }
       }
-      return { success: true, message: 'Machine destroyed' }
-    } catch (error: unknown) {
-      // cleanupVM owns failure-state marking (DELETE_FAILED on physical-teardown
-      // failure); we don't revert DELETING here. On the happy path the row is
-      // already deleted, so DELETING is moot.
-      this.debug.debug(`Error destroying machine: ${String(error)}`)
-      const message = error instanceof Error ? error.message : String(error)
-      return { success: false, message: `Error destroying machine: ${message}` }
     }
+
+    if (opts?.background) {
+      setImmediate(() => {
+        void runCleanup()
+      })
+      return { success: true, message: 'Machine deletion started' }
+    }
+
+    return runCleanup()
   }
 
   async updateMachineHardware (input: UpdateMachineHardwareInput): Promise<Machine> {

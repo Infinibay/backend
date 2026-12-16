@@ -746,17 +746,39 @@ export class MachineMutations {
   ): Promise<SuccessType> {
     const { prisma, user } = context
     const lifecycleService = new MachineLifecycleService(prisma, user)
-    const result = await lifecycleService.destroyMachine(id)
+    const result = await lifecycleService.destroyMachine(id, {
+      background: true,
+      onDeleted: async () => {
+        try {
+          const eventManager = getEventManager()
+          await eventManager.dispatchEvent('vms', 'delete', { id }, user?.id)
+          logger.info(`🎯 Triggered real-time event: vms:delete for machine ${id}`)
+        } catch (eventError) {
+          logger.error('Failed to trigger real-time event:', eventError)
+        }
+      },
+      onFailed: async (errMsg: string) => {
+        logger.error(`Background destroyMachine failed for ${id}: ${errMsg}`)
+        try {
+          const failedMachine = await prisma.machine.findUnique({ where: { id } })
+          if (failedMachine) {
+            const eventManager = getEventManager()
+            await eventManager.dispatchEvent('vms', 'update', failedMachine, user?.id)
+          }
+        } catch (eventError) {
+          logger.error('Failed to trigger real-time event on destroy failure:', eventError)
+        }
+      }
+    })
 
-    // Trigger real-time event for VM deletion if successful
+    // Notify clients immediately that the VM transitioned to DELETING so the UI
+    // closes the modal and updates the row without waiting for disk/ISO removal.
     if (result.success) {
       try {
         const eventManager = getEventManager()
-        await eventManager.dispatchEvent('vms', 'delete', { id }, user?.id)
-        logger.info(`🎯 Triggered real-time event: vms:delete for machine ${id}`)
+        await eventManager.dispatchEvent('vms', 'update', { id, status: 'deleting' }, user?.id)
       } catch (eventError) {
-        logger.error('Failed to trigger real-time event:', eventError)
-        // Don't fail the main operation if event triggering fails
+        logger.error('Failed to trigger real-time deleting event:', eventError)
       }
     }
 
