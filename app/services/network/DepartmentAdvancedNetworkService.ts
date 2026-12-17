@@ -77,7 +77,8 @@ export class DepartmentAdvancedNetworkService {
             id: true,
             name: true,
             status: true,
-            localIP: true
+            localIP: true,
+            configuration: { select: { tapDeviceName: true } }
           }
         }
       }
@@ -110,9 +111,21 @@ export class DepartmentAdvancedNetworkService {
 
     for (const lease of rawLeases) {
       const macLower = lease.macAddress.toLowerCase()
+      const macTail = macLower.replace(/:/g, '').slice(4) // matches vnet-<8 hex chars> derived from MAC
       seenMacs.add(macLower)
       const res = reservationsByMac.get(macLower) || reservationsByIp.get(lease.ipAddress)
-      const vm = (res?.machineId ? machinesById.get(res.machineId) : undefined) || machinesByIp.get(lease.ipAddress)
+      const vm =
+        (res?.machineId ? machinesById.get(res.machineId) : undefined) ||
+        machinesByIp.get(lease.ipAddress) ||
+        dept.machines.find((m) => {
+          const tap = (m.configuration?.tapDeviceName || '').toLowerCase()
+          return (macTail.length === 8 && tap.includes(macTail)) ||
+            (lease.hostname && lease.hostname !== '*' && lease.hostname.toLowerCase() === m.name.toLowerCase())
+        })
+      // Best-effort backfill of machine.localIP when discovered from live DHCP/ARP
+      if (vm && !vm.localIP && isValidIPv4(lease.ipAddress)) {
+        this.prisma.machine.update({ where: { id: vm.id }, data: { localIP: lease.ipAddress } }).catch(() => {})
+      }
       leases.push({
         id: res?.id || `${lease.macAddress}-${lease.ipAddress}`,
         macAddress: lease.macAddress,
@@ -494,13 +507,31 @@ export class DepartmentAdvancedNetworkService {
   // -------------------------------------------------------------------------
 
   private async readLiveLeases (bridgeName: string) {
+    let leases: Array<{ macAddress: string; ipAddress: string; hostname: string; expiresAt: number }> = []
     try {
       const { leasePath } = getDnsmasqPaths(bridgeName)
       const content = await fs.readFile(leasePath, 'utf8')
-      return parseDnsmasqLeases(content)
+      leases = parseDnsmasqLeases(content)
     } catch {
-      return []
+      leases = []
     }
+    // Supplement with live ARP neighbor table on the bridge so VMs whose lease file
+    // lives elsewhere (or was rotated) still resolve their active IP.
+    const seenIps = new Set(leases.map((l) => l.ipAddress))
+    try {
+      const { stdout } = await execFileAsync('ip', ['neigh', 'show', 'dev', bridgeName])
+      for (const line of stdout.split('\n')) {
+        const m = line.trim().match(/^(\d+\.\d+\.\d+\.\d+)\s+lladdr\s+([0-9a-fA-F:]{17})\s+(\S+)/)
+        if (!m) continue
+        const [, ipAddress, macAddress, state] = m
+        if (state === 'FAILED' || state === 'INCOMPLETE' || seenIps.has(ipAddress)) continue
+        seenIps.add(ipAddress)
+        leases.push({ macAddress, ipAddress, hostname: '*', expiresAt: 0 })
+      }
+    } catch {
+      // Bridge might not be up
+    }
+    return leases
   }
 
   private async readWgHandshakes (iface: string): Promise<Map<string, Date>> {
