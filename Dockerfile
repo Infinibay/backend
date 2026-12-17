@@ -15,15 +15,16 @@
 # The compose wiring, entrypoints, env and KVM override live in the lxd repo —
 # this Dockerfile only defines how to BUILD the backend image.
 
-# ── virglrenderer-builder: upstream 1.3.0 with thread-based render server ───
-# Debian's packaged virglrenderer (1.1.0-2) uses -Drender-server-worker=process,
-# which calls vkEnumerateInstanceExtensionProperties() in the parent and then
-# fork()s workers without exec(). On proprietary NVIDIA drivers, inherited RM
-# device fds break after the first child creates a VkDevice (child 2-3 fail
-# vkCreateDevice with -3; child 4+ fail vkCreateInstance with -3 -> -9).
-# Building with -Drender-server-worker=thread keeps workers in-process (official
-# upstream Meson mode, multi-vendor safe for NVIDIA/AMD/Intel) and brings newer
-# Venus protocol support for recent guest Mesa.
+# ── virglrenderer-builder: upstream 1.3.0 without pre-fork ICD preload ──────
+# Debian's packaged virglrenderer (1.1.0-2) calls vkEnumerateInstanceExtensionProperties()
+# in the parent virgl_render_server before fork()ing workers without exec(). On
+# proprietary NVIDIA drivers, inherited RM device fds break after the first child
+# creates a VkDevice (child 2-3 fail vkCreateDevice with -3; child 4+ fail
+# vkCreateInstance with -3 -> -9). Upstream 1.3.0 adds -Dvulkan-preload=false
+# (default) + -Dvulkan-dload=true so each forked worker loads libvulkan/ICD
+# lazily with its own fresh device fds, preserving full per-context process
+# isolation (multi-vendor safe for NVIDIA/AMD/Intel) and newer Vulkan 1.4.334
+# Venus protocol support.
 FROM debian:trixie-slim AS virglrenderer-builder
 ARG VIRGLRENDERER_VERSION=1.3.0
 ENV DEBIAN_FRONTEND=noninteractive
@@ -33,7 +34,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       libdrm-dev libegl-dev libepoxy-dev libgbm-dev libva-dev libvulkan-dev \
     && rm -rf /var/lib/apt/lists/*
 RUN MULTIARCH="$(dpkg-architecture -qDEB_HOST_MULTIARCH)" \
-    && curl -fsSL "https://gitlab.freedesktop.org/virgl/virglrenderer/-/archive/${VIRGLRENDERER_VERSION}/virglrenderer-${VIRGLRENDERER_VERSION}.tar.bz2" \
+    && curl -fsSL --connect-timeout 15 --max-time 60 --retry 3 --retry-all-errors "https://gitlab.freedesktop.org/virgl/virglrenderer/-/archive/${VIRGLRENDERER_VERSION}/virglrenderer-${VIRGLRENDERER_VERSION}.tar.bz2" \
          -o /tmp/virglrenderer.tar.bz2 \
     && tar -xjf /tmp/virglrenderer.tar.bz2 -C /tmp \
     && cd "/tmp/virglrenderer-${VIRGLRENDERER_VERSION}" \
@@ -43,7 +44,9 @@ RUN MULTIARCH="$(dpkg-architecture -qDEB_HOST_MULTIARCH)" \
          --libexecdir=libexec \
          --buildtype=release \
          -Dvenus=true \
-         -Drender-server-worker=thread \
+         -Drender-server-worker=process \
+         -Dvulkan-preload=false \
+         -Dvulkan-dload=true \
     && ninja -C build \
     && DESTDIR=/tmp/virgl-out ninja -C build install \
     && rm -rf /tmp/virgl-out/usr/include "/tmp/virgl-out/usr/lib/${MULTIARCH}/pkgconfig" \
