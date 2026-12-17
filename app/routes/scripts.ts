@@ -53,9 +53,14 @@ router.get('/:scriptId/content', async (req, res) => {
       return res.status(404).json({ error: 'Script execution not found' })
     }
 
-    // Read script file from disk
+    // Read script file from disk (confined to scripts/library)
     const scriptsDir = path.join(process.env.INFINIBAY_BASE_DIR || '/opt/infinibay', 'scripts')
-    const scriptPath = path.join(scriptsDir, 'library', execution.script.fileName)
+    const libraryDir = path.resolve(scriptsDir, 'library')
+    const scriptPath = path.resolve(libraryDir, execution.script.fileName)
+    if (!scriptPath.startsWith(libraryDir + path.sep)) {
+      logger.warn(`Blocked path traversal attempt in script fileName: ${execution.script.fileName}`)
+      return res.status(400).json({ error: 'Invalid script path' })
+    }
     const scriptContent = await fs.readFile(scriptPath, 'utf-8')
 
     // Parse the script file to get the script body and metadata

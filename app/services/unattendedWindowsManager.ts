@@ -667,6 +667,16 @@ export class UnattendedWindowsManager extends UnattendedManagerBase {
         Description: 'Wait for network connectivity',
         RequiresUserInput: false,
         CommandLine: 'powershell -Command "echo Waiting for network; ping google.com -n 1"'
+      },
+      {
+        $: { 'wcm:action': 'add' },
+        Order: 11,
+        Description: 'Create Public Desktop Shared and Client-Uploads folders',
+        RequiresUserInput: false,
+        CommandLine: this.buildPowerShellScript([
+          "New-Item -ItemType Directory -Force -Path 'C:\\Users\\Public\\Desktop\\Shared' | Out-Null",
+          "New-Item -ItemType Directory -Force -Path 'C:\\Users\\Public\\Desktop\\Client-Uploads' | Out-Null"
+        ])
       }
     ]
 

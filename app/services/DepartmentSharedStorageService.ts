@@ -3,6 +3,7 @@ import { promises as fs } from 'fs'
 import path from 'path'
 import { UserInputError } from '@utils/errors'
 import { getVirtioSocketWatcherService } from './VirtioSocketWatcherService'
+import { mintVmShareToken } from '../routes/vmShare'
 
 const SHARED_STORAGE_BASE = process.env.INFINIBAY_SHARED_STORAGE_DIR || '/opt/infinibay/shared'
 const MAX_UPLOAD_BYTES = 25 * 1024 * 1024 // 25 MB
@@ -213,7 +214,101 @@ export class DepartmentSharedStorageService {
     return await this.getSharedStorage(departmentId)
   }
 
+  /**
+   * Builds a UTF-16LE Base64 PowerShell command that creates the Public Desktop
+   * Shared & Client-Uploads folders on Windows 10/11 and incrementally syncs
+   * files from the authenticated `/api/vm-share/:vmId` endpoint.
+   */
+  private buildWindowsSyncCommand (
+    vmId: string,
+    token: string,
+    gatewayIP: string | null | undefined
+  ): string {
+    const port = process.env.PORT || '4000'
+    const safeGateway = (gatewayIP || '').trim().replace(/'/g, "''")
+    const fallbackHost = (process.env.APP_HOST || '127.0.0.1').trim().replace(/'/g, "''")
+    const safeVmId = encodeURIComponent(vmId)
+    const safeToken = encodeURIComponent(token)
+
+    const psLines = [
+      '$ErrorActionPreference = "Stop"',
+      `$gw = '${safeGateway}'`,
+      'if ([string]::IsNullOrWhiteSpace($gw)) {',
+      '  $gw = (Get-NetRoute -DestinationPrefix "0.0.0.0/0" -ErrorAction SilentlyContinue | Sort-Object RouteMetric | Select-Object -First 1 -ExpandProperty NextHop)',
+      '}',
+      `if ([string]::IsNullOrWhiteSpace($gw)) { $gw = '${fallbackHost}' }`,
+      `$baseUrl = "http://$($gw):${port}/api/vm-share/${safeVmId}"`,
+      `$token = '${safeToken}'`,
+      '$deptDest = "C:\\Users\\Public\\Desktop\\Shared"',
+      '$clientDest = "C:\\Users\\Public\\Desktop\\Client-Uploads"',
+      'New-Item -ItemType Directory -Force -Path $deptDest | Out-Null',
+      'New-Item -ItemType Directory -Force -Path $clientDest | Out-Null',
+      '$index = Invoke-RestMethod -Uri "$baseUrl/index?token=$token" -Method Get -TimeoutSec 15',
+      'function Sync-VmShareScope {',
+      '  param($Items, [string]$Scope, [string]$DestRoot)',
+      '  $count = 0',
+      '  foreach ($item in @($Items)) {',
+      '    if (-not $item -or [string]::IsNullOrWhiteSpace($item.path)) { continue }',
+      '    $rel = [string]$item.path',
+      '    if ($rel.Contains("..") -or $rel.StartsWith("/") -or $rel.StartsWith("\\")) { continue }',
+      '    $relWin = $rel -replace "/", "\\"',
+      '    $target = Join-Path $DestRoot $relWin',
+      '    $parent = Split-Path -Parent $target',
+      '    if ($parent -and -not (Test-Path $parent)) { New-Item -ItemType Directory -Force -Path $parent | Out-Null }',
+      '    $needDownload = $true',
+      '    if (Test-Path $target) {',
+      '      $fi = Get-Item $target -ErrorAction SilentlyContinue',
+      '      if ($fi -and $fi.Length -eq [long]$item.size -and $item.mtimeMs) {',
+      '        $remoteUtc = [DateTimeOffset]::FromUnixTimeMilliseconds([long]$item.mtimeMs).UtcDateTime',
+      '        if ($fi.LastWriteTimeUtc -ge $remoteUtc.AddSeconds(-2)) { $needDownload = $false }',
+      '      }',
+      '    }',
+      '    if ($needDownload) {',
+      '      $encodedPath = [Uri]::EscapeDataString($rel)',
+      '      Invoke-WebRequest -UseBasicParsing -Uri "$baseUrl/file?scope=$Scope&path=$encodedPath&token=$token" -OutFile $target -TimeoutSec 30',
+      '      if ($item.mtimeMs) {',
+      '        try { (Get-Item $target).LastWriteTimeUtc = [DateTimeOffset]::FromUnixTimeMilliseconds([long]$item.mtimeMs).UtcDateTime } catch {}',
+      '      }',
+      '      $count++',
+      '    }',
+      '  }',
+      '  return $count',
+      '}',
+      '$deptSynced = Sync-VmShareScope -Items $index.dept -Scope "dept" -DestRoot $deptDest',
+      '$clientSynced = Sync-VmShareScope -Items $index.client -Scope "client" -DestRoot $clientDest',
+      'Write-Output "Synced $deptSynced department file(s) and $clientSynced client upload(s)"'
+    ]
+
+    const encoded = Buffer.from(psLines.join('\r\n'), 'utf16le').toString('base64')
+    return `powershell -NoProfile -ExecutionPolicy Bypass -EncodedCommand ${encoded}`
+  }
+
+  /**
+   * Builds a distro-agnostic bash command that mounts the Department Shared Drive
+   * (`/mnt/shared`) and optional InfiniGPU Client Share (`/mnt/client-share`) via
+   * VirtIO-9p and creates desktop symlinks for every `/home/*` user.
+   */
+  private buildLinuxMountCommand (mountTag: string): string {
+    return [
+      'modprobe 9pnet_virtio 2>/dev/null || true',
+      'modprobe 9p 2>/dev/null || true',
+      'mkdir -p /mnt/shared',
+      `(mountpoint -q /mnt/shared || mount -t 9p -o trans=virtio,version=9p2000.L,rw ${mountTag} /mnt/shared)`,
+      '(chmod 777 /mnt/shared 2>/dev/null || true)',
+      'if grep -q "infinigpu-client-share" /sys/bus/virtio/drivers/9pnet_virtio/virtio*/mount_tag 2>/dev/null; then mkdir -p /mnt/client-share && (mountpoint -q /mnt/client-share || mount -t 9p -o trans=virtio,version=9p2000.L,rw infinigpu-client-share /mnt/client-share 2>/dev/null || true) && (chmod 777 /mnt/client-share 2>/dev/null || true); fi',
+      'for h in /home/*; do [ -d "$h" ] || continue; u=$(stat -c "%U:%G" "$h" 2>/dev/null || true); d="$h/Desktop"; if [ ! -d "$d" ]; then for cand in "$h/Escritorio" "$h/Bureau" "$h/Schreibtisch" "$h/Scrivania"; do [ -d "$cand" ] && d="$cand" && break; done; fi; mkdir -p "$d" 2>/dev/null || true; [ -n "$u" ] && chown "$u" "$d" 2>/dev/null || true; ln -sfn /mnt/shared "$d/Shared" 2>/dev/null || true; [ -n "$u" ] && chown -h "$u" "$d/Shared" 2>/dev/null || true; if mountpoint -q /mnt/client-share 2>/dev/null; then ln -sfn /mnt/client-share "$d/Client-Uploads" 2>/dev/null || true; [ -n "$u" ] && chown -h "$u" "$d/Client-Uploads" 2>/dev/null || true; fi; done'
+    ].join(' && ')
+  }
+
   async mountOnRunningLinuxVMs (departmentId: string): Promise<{
+    mountedCount: number
+    skippedCount: number
+    errors: string[]
+  }> {
+    return await this.mountOnRunningVMs(departmentId)
+  }
+
+  async mountOnRunningVMs (departmentId: string): Promise<{
     mountedCount: number
     skippedCount: number
     errors: string[]
@@ -263,33 +358,51 @@ export class DepartmentSharedStorageService {
       }
     }
 
-    const mountCmd = `mkdir -p /mnt/shared && (mountpoint -q /mnt/shared || mount -t 9p -o trans=virtio,version=9p2000.L ${mountTag} /mnt/shared) && (chmod 777 /mnt/shared 2>/dev/null || true)`
+    const linuxMountCmd = this.buildLinuxMountCommand(mountTag)
 
     for (const machine of runningMachines) {
       const osLower = (machine.os || '').toLowerCase()
-      const isLinux = osLower.length > 0 && !osLower.includes('win')
-
-      if (!isLinux) {
+      if (!osLower) {
         skippedCount += 1
         continue
       }
 
-      try {
-        const response = await virtioSocketWatcher.sendUnsafeCommand(
-          machine.id,
-          mountCmd,
-          { shell: 'bash' },
-          20000
-        )
+      const isWindows = osLower.includes('win')
 
-        if (response.success) {
-          mountedCount += 1
+      try {
+        if (isWindows) {
+          const shareToken = mintVmShareToken(machine.id)
+          const psCmd = this.buildWindowsSyncCommand(machine.id, shareToken, dept.gatewayIP)
+          const response = await virtioSocketWatcher.sendUnsafeCommand(
+            machine.id,
+            psCmd,
+            { timeout: 60000 },
+            60000
+          )
+
+          if (response.success) {
+            mountedCount += 1
+          } else {
+            const detail = response.stderr || response.error || 'Windows sync command failed'
+            errors.push(`${machine.name}: ${detail.trim()}`)
+          }
         } else {
-          const detail = response.stderr || response.error || 'Mount command failed'
-          const hint = /no such device|enoent|mount.*9p|unknown filesystem/i.test(detail)
-            ? ' (restart desktop once if shared drive was enabled after it booted)'
-            : ''
-          errors.push(`${machine.name}: ${detail.trim()}${hint}`)
+          const response = await virtioSocketWatcher.sendUnsafeCommand(
+            machine.id,
+            linuxMountCmd,
+            { shell: 'bash' },
+            25000
+          )
+
+          if (response.success) {
+            mountedCount += 1
+          } else {
+            const detail = response.stderr || response.error || 'Mount command failed'
+            const hint = /no such device|enoent|mount.*9p|unknown filesystem/i.test(detail)
+              ? ' (restart desktop once if shared drive was enabled after it booted)'
+              : ''
+            errors.push(`${machine.name}: ${detail.trim()}${hint}`)
+          }
         }
       } catch (err: any) {
         errors.push(`${machine.name}: ${err?.message || 'Failed to reach guest agent'}`)

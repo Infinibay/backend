@@ -247,6 +247,27 @@ done
 [ -n "$DEPT_TAG" ] && mount_9p_tag "$DEPT_TAG" "/mnt/shared" "infinibay-shared-.*"
 [ -n "$CLIENT_TAG" ] && mount_9p_tag "$CLIENT_TAG" "/mnt/client-share" "infinigpu-client-share"
 
+for home_dir in /home/*; do
+    [ -d "$home_dir" ] || continue
+    owner="$(stat -c '%U:%G' "$home_dir" 2>/dev/null || true)"
+    desktop_dir="$home_dir/Desktop"
+    if [ ! -d "$desktop_dir" ]; then
+        for cand in "$home_dir/Escritorio" "$home_dir/Bureau" "$home_dir/Schreibtisch" "$home_dir/Scrivania"; do
+            [ -d "$cand" ] && desktop_dir="$cand" && break
+        done
+    fi
+    mkdir -p "$desktop_dir" 2>/dev/null || true
+    [ -n "$owner" ] && chown "$owner" "$desktop_dir" 2>/dev/null || true
+    if mountpoint -q /mnt/shared 2>/dev/null; then
+        ln -sfn /mnt/shared "$desktop_dir/Shared" 2>/dev/null || true
+        [ -n "$owner" ] && chown -h "$owner" "$desktop_dir/Shared" 2>/dev/null || true
+    fi
+    if mountpoint -q /mnt/client-share 2>/dev/null; then
+        ln -sfn /mnt/client-share "$desktop_dir/Client-Uploads" 2>/dev/null || true
+        [ -n "$owner" ] && chown -h "$owner" "$desktop_dir/Client-Uploads" 2>/dev/null || true
+    fi
+done
+
 exit 0
 SHARED_MOUNT_EOF
 chmod +x /usr/local/bin/infinibay-mount-shared.sh

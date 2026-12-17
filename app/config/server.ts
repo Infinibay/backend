@@ -15,6 +15,7 @@ import {
   verifyInstallLogToken
 } from '@services/installLogs/InstallLogService'
 import { verifyRequestAuth } from '@utils/jwtAuth'
+import vmShareRouter from '../routes/vmShare'
 
 // Constants
 const ONE_HOUR_MS = 60 * 60 * 1000
@@ -201,7 +202,27 @@ const configureSocketHandling = (httpServer: Server): void => {
   })
 }
 
+export const securityHeadersMiddleware = (req: Request, res: Response, next: NextFunction): void => {
+  res.setHeader('X-Content-Type-Options', 'nosniff')
+  res.setHeader('X-Frame-Options', 'DENY')
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin')
+  res.setHeader('X-XSS-Protection', '1; mode=block')
+
+  const forwardedProto = req.headers['x-forwarded-proto']
+  const isHttps = req.secure ||
+    (typeof forwardedProto === 'string' && forwardedProto.split(',')[0].trim().toLowerCase() === 'https')
+  if (isHttps) {
+    res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains')
+  }
+
+  next()
+}
+
 const configureMiddleware = (app: Express): void => {
+  // Hide Express framework fingerprint and attach baseline security headers
+  app.disable('x-powered-by')
+  app.use(securityHeadersMiddleware)
+
   // Configure CORS first (origin/credentials policy centralized in buildCorsOptions)
   app.use(cors({
     ...buildCorsOptions(),
@@ -342,6 +363,9 @@ const configureMiddleware = (app: Express): void => {
       res.status(500).json({ error: 'Failed to fetch installation logs' })
     }
   })
+
+  // Authenticated per-VM Department Shared Drive & InfiniGPU Client Share route
+  app.use('/api/vm-share', vmShareRouter)
 
   // Add global timeout middleware
   app.use(timeout(ONE_HOUR_MS))

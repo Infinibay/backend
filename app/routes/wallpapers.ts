@@ -78,7 +78,7 @@ router.get('/image/:filename', async (req, res) => {
     const filename = req.params.filename
 
     // Validate filename (security check)
-    if (!filename || filename.includes('..') || filename.includes('/') || filename.includes('\\')) {
+    if (!filename || filename.includes('\0') || filename.includes('..') || filename.includes('/') || filename.includes('\\')) {
       return res.status(400).json({ error: 'Invalid filename' })
     }
 
@@ -87,11 +87,24 @@ router.get('/image/:filename', async (req, res) => {
       return res.status(400).json({ error: 'Unsupported file type' })
     }
 
-    const filePath = path.join(WALLPAPERS_DIR, filename)
+    const resolvedDir = path.resolve(WALLPAPERS_DIR)
+    const filePath = path.resolve(resolvedDir, filename)
+    if (!filePath.startsWith(resolvedDir + path.sep)) {
+      return res.status(400).json({ error: 'Invalid filename' })
+    }
 
-    // Check if file exists
+    // Check if file exists and verify symlink target stays inside WALLPAPERS_DIR
+    let realFilePath: string
     try {
-      await fs.access(filePath)
+      const [realDir, resolvedTarget] = await Promise.all([
+        fs.realpath(resolvedDir),
+        fs.realpath(filePath)
+      ])
+      if (!resolvedTarget.startsWith(realDir + path.sep)) {
+        return res.status(400).json({ error: 'Invalid filename' })
+      }
+      realFilePath = resolvedTarget
+      await fs.access(realFilePath)
     } catch (error) {
       return res.status(404).json({ error: 'Wallpaper not found' })
     }
@@ -114,7 +127,7 @@ router.get('/image/:filename', async (req, res) => {
     res.setHeader('Cache-Control', 'public, max-age=86400') // Cache for 24 hours
 
     // Stream the file
-    const fileStream = require('fs').createReadStream(filePath)
+    const fileStream = require('fs').createReadStream(realFilePath)
     fileStream.on('error', (streamError: Error) => {
       logger.error('Error streaming wallpaper image:', streamError)
       if (!res.headersSent) {
