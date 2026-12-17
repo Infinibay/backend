@@ -1,14 +1,15 @@
 import logger from '@main/logger'
-import { Resolver, Query, Ctx } from 'type-graphql'
+import { Resolver, Query, Mutation, Arg, Ctx } from 'type-graphql'
 import * as si from 'systeminformation'
 import * as fs from 'fs'
 import * as path from 'path'
-import { SystemResources, GPU, GpuPoolTelemetry } from './type'
+import { SystemResources, GPU, GpuPoolTelemetry, SystemDiagnosticItemType, SelfHealResultType } from './type'
 import { InfinibayContext } from '../../../utils/context'
 import { Can } from '@main/permissions'
 import { ApolloError } from '@utils/errors'
 import { sanitizeErrorForUser } from '@utils/sanitizeError'
 import { GpuPoolManager } from '@services/gpu/GpuPoolManager'
+import { SelfHealService } from '@services/SelfHealService'
 
 /**
  * Mirrors CreateMachineServiceV2.validateGpuPassthrough. Returns a non-null
@@ -289,5 +290,23 @@ export class SystemResolver {
         }
       })
     }
+  }
+
+  @Query(() => [SystemDiagnosticItemType])
+  @Can('node:view')
+  async systemDiagnostics (
+    @Ctx() context: InfinibayContext
+  ): Promise<SystemDiagnosticItemType[]> {
+    return await SelfHealService.runDiagnostics(context.prisma)
+  }
+
+  @Mutation(() => SelfHealResultType)
+  @Can('node:edit')
+  async runSelfHealFix (
+    @Arg('fixAction', () => String) fixAction: string,
+    @Arg('targetId', () => String, { nullable: true }) targetId: string | null,
+    @Ctx() context: InfinibayContext
+  ): Promise<SelfHealResultType> {
+    return await SelfHealService.applyFix(context.prisma, fixAction, targetId)
   }
 }

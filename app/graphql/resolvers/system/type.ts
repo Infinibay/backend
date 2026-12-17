@@ -141,3 +141,48 @@ export class SystemResources {
   @Field(() => SystemResourceDisk)
     disk!: SystemResourceDisk
 }
+
+@ObjectType()
+export class SystemDiagnosticItemType {
+  @Field(() => String)
+    id!: string
+
+  @Field(() => String)
+    category!: string
+
+  @Field(() => String)
+    severity!: string
+
+  @Field(() => String)
+    title!: string
+
+  @Field(() => String)
+    description!: string
+
+  @Field(() => String)
+    fixAction!: string
+
+  @Field(() => String)
+    fixLabel!: string
+
+  @Field(() => String, { nullable: true })
+    targetId?: string | null
+
+  @Field(() => Boolean)
+    autoFixable!: boolean
+
+  @Field(() => String, { nullable: true })
+    href?: string | null
+}
+
+@ObjectType()
+export class SelfHealResultType {
+  @Field(() => Boolean)
+    success!: boolean
+
+  @Field(() => String)
+    message!: string
+
+  @Field(() => Int)
+    fixedCount!: number
+}

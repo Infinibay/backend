@@ -3,6 +3,17 @@
 # !!!   DO NOT MODIFY THIS FILE BY YOURSELF   !!!
 # -----------------------------------------------
 
+type ActivityEvent {
+  action: String!
+  id: String!
+  resource: String!
+  severity: String!
+  source: String!
+  summary: String!
+  timestamp: String!
+  title: String!
+}
+
 input AddDepartmentPortForwardInput {
   hostPort: Int! = 0
   label: String
@@ -1749,6 +1760,7 @@ type Mutation {
 
   """Run Windows Defender quick scan on a VM"""
   runDefenderQuickScan(vmId: ID!): DefenderScanResult!
+  runSelfHealFix(fixAction: String!, targetId: String): SelfHealResultType!
   scalePool(id: ID!, targetSize: Int!): PoolResult!
   scheduleScript(input: ScheduleScriptInput!): ScheduleScriptResponseType!
   setDepartmentMember(input: SetDepartmentMemberInput!): DepartmentMemberType!
@@ -2336,6 +2348,7 @@ type Query {
   policyAuditLog(input: PolicyAuditQueryInput): [PolicyAuditEntryType!]!
   pool(id: ID!): Pool
   pools: [Pool!]!
+  recentActivityEvents(limit: Int, resource: String): [ActivityEvent!]!
 
   """Fetch a single resolution. Poll this query to track progress."""
   recommendationResolution(id: ID!): RecommendationResolutionType
@@ -2363,6 +2376,7 @@ type Query {
 
   """Get current socket connection statistics for all VMs"""
   socketConnectionStats: SocketConnectionStats
+  systemDiagnostics: [SystemDiagnosticItemType!]!
   user(id: String!): UserType!
   userPermissionOverrides(userId: String!): [UserPermissionOverrideType!]!
   users(orderBy: UserOrderByInputType, pagination: PaginationInputType): [UserType!]!
@@ -2776,6 +2790,12 @@ type ScriptType {
   updatedAt: DateTimeISO!
 }
 
+type SelfHealResultType {
+  fixedCount: Int!
+  message: String!
+  success: Boolean!
+}
+
 input SetDepartmentMemberInput {
   departmentId: String! = ""
   role: DepartmentRole! = MEMBER
@@ -2887,6 +2907,19 @@ type SyncResultType {
   filtersUpdated: Int!
   success: Boolean!
   vmsUpdated: Int!
+}
+
+type SystemDiagnosticItemType {
+  autoFixable: Boolean!
+  category: String!
+  description: String!
+  fixAction: String!
+  fixLabel: String!
+  href: String
+  id: String!
+  severity: String!
+  targetId: String
+  title: String!
 }
 
 type SystemMetrics {
