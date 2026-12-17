@@ -15,6 +15,40 @@
 # The compose wiring, entrypoints, env and KVM override live in the lxd repo —
 # this Dockerfile only defines how to BUILD the backend image.
 
+# ── virglrenderer-builder: upstream 1.3.0 with thread-based render server ───
+# Debian's packaged virglrenderer (1.1.0-2) uses -Drender-server-worker=process,
+# which calls vkEnumerateInstanceExtensionProperties() in the parent and then
+# fork()s workers without exec(). On proprietary NVIDIA drivers, inherited RM
+# device fds break after the first child creates a VkDevice (child 2-3 fail
+# vkCreateDevice with -3; child 4+ fail vkCreateInstance with -3 -> -9).
+# Building with -Drender-server-worker=thread keeps workers in-process (official
+# upstream Meson mode, multi-vendor safe for NVIDIA/AMD/Intel) and brings newer
+# Venus protocol support for recent guest Mesa.
+FROM debian:trixie-slim AS virglrenderer-builder
+ARG VIRGLRENDERER_VERSION=1.3.0
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      build-essential ca-certificates curl bzip2 meson ninja-build pkgconf \
+      python3 python3-yaml python3-setuptools dpkg-dev \
+      libdrm-dev libegl-dev libepoxy-dev libgbm-dev libva-dev libvulkan-dev \
+    && rm -rf /var/lib/apt/lists/*
+RUN MULTIARCH="$(dpkg-architecture -qDEB_HOST_MULTIARCH)" \
+    && curl -fsSL "https://gitlab.freedesktop.org/virgl/virglrenderer/-/archive/${VIRGLRENDERER_VERSION}/virglrenderer-${VIRGLRENDERER_VERSION}.tar.bz2" \
+         -o /tmp/virglrenderer.tar.bz2 \
+    && tar -xjf /tmp/virglrenderer.tar.bz2 -C /tmp \
+    && cd "/tmp/virglrenderer-${VIRGLRENDERER_VERSION}" \
+    && meson setup build \
+         --prefix=/usr \
+         --libdir="lib/${MULTIARCH}" \
+         --libexecdir=libexec \
+         --buildtype=release \
+         -Dvenus=true \
+         -Drender-server-worker=thread \
+    && ninja -C build \
+    && DESTDIR=/tmp/virgl-out ninja -C build install \
+    && rm -rf /tmp/virgl-out/usr/include "/tmp/virgl-out/usr/lib/${MULTIARCH}/pkgconfig" \
+    && rm -rf /tmp/virglrenderer.tar.bz2 "/tmp/virglrenderer-${VIRGLRENDERER_VERSION}"
+
 # ── base: Debian + Node 22 + the host hypervisor toolchain ───────────────────
 # node:22-trixie (Debian, non-slim) already ships build-essential / python3 /
 # git, needed to compile the native addons (bcrypt, ref-napi, ssh2). The qemu /
@@ -29,6 +63,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       7zip \
       postgresql-client curl ca-certificates bash \
     && rm -rf /var/lib/apt/lists/*
+RUN rm -f /usr/lib/*/libvirglrenderer.so.1*
+COPY --from=virglrenderer-builder /tmp/virgl-out/usr/lib /usr/lib
+COPY --from=virglrenderer-builder /tmp/virgl-out/usr/libexec/virgl_render_server /usr/libexec/virgl_render_server
+RUN ldconfig
 WORKDIR /workspace/backend
 
 # ── dev: environment only; source + infinization are mounted at runtime ──────
