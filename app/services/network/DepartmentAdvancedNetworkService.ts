@@ -467,7 +467,8 @@ export class DepartmentAdvancedNetworkService {
       machineId?: string
     }
   ) {
-    if (!isValidIPv4(input.targetIp)) throw new UserInputError('Invalid target IP address')
+    const targetIp = input.targetIp.trim()
+    if (!isValidIPv4(targetIp)) throw new UserInputError('Invalid target IP address')
     if (input.targetPort < 1 || input.targetPort > 65535) throw new UserInputError('Target port must be 1-65535')
     if (input.hostPort < 1024 || input.hostPort > 65535) throw new UserInputError('Host port must be 1024-65535')
     const protocol = (input.protocol || 'tcp').toLowerCase()
@@ -476,11 +477,20 @@ export class DepartmentAdvancedNetworkService {
     const existing = await this.prisma.departmentPortForward.findUnique({ where: { hostPort: input.hostPort } })
     if (existing) throw new UserInputError(`Host port ${input.hostPort} is already exposed`)
 
+    let resolvedMachineId = input.machineId || null
+    if (!resolvedMachineId) {
+      const matched = await this.prisma.machine.findFirst({
+        where: { departmentId, localIP: targetIp },
+        select: { id: true }
+      })
+      resolvedMachineId = matched?.id || null
+    }
+
     await this.prisma.departmentPortForward.create({
       data: {
         departmentId,
-        machineId: input.machineId || null,
-        targetIp: input.targetIp.trim(),
+        machineId: resolvedMachineId,
+        targetIp,
         targetPort: input.targetPort,
         hostPort: input.hostPort,
         protocol,
@@ -587,7 +597,7 @@ export class DepartmentAdvancedNetworkService {
     }
   }
 
-  private async syncPortForwardsNft (): Promise<void> {
+  async syncPortForwardsNft (): Promise<void> {
     try {
       await execFileAsync('nft', ['add', 'table', 'ip', NFT_PORTFWD_TABLE])
       await execFileAsync('nft', [

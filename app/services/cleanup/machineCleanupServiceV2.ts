@@ -185,7 +185,13 @@ export class MachineCleanupServiceV2 {
     let dbCleanupError: Error | null = null
 
     try {
-      const dbResult = await this.cleanupDatabaseRecords(machineId, machine.configuration?.id, summary)
+      const dbResult = await this.cleanupDatabaseRecords(
+        machineId,
+        machine.configuration?.id,
+        machine.departmentId,
+        machine.localIP,
+        summary
+      )
       summary.operations.push(dbResult)
       summary.resourcesCleaned.databaseRecords = dbResult.success
       if (dbResult.error) summary.errors.push(dbResult.error)
@@ -586,6 +592,8 @@ export class MachineCleanupServiceV2 {
   private async cleanupDatabaseRecords (
     machineId: string,
     configurationId: string | undefined,
+    departmentId: string | null | undefined,
+    localIP: string | null | undefined,
     summary: CleanupSummary
   ): Promise<ResourceCleanupResult> {
     const startTime = Date.now()
@@ -602,6 +610,7 @@ export class MachineCleanupServiceV2 {
       let pendingCmdCount = 0
       let scriptCount = 0
       let firewallRuleCount = 0
+      let portForwardCount = 0
 
       await this.prisma.$transaction(async tx => {
         // Delete machine configuration
@@ -639,6 +648,20 @@ export class MachineCleanupServiceV2 {
         this.debug.info(`Deleting firewall ruleset...`)
         firewallRuleCount = await this.cleanupFirewallRuleSet(tx, machineId)
 
+        // Delete department port forwards pointing at this VM (by machineId, or unlinked rules matching its IP)
+        const pfOr: Array<Record<string, any>> = [{ machineId }]
+        const trimmedIp = localIP?.trim()
+        if (departmentId && trimmedIp) {
+          pfOr.push({ departmentId, targetIp: trimmedIp, machineId: null })
+        }
+        const pfResult = await tx.departmentPortForward.deleteMany({
+          where: { OR: pfOr }
+        })
+        portForwardCount = pfResult.count
+        if (portForwardCount > 0) {
+          this.debug.info(`Deleting ${portForwardCount} department port forward(s)...`)
+        }
+
         // Delete machine
         this.debug.info(`Deleting machine record...`)
         await tx.machine.delete({
@@ -646,10 +669,19 @@ export class MachineCleanupServiceV2 {
         })
       })
 
+      if (portForwardCount > 0) {
+        try {
+          const { DepartmentAdvancedNetworkService } = await import('../network/DepartmentAdvancedNetworkService')
+          await new DepartmentAdvancedNetworkService(this.prisma).syncPortForwardsNft()
+        } catch (nftErr: any) {
+          this.debug.warn(`Could not resync nftables port forwards after deleting VM ${machineId}: ${nftErr?.message ?? nftErr}`)
+        }
+      }
+
       result.duration = Date.now() - startTime
       result.success = true
-      result.details = `Configuration, ${appCount} applications, ${pendingCmdCount} pending commands, ${scriptCount} scripts, ${firewallRuleCount} firewall rules`
-      this.debug.info(`✓ Database records removed in ${result.duration}ms (config, ${appCount} apps, ${pendingCmdCount} pending commands, ${scriptCount} scripts, ${firewallRuleCount} firewall rules, machine)`)
+      result.details = `Configuration, ${appCount} applications, ${pendingCmdCount} pending commands, ${scriptCount} scripts, ${firewallRuleCount} firewall rules, ${portForwardCount} port forwards`
+      this.debug.info(`✓ Database records removed in ${result.duration}ms (config, ${appCount} apps, ${pendingCmdCount} pending commands, ${scriptCount} scripts, ${firewallRuleCount} firewall rules, ${portForwardCount} port forwards, machine)`)
     } catch (e: any) {
       result.duration = Date.now() - startTime
       result.success = false
