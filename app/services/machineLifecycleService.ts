@@ -39,6 +39,89 @@ export class MachineLifecycleService {
     this.debug = logger.child({ module: 'machine-lifecycle-service' })
   }
 
+  private async enforceDepartmentQuotas (
+    tx: Prisma.TransactionClient | PrismaClient,
+    department: Department,
+    delta: {
+      deltaDesktops: number
+      deltaCpuCores: number
+      deltaRamGB: number
+      deltaStorageGB: number
+      deltaVramGB: number
+    }
+  ): Promise<void> {
+    const isQuotaSet = (v: number | null | undefined): v is number =>
+      typeof v === 'number' && Number.isFinite(v) && v > 0
+
+    const hasAnyQuota =
+      isQuotaSet(department.maxDesktops) ||
+      isQuotaSet(department.maxVcpus) ||
+      isQuotaSet(department.maxRamGB) ||
+      isQuotaSet(department.maxStorageGB) ||
+      isQuotaSet(department.maxVramGB)
+    if (!hasAnyQuota) return
+
+    // Resizing down or making no quota-relevant increase is always permitted.
+    const hasPositiveDelta =
+      delta.deltaDesktops > 0 ||
+      delta.deltaCpuCores > 0 ||
+      delta.deltaRamGB > 0 ||
+      delta.deltaStorageGB > 0 ||
+      delta.deltaVramGB > 0
+    if (!hasPositiveDelta) return
+
+    const activeMachines = await tx.machine.findMany({
+      where: {
+        departmentId: department.id,
+        status: { notIn: ['archived', 'deleting', 'delete_failed'] }
+      },
+      select: {
+        cpuCores: true,
+        ramGB: true,
+        diskSizeGB: true,
+        configuration: { select: { gpuVramMinMb: true, gpuVramMaxMb: true, gpuMode: true } }
+      }
+    })
+
+    const usedDesktops = activeMachines.length
+    const usedVcpus = activeMachines.reduce((s, m) => s + (m.cpuCores || 0), 0)
+    const usedRamGB = activeMachines.reduce((s, m) => s + (m.ramGB || 0), 0)
+    const usedStorageGB = activeMachines.reduce((s, m) => s + (m.diskSizeGB || 0), 0)
+    const usedVramGB = activeMachines.reduce((s, m) => {
+      const vramMb = m.configuration?.gpuVramMaxMb || m.configuration?.gpuVramMinMb || 0
+      if (m.configuration?.gpuMode === 'shared' && vramMb > 0) {
+        return s + Math.ceil(vramMb / 1024)
+      }
+      return s
+    }, 0)
+
+    if (isQuotaSet(department.maxDesktops) && delta.deltaDesktops > 0 && usedDesktops + delta.deltaDesktops > department.maxDesktops) {
+      throw new UserInputError(
+        `Department "${department.name}" quota exceeded: maximum ${department.maxDesktops} desktop(s) allowed (currently ${usedDesktops}).`
+      )
+    }
+    if (isQuotaSet(department.maxVcpus) && delta.deltaCpuCores > 0 && usedVcpus + delta.deltaCpuCores > department.maxVcpus) {
+      throw new UserInputError(
+        `Department "${department.name}" quota exceeded: maximum ${department.maxVcpus} vCPUs allowed (currently using ${usedVcpus}, requested +${delta.deltaCpuCores}).`
+      )
+    }
+    if (isQuotaSet(department.maxRamGB) && delta.deltaRamGB > 0 && usedRamGB + delta.deltaRamGB > department.maxRamGB) {
+      throw new UserInputError(
+        `Department "${department.name}" quota exceeded: maximum ${department.maxRamGB} GB RAM allowed (currently using ${usedRamGB} GB, requested +${delta.deltaRamGB} GB).`
+      )
+    }
+    if (isQuotaSet(department.maxStorageGB) && delta.deltaStorageGB > 0 && usedStorageGB + delta.deltaStorageGB > department.maxStorageGB) {
+      throw new UserInputError(
+        `Department "${department.name}" quota exceeded: maximum ${department.maxStorageGB} GB storage allowed (currently using ${usedStorageGB} GB, requested +${delta.deltaStorageGB} GB).`
+      )
+    }
+    if (isQuotaSet(department.maxVramGB) && delta.deltaVramGB > 0 && usedVramGB + delta.deltaVramGB > department.maxVramGB) {
+      throw new UserInputError(
+        `Department "${department.name}" quota exceeded: maximum ${department.maxVramGB} GB GPU VRAM allowed (currently using ${usedVramGB} GB, requested +${delta.deltaVramGB} GB).`
+      )
+    }
+  }
+
   async createMachine (input: CreateMachineInputType): Promise<Machine> {
     let cpuCores: number
     let ramGB: number
@@ -133,6 +216,14 @@ export class MachineLifecycleService {
           'Recreate it through the UI so its network gets provisioned.'
         )
       }
+
+      await this.enforceDepartmentQuotas(tx, department, {
+        deltaDesktops: 1,
+        deltaCpuCores: cpuCores,
+        deltaRamGB: ramGB,
+        deltaStorageGB: diskSizeGB,
+        deltaVramGB: resolvedGpuVramMaxMb ? Math.ceil(resolvedGpuVramMaxMb / 1024) : 0
+      })
 
       const nodeId = await new NodePlacementService(tx).chooseNodeForMachine({
         cpuCores,
@@ -543,6 +634,19 @@ export class MachineLifecycleService {
     if (Object.keys(updateData).length === 0) {
       this.debug.debug(`No hardware changes provided for machine ${id}.`)
       return machine
+    }
+
+    if (machine.departmentId) {
+      const dept = await this.prisma.department.findUnique({ where: { id: machine.departmentId } })
+      if (dept) {
+        await this.enforceDepartmentQuotas(this.prisma, dept, {
+          deltaDesktops: 0,
+          deltaCpuCores: cpuCores !== undefined ? Math.max(0, cpuCores - (machine.cpuCores || 0)) : 0,
+          deltaRamGB: ramGB !== undefined ? Math.max(0, ramGB - (machine.ramGB || 0)) : 0,
+          deltaStorageGB: 0,
+          deltaVramGB: 0
+        })
+      }
     }
 
     const updatedMachine = await this.prisma.machine.update({

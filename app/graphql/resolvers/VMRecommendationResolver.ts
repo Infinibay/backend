@@ -12,6 +12,7 @@ import {
 } from '../types/RecommendationTypes'
 import { VMRecommendationService } from '../../services/VMRecommendationService'
 import { UserInputError } from '../../utils/errors'
+import { getEventManager } from '../../services/EventManager'
 
 @Resolver()
 export class VMRecommendationResolver {
@@ -309,6 +310,10 @@ export class VMRecommendationResolver {
       data: { dismissedAt: new Date() }
     })
 
+    try {
+      await getEventManager().dispatchEvent('recommendations', 'completed', { id }, context.user?.id)
+    } catch { /* best-effort */ }
+
     return { success: true, dismissedCount: 1 }
   }
 
@@ -337,6 +342,10 @@ export class VMRecommendationResolver {
       where: whereClause,
       data: { dismissedAt: now }
     })
+
+    try {
+      await getEventManager().dispatchEvent('recommendations', 'completed', { dismissedCount: result.count }, context.user?.id)
+    } catch { /* best-effort */ }
 
     return { success: true, dismissedCount: result.count }
   }
@@ -369,6 +378,10 @@ export class VMRecommendationResolver {
       where: { id },
       data: { snoozedUntil }
     })
+
+    try {
+      await getEventManager().dispatchEvent('recommendations', 'completed', { id }, context.user?.id)
+    } catch { /* best-effort */ }
 
     return { success: true, snoozedCount: 1, snoozedUntil }
   }

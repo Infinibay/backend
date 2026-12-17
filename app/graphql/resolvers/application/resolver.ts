@@ -14,7 +14,17 @@ export class ApplicationQueries {
     @Ctx() context: InfinibayContext
   ): Promise<Application[]> {
     const { prisma } = context
-    return prisma.application.findMany()
+    const all = await prisma.application.findMany({
+      orderBy: { name: 'asc' }
+    })
+    // Deduplicate identical seeded applications by normalized name
+    const seen = new Set<string>()
+    return all.filter((app) => {
+      const key = app.name.trim().toLowerCase()
+      if (seen.has(key)) return false
+      seen.add(key)
+      return true
+    })
   }
 
   @Query(() => ApplicationType, { nullable: true })

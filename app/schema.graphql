@@ -3,6 +3,20 @@
 # !!!   DO NOT MODIFY THIS FILE BY YOURSELF   !!!
 # -----------------------------------------------
 
+input AddDepartmentPortForwardInput {
+  hostPort: Int! = 0
+  label: String
+  machineId: String
+  protocol: String = "tcp"
+  targetIp: String! = ""
+  targetPort: Int! = 0
+}
+
+type AddDepartmentVpnPeerResultType {
+  clientConfig: String!
+  peer: DepartmentVpnPeerType!
+}
+
 type AppSettings {
   accent2Color: String
   accent3Color: String
@@ -352,6 +366,20 @@ input CreateMachineInputType {
   customStorage: Int
   departmentId: ID = ""
   firstBootScripts: [FirstBootScriptInputType!]! = []
+
+  """GPU attachment mode: 'none' | 'vfio' | 'shared'"""
+  gpuMode: String
+
+  """
+  Preferred DRM render node for shared GPU mode (e.g. '/dev/dri/renderD128')
+  """
+  gpuRenderNode: String
+
+  """Maximum burst VRAM in MB for shared GPU mode (default: 8192)"""
+  gpuVramMaxMb: Int
+
+  """Minimum guaranteed VRAM in MB for shared GPU mode (default: 2048)"""
+  gpuVramMinMb: Int
   keyboard: String
   locale: String
   name: String! = ""
@@ -470,6 +498,34 @@ input DeleteSnapshotInput {
   snapshotName: String!
 }
 
+type DepartmentActionResultType {
+  affectedCount: Int!
+  failedCount: Int!
+  message: String
+  success: Boolean!
+}
+
+type DepartmentActivityItemType {
+  detail: String!
+  id: String!
+  severity: String!
+  timestamp: Timestamp!
+  title: String!
+}
+
+type DepartmentDhcpLeaseType {
+  expiresAt: Timestamp
+  hostname: String
+  id: String!
+  ipAddress: String!
+  isPinned: Boolean!
+  macAddress: String!
+  machineId: String
+  machineName: String
+  machineStatus: String
+  reservationId: String
+}
+
 type DepartmentMemberType {
   departmentId: String!
   id: ID!
@@ -478,6 +534,26 @@ type DepartmentMemberType {
   userGlobalRole: UserRole!
   userId: String!
   userName: String!
+}
+
+type DepartmentNetworkConfigType {
+  airGappedEnabled: Boolean!
+  bridgeName: String
+  departmentId: ID!
+  dhcpLeases: [DepartmentDhcpLeaseType!]!
+  gatewayIP: String
+  ipSubnet: String
+  portForwards: [DepartmentPortForwardType!]!
+  privateDnsDomain: String!
+  privateDnsEnabled: Boolean!
+  vmIsolationEnabled: Boolean!
+  vpnEnabled: Boolean!
+  vpnEndpoint: String
+  vpnInterface: String!
+  vpnPeers: [DepartmentVpnPeerType!]!
+  vpnPort: Int
+  vpnPublicKey: String
+  vpnSubnet: String
 }
 
 type DepartmentNetworkDiagnosticsType {
@@ -492,13 +568,76 @@ type DepartmentNetworkDiagnosticsType {
   timestamp: Timestamp!
 }
 
+type DepartmentOverviewType {
+  allocatedRamGB: Int!
+  allocatedStorageGB: Int!
+  allocatedVcpus: Int!
+  autoSleepEnabled: Boolean!
+  autoSleepIdleMinutes: Int!
+  backupStorageGB: Float!
+  departmentId: ID!
+  gpuDesktops: Int!
+  idleDesktopsCount: Int!
+  idleMachineIds: [String!]!
+  maxDesktops: Int
+  maxRamGB: Int
+  maxStorageGB: Int
+  maxVcpus: Int
+  maxVramGB: Int
+  membersCount: Int!
+  poolsCount: Int!
+  privateDnsDomain: String!
+  privateDnsEnabled: Boolean!
+  protectedDesktops: Int!
+  recentActivity: [DepartmentActivityItemType!]!
+  reclaimableRamGB: Int!
+  reclaimableVramGB: Float!
+  reservedVramMaxGB: Float!
+  reservedVramMinGB: Float!
+  runningDesktops: Int!
+  runningRamGB: Int!
+  runningVcpus: Int!
+  runningVramGB: Float!
+  sharedStorageEnabled: Boolean!
+  totalDesktops: Int!
+  vpnEnabled: Boolean!
+  vpnPeersCount: Int!
+}
+
+type DepartmentPortForwardType {
+  createdAt: Timestamp!
+  enabled: Boolean!
+  hostPort: Int!
+  id: ID!
+  label: String
+  machineId: String
+  machineName: String
+  protocol: String!
+  targetIp: String!
+  targetPort: Int!
+}
+
 """Role a user holds within a single department"""
 enum DepartmentRole {
   MANAGER
   MEMBER
 }
 
+type DepartmentSharedStorageType {
+  departmentId: ID!
+  enabled: Boolean!
+  entries: [SharedStorageEntryType!]!
+  fileCount: Int!
+  hostPath: String!
+  mountTag: String!
+  quotaGB: Int!
+  usedBytes: Float!
+}
+
 type DepartmentType {
+  airGappedEnabled: Boolean!
+  autoSleepEnabled: Boolean!
+  autoSleepIdleMinutes: Int!
   bridgeName: String
   createdAt: DateTimeISO!
   dnsServers: [String!]
@@ -509,9 +648,29 @@ type DepartmentType {
   id: ID!
   internetSpeed: Int
   ipSubnet: String
+  maxDesktops: Int
+  maxRamGB: Int
+  maxStorageGB: Int
+  maxVcpus: Int
+  maxVramGB: Int
   name: String!
   ntpServers: [String!]
+  privateDnsDomain: String
+  privateDnsEnabled: Boolean!
+  sharedStorageEnabled: Boolean!
+  sharedStorageQuotaGB: Int!
   totalMachines: Float
+  vmIsolationEnabled: Boolean!
+  vpnEnabled: Boolean!
+}
+
+type DepartmentVpnPeerType {
+  allowedIp: String!
+  createdAt: Timestamp!
+  id: ID!
+  lastHandshakeAt: Timestamp
+  name: String!
+  publicKey: String!
 }
 
 type DhcpPacketSummaryType {
@@ -708,6 +867,23 @@ input FirstBootScriptInputType {
   scriptId: String! = ""
 }
 
+"""
+Fleet-wide summary of pending VM recommendations and reclaimable resources
+"""
+type FleetRecommendationsSummary {
+  affectedVmCount: Int!
+  criticalCount: Int!
+  highCount: Int!
+  idleVmsCount: Int!
+  lowCount: Int!
+  mediumCount: Int!
+  reclaimableCores: Int!
+  reclaimableDiskGB: Float!
+  reclaimableRamGB: Float!
+  totalPending: Int!
+  unusedAppsCount: Int!
+}
+
 type FlushResultType {
   """Nombre del chain de nftables donde se aplicaron las reglas"""
   chainName: String!
@@ -719,12 +895,23 @@ type FlushResultType {
 }
 
 type GPU {
+  activeVmCount: Int
+  maxSharedVms: Int
   memory: Float!
   model: String!
   passthroughBlockedReason: String
   passthroughReady: Boolean!
   pciBus: String!
+  renderNode: String
+  sharedReady: Boolean
+  utilizationPercent: Float
   vendor: String!
+  vramAllocatedCurrentMb: Float
+  vramBurstFreeMb: Float
+  vramReservedMinMb: Float
+  vramTotalMb: Float
+  vramUsableMb: Float
+  vramUsedMb: Float
 }
 
 type GenericHealthCheckResponse {
@@ -816,6 +1003,22 @@ enum GoldenImageStatus {
   DRAFT
   FAILED
   PUBLISHED
+}
+
+type GpuPoolTelemetry {
+  driDir: String!
+  enabled: Boolean!
+  gpus: [GPU!]!
+  maxVmsPerGpu: Int!
+  sharedReadyGpus: Int!
+  totalActiveVms: Int!
+  totalBurstFreeVramMb: Float!
+  totalCapacityVms: Int!
+  totalGpus: Int!
+  totalReservedMinVramMb: Float!
+  totalUsableVramMb: Float!
+  totalVramMb: Float!
+  usedVramMb: Float!
 }
 
 """Allow or deny effect for a per-user permission override"""
@@ -1374,10 +1577,19 @@ enum MaintenanceTrigger {
   SCHEDULED
 }
 
+type MountDepartmentSharedStorageResultType {
+  errors: [String!]!
+  mountedCount: Int!
+  skippedCount: Int!
+}
+
 type Mutation {
+  addDepartmentPortForward(departmentId: String!, input: AddDepartmentPortForwardInput!): DepartmentNetworkConfigType!
+  addDepartmentVpnPeer(departmentId: String!, name: String!): AddDepartmentVpnPeerResultType!
   approveNode(id: ID!, pairingCode: String): Boolean!
   assignScriptToDepartment(departmentId: ID!, scriptId: ID!): Boolean!
   assignUserRole(input: AssignUserRoleInput!): Boolean!
+  bulkDepartmentVmAction(action: String!, departmentId: String!, machineIds: [String!]!): DepartmentActionResultType!
 
   """Calculate ISO checksum"""
   calculateISOChecksum(isoId: String!): String!
@@ -1411,6 +1623,7 @@ type Mutation {
   createBackupSchedule(input: CreateScheduleInput!): BackupSchedule!
   createDepartment(firewallConfig: CreateDepartmentFirewallInput, name: String!): DepartmentType!
   createDepartmentFirewallRule(departmentId: ID!, input: CreateFirewallRuleInput!): FirewallRuleType!
+  createDepartmentSharedFolder(departmentId: String!, name: String!): DepartmentSharedStorageType!
 
   """Build a sealed golden image from a blueprint (long-running)."""
   createGoldenImageFromTemplate(input: CreateGoldenImageFromTemplateInput!): GoldenImageResult!
@@ -1435,6 +1648,7 @@ type Mutation {
 
   """Delete a backup schedule"""
   deleteBackupSchedule(id: ID!): SuccessType!
+  deleteDepartmentSharedEntry(departmentId: String!, name: String!): DepartmentSharedStorageType!
   deleteFirewallRule(ruleId: ID!): Boolean!
   deleteGoldenImage(id: ID!): Boolean!
   deleteIdentityGroupRoleMapping(id: ID!): Boolean!
@@ -1488,20 +1702,24 @@ type Mutation {
   """Install, remove, or update a package on a virtual machine"""
   managePackage(input: PackageManagementInput!): PackageManagementResult!
   migrateMachineToNode(id: String!, targetNodeId: String!): MachineMigrationResultType!
+  mountDepartmentSharedStorage(departmentId: String!): MountDepartmentSharedStorageResultType!
   moveMachine(departmentId: String!, id: String!): Machine!
 
   """Perform disk cleanup on a VM"""
   performDiskCleanup(drive: String!, targets: [String!], vmId: ID!): DiskCleanupResult!
+  pinDepartmentDhcpLease(departmentId: String!, hostname: String, ipAddress: String!, macAddress: String!, machineId: String): DepartmentNetworkConfigType!
   powerOff(id: String!): SuccessType!
   powerOn(id: String!): SuccessType!
   publishGoldenImage(id: ID!): GoldenImageResult!
   queueAllVMHealthChecks: HealthCheckRoundResult!
-  refreshToken(refreshToken: String!): RefreshAuthResponse!
+  refreshToken(refreshToken: String): RefreshAuthResponse!
 
   """Register uploaded ISO"""
   registerISO(filename: String!, os: String!, path: String!, size: Float!): ISO!
   rejectNode(id: ID!, stopRunningVms: Boolean): Boolean!
   removeDepartmentMember(departmentId: String!, userId: String!): Boolean!
+  removeDepartmentPortForward(id: String!): DepartmentNetworkConfigType!
+  removeDepartmentVpnPeer(peerId: String!): Boolean!
 
   """Remove ISO file"""
   removeISO(isoId: String!): Boolean!
@@ -1558,6 +1776,7 @@ type Mutation {
   Start auto-downloading the latest official ISO for an OS. Poll isoDownloadStatus (or listen to iso:download:* over Socket.IO) for progress.
   """
   startOSIsoDownload(os: String!): Boolean!
+  stopIdleDepartmentDesktops(departmentId: String!): DepartmentActionResultType!
   suspend(id: String!): SuccessType!
   syncFirewallToLibvirt: SyncResultType!
 
@@ -1566,6 +1785,7 @@ type Mutation {
   syncIdentityProvider(id: ID!): IdentityProviderSyncResultType!
   testIdentityProvider(id: ID!): IdentityProviderConnectionResultType!
   testIdentityProviderConfig(input: CreateIdentityProviderInput!): IdentityProviderConnectionResultType!
+  toggleDepartmentVpn(departmentId: String!, enabled: Boolean!): DepartmentNetworkConfigType!
   toggleMaintenanceTask(enabled: Boolean!, id: ID!): MaintenanceTaskResponse!
   triggerHealthCheckRound: HealthCheckRoundResult!
   unassignScriptFromDepartment(departmentId: ID!, scriptId: ID!): Boolean!
@@ -1575,6 +1795,7 @@ type Mutation {
   Uninstall an external plugin package (cannot uninstall built-in packages)
   """
   uninstallPackage(name: String!): Boolean!
+  unpinDepartmentDhcpLease(reservationId: String!): DepartmentNetworkConfigType!
   updateAppSettings(input: AppSettingsInput!): AppSettings!
   updateApplication(id: String!, input: CreateApplicationInputType!): ApplicationType!
 
@@ -1583,8 +1804,12 @@ type Mutation {
   updateDepartmentFirewallPolicy(departmentId: String!, input: UpdateDepartmentFirewallPolicyInput!): DepartmentType!
   updateDepartmentName(input: UpdateDepartmentNameInput!): DepartmentType!
   updateDepartmentNetwork(input: UpdateDepartmentNetworkInput!): DepartmentType!
+  updateDepartmentNetworkPolicies(departmentId: String!, input: UpdateDepartmentNetworkPoliciesInput!): DepartmentNetworkConfigType!
+  updateDepartmentSettings(input: UpdateDepartmentSettingsInput!): DepartmentType!
+  updateDepartmentSharedStorage(departmentId: String!, input: UpdateDepartmentSharedStorageInput!): DepartmentSharedStorageType!
   updateFirewallRule(input: UpdateFirewallRuleInput!, ruleId: ID!): FirewallRuleType!
   updateIdentityProvider(id: ID!, input: UpdateIdentityProviderInput!): IdentityProviderType!
+  updateMachineGpuVram(gpuVramMaxMb: Int!, gpuVramMinMb: Int!, machineId: String!): Machine!
   updateMachineHardware(input: UpdateMachineHardwareInput!): Machine!
   updateMachineName(input: UpdateMachineNameInput!): Machine!
   updateMachineTemplate(id: String!, input: MachineTemplateInputType!): MachineTemplateType!
@@ -1599,6 +1824,7 @@ type Mutation {
   updateScheduledScript(input: UpdateScheduledScriptInput!): ScheduleScriptResponseType!
   updateScript(input: UpdateScriptInput!): ScriptResponseType!
   updateUser(id: String!, input: UpdateUserInputType!): UserType!
+  uploadDepartmentSharedFile(contentBase64: String!, departmentId: String!, fileName: String!): DepartmentSharedStorageType!
   upsertIdentityGroupRoleMapping(input: UpsertIdentityGroupRoleMappingInput!): IdentityGroupRoleMappingType!
 
   """Validate ISO file integrity"""
@@ -1998,12 +2224,20 @@ type Query {
   currentUser: UserType
   department(id: String!): DepartmentType
   departmentMembers(departmentId: String!): [DepartmentMemberType!]!
+  departmentNetworkConfig(departmentId: String!): DepartmentNetworkConfigType!
   departmentNetworkDiagnostics(departmentId: String!): DepartmentNetworkDiagnosticsType!
+  departmentOverview(departmentId: String!): DepartmentOverviewType!
   departmentScripts(departmentId: ID!): [ScriptType!]!
+  departmentSharedStorage(departmentId: String!): DepartmentSharedStorageType!
   departments: [DepartmentType!]!
   dueMaintenanceTasks: [MaintenanceTask!]!
   featureFlags: [FeatureFlagType!]!
   findDepartmentByName(name: String!): DepartmentType
+
+  """
+  Get fleet-wide summary of pending recommendations and reclaimable resources across accessible VMs
+  """
+  fleetRecommendationsSummary: FleetRecommendationsSummary!
   getAppSettings: AppSettings!
   getDepartmentFirewallRules(departmentId: ID!): FirewallRuleSetType
   getEffectiveFirewallRules(vmId: ID!): EffectiveRuleSetType!
@@ -2046,6 +2280,7 @@ type Query {
   globalPendingRecommendations(limit: Int = 50): [GlobalRecommendationType!]!
   goldenImage(id: ID!): GoldenImage
   goldenImages: [GoldenImage!]!
+  gpuPoolTelemetry: GpuPoolTelemetry!
   graphicConnection(id: String!): GraphicConfigurationType
   healthCheckQueueStats: QueueStatsType!
   healthQueueStatistics: QueueStatistics!
@@ -2573,6 +2808,13 @@ type SetupStepType {
   label: String!
 }
 
+type SharedStorageEntryType {
+  isDirectory: Boolean!
+  modifiedAt: Timestamp!
+  name: String!
+  sizeBytes: Float!
+}
+
 """Shell type for script execution"""
 enum ShellType {
   BASH
@@ -2725,6 +2967,29 @@ input UpdateDepartmentNetworkInput {
   dnsServers: [String!]
   id: ID! = ""
   ntpServers: [String!]
+}
+
+input UpdateDepartmentNetworkPoliciesInput {
+  airGappedEnabled: Boolean
+  privateDnsDomain: String
+  privateDnsEnabled: Boolean
+  vmIsolationEnabled: Boolean
+}
+
+input UpdateDepartmentSettingsInput {
+  autoSleepEnabled: Boolean
+  autoSleepIdleMinutes: Int
+  departmentId: ID! = ""
+  maxDesktops: Int
+  maxRamGB: Int
+  maxStorageGB: Int
+  maxVcpus: Int
+  maxVramGB: Int
+}
+
+input UpdateDepartmentSharedStorageInput {
+  enabled: Boolean
+  quotaGB: Int
 }
 
 input UpdateFirewallRuleInput {

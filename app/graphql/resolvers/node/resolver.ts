@@ -131,13 +131,16 @@ export class NodeResolver {
     })
     const gqlNodes = nodes.map(node => toGraphql(node, now))
 
+    const onlineNodesList = gqlNodes.filter(node => node.health === 'online')
+    const capacityNodes = onlineNodesList.length > 0 ? onlineNodesList : gqlNodes
+
     return {
       totalNodes: gqlNodes.length,
-      onlineNodes: gqlNodes.filter(node => node.health === 'online').length,
+      onlineNodes: onlineNodesList.length,
       staleNodes: gqlNodes.filter(node => node.health === 'stale').length,
-      totalCores: gqlNodes.reduce((sum, node) => sum + node.cores, 0),
-      totalRam: gqlNodes.reduce((sum, node) => sum + node.ram, 0),
-      totalDisks: gqlNodes.reduce((sum, node) => sum + node.diskCount, 0)
+      totalCores: capacityNodes.reduce((sum, node) => sum + node.cores, 0),
+      totalRam: capacityNodes.reduce((sum, node) => sum + node.ram, 0),
+      totalDisks: capacityNodes.reduce((sum, node) => sum + node.diskCount, 0)
     }
   }
 

@@ -3,17 +3,70 @@ import { PrismaClient } from '@prisma/client'
 import { Resolver, Query, Mutation, Arg, Ctx, Int } from 'type-graphql'
 import { UserInputError } from '../../../utils/errors'
 import { sanitizeErrorForUser } from '../../../utils/sanitizeError'
-import { DepartmentType, UpdateDepartmentNameInput, UpdateDepartmentNetworkInput, CreateDepartmentFirewallInput, UpdateDepartmentFirewallPolicyInput, DepartmentNetworkDiagnosticsType, DhcpTrafficCaptureType } from './type'
+import {
+  DepartmentType,
+  UpdateDepartmentNameInput,
+  UpdateDepartmentNetworkInput,
+  CreateDepartmentFirewallInput,
+  UpdateDepartmentFirewallPolicyInput,
+  DepartmentNetworkDiagnosticsType,
+  DhcpTrafficCaptureType,
+  DepartmentOverviewType,
+  DepartmentActionResultType,
+  UpdateDepartmentSettingsInput,
+  DepartmentNetworkConfigType,
+  UpdateDepartmentNetworkPoliciesInput,
+  AddDepartmentVpnPeerResultType,
+  AddDepartmentPortForwardInput,
+  DepartmentSharedStorageType,
+  UpdateDepartmentSharedStorageInput,
+  MountDepartmentSharedStorageResultType
+} from './type'
 import { InfinibayContext } from '../../../utils/context'
 import { getEventManager } from '../../../services/EventManager'
 import { DepartmentCleanupService } from '../../../services/cleanup/departmentCleanupService'
 import { DepartmentNetworkService } from '../../../services/network/DepartmentNetworkService'
+import { DepartmentAdvancedNetworkService } from '../../../services/network/DepartmentAdvancedNetworkService'
+import { DepartmentOverviewService } from '../../../services/DepartmentOverviewService'
+import { DepartmentSharedStorageService } from '../../../services/DepartmentSharedStorageService'
 import { FirewallRuleService } from '../../../services/firewall/FirewallRuleService'
 import { FirewallPolicyService } from '../../../services/firewall/FirewallPolicyService'
 import { FirewallOrchestrationService } from '../../../services/firewall/FirewallOrchestrationService'
 import { FirewallValidationService } from '../../../services/firewall/FirewallValidationService'
 import { InfinizationFirewallService } from '../../../services/firewall/InfinizationFirewallService'
 import { Can } from '@main/permissions'
+
+function toDepartmentDto (dep: any, totalMachines?: number): DepartmentType {
+  return {
+    id: dep.id,
+    name: dep.name,
+    createdAt: dep.createdAt,
+    internetSpeed: dep.internetSpeed || undefined,
+    ipSubnet: dep.ipSubnet || undefined,
+    bridgeName: dep.bridgeName || undefined,
+    gatewayIP: dep.gatewayIP || undefined,
+    dnsServers: dep.dnsServers,
+    ntpServers: dep.ntpServers,
+    totalMachines: totalMachines ?? dep.machines?.length ?? 0,
+    firewallPolicy: dep.firewallPolicy,
+    firewallDefaultConfig: dep.firewallDefaultConfig || undefined,
+    firewallCustomRules: dep.firewallCustomRules || undefined,
+    maxVcpus: dep.maxVcpus ?? undefined,
+    maxRamGB: dep.maxRamGB ?? undefined,
+    maxVramGB: dep.maxVramGB ?? undefined,
+    maxStorageGB: dep.maxStorageGB ?? undefined,
+    maxDesktops: dep.maxDesktops ?? undefined,
+    autoSleepEnabled: Boolean(dep.autoSleepEnabled),
+    autoSleepIdleMinutes: dep.autoSleepIdleMinutes ?? 30,
+    privateDnsEnabled: dep.privateDnsEnabled ?? true,
+    privateDnsDomain: dep.privateDnsDomain || undefined,
+    vmIsolationEnabled: Boolean(dep.vmIsolationEnabled),
+    airGappedEnabled: Boolean(dep.airGappedEnabled),
+    vpnEnabled: Boolean(dep.vpnEnabled),
+    sharedStorageEnabled: Boolean(dep.sharedStorageEnabled),
+    sharedStorageQuotaGB: dep.sharedStorageQuotaGB ?? 100
+  }
+}
 
 @Resolver(DepartmentType)
 export class DepartmentResolver {
@@ -30,27 +83,7 @@ export class DepartmentResolver {
     // firewall config (cross-tenant reconnaissance).
     const where = await ctx.scopedWhere!('department:view', {}, { ownerField: 'id', deptField: 'id' })
     const departments = await prisma.department.findMany({ where, include: { machines: true } })
-    const response = []
-    for (let index = 0; index < departments.length; index++) {
-      const dep = departments[index]
-      response.push({
-        id: dep.id,
-        name: dep.name,
-        createdAt: dep.createdAt,
-        internetSpeed: dep.internetSpeed || undefined,
-        ipSubnet: dep.ipSubnet || undefined,
-        bridgeName: dep.bridgeName || undefined,
-        gatewayIP: dep.gatewayIP || undefined,
-        dnsServers: dep.dnsServers,
-        ntpServers: dep.ntpServers,
-        totalMachines: dep.machines.length,
-        firewallPolicy: dep.firewallPolicy,
-        firewallDefaultConfig: dep.firewallDefaultConfig || undefined,
-        firewallCustomRules: dep.firewallCustomRules || undefined
-      })
-    }
-
-    return response
+    return departments.map(dep => toDepartmentDto(dep))
   }
 
   @Query(() => DepartmentType, { nullable: true })
@@ -68,21 +101,7 @@ export class DepartmentResolver {
       return null
     }
 
-    return {
-      id: department.id,
-      name: department.name,
-      createdAt: department.createdAt,
-      internetSpeed: department.internetSpeed || undefined,
-      ipSubnet: department.ipSubnet || undefined,
-      bridgeName: department.bridgeName || undefined,
-      gatewayIP: department.gatewayIP || undefined,
-      dnsServers: department.dnsServers,
-      ntpServers: department.ntpServers,
-      totalMachines: department.machines.length,
-      firewallPolicy: department.firewallPolicy,
-      firewallDefaultConfig: department.firewallDefaultConfig || undefined,
-      firewallCustomRules: department.firewallCustomRules || undefined
-    }
+    return toDepartmentDto(department)
   }
 
   @Mutation(() => DepartmentType)
@@ -212,21 +231,7 @@ export class DepartmentResolver {
       // Don't fail the main operation if event triggering fails
     }
 
-    return {
-      id: updatedDepartment.id,
-      name: updatedDepartment.name,
-      createdAt: updatedDepartment.createdAt,
-      internetSpeed: updatedDepartment.internetSpeed || undefined,
-      ipSubnet: updatedDepartment.ipSubnet || undefined,
-      bridgeName: updatedDepartment.bridgeName || undefined,
-      gatewayIP: updatedDepartment.gatewayIP || undefined,
-      dnsServers: updatedDepartment.dnsServers,
-      ntpServers: updatedDepartment.ntpServers,
-      totalMachines: 0,
-      firewallPolicy: updatedDepartment.firewallPolicy,
-      firewallDefaultConfig: updatedDepartment.firewallDefaultConfig || undefined,
-      firewallCustomRules: updatedDepartment.firewallCustomRules || undefined
-    }
+    return toDepartmentDto(updatedDepartment, 0)
   }
 
   // Destroy department
@@ -266,21 +271,7 @@ export class DepartmentResolver {
       // Don't fail the main operation if event triggering fails
     }
 
-    return {
-      id: department.id,
-      name: department.name,
-      createdAt: department.createdAt,
-      internetSpeed: department.internetSpeed || undefined,
-      ipSubnet: department.ipSubnet || undefined,
-      bridgeName: department.bridgeName || undefined,
-      gatewayIP: department.gatewayIP || undefined,
-      dnsServers: department.dnsServers,
-      ntpServers: department.ntpServers,
-      totalMachines: 0,
-      firewallPolicy: department.firewallPolicy,
-      firewallDefaultConfig: department.firewallDefaultConfig || undefined,
-      firewallCustomRules: department.firewallCustomRules || undefined
-    }
+    return toDepartmentDto(department, 0)
   }
 
   @Mutation(() => DepartmentType)
@@ -356,21 +347,7 @@ export class DepartmentResolver {
       // Don't fail the main operation if event triggering fails
     }
 
-    return {
-      id: updatedDepartment.id,
-      name: updatedDepartment.name,
-      createdAt: updatedDepartment.createdAt,
-      internetSpeed: updatedDepartment.internetSpeed || undefined,
-      ipSubnet: updatedDepartment.ipSubnet || undefined,
-      bridgeName: updatedDepartment.bridgeName || undefined,
-      gatewayIP: updatedDepartment.gatewayIP || undefined,
-      dnsServers: updatedDepartment.dnsServers,
-      ntpServers: updatedDepartment.ntpServers,
-      totalMachines: updatedDepartment.machines.length,
-      firewallPolicy: updatedDepartment.firewallPolicy,
-      firewallDefaultConfig: updatedDepartment.firewallDefaultConfig || undefined,
-      firewallCustomRules: updatedDepartment.firewallCustomRules || undefined
-    }
+    return toDepartmentDto(updatedDepartment)
   }
 
   // find deparment by name
@@ -396,21 +373,7 @@ export class DepartmentResolver {
     if (!department) {
       return null
     }
-    return {
-      id: department.id,
-      name: department.name,
-      createdAt: department.createdAt,
-      internetSpeed: department.internetSpeed || undefined,
-      ipSubnet: department.ipSubnet || undefined,
-      bridgeName: department.bridgeName || undefined,
-      gatewayIP: department.gatewayIP || undefined,
-      dnsServers: department.dnsServers,
-      ntpServers: department.ntpServers,
-      totalMachines: department.machines.length,
-      firewallPolicy: department.firewallPolicy,
-      firewallDefaultConfig: department.firewallDefaultConfig || undefined,
-      firewallCustomRules: department.firewallCustomRules || undefined
-    }
+    return toDepartmentDto(department)
   }
 
   @Mutation(() => DepartmentType)
@@ -489,21 +452,7 @@ export class DepartmentResolver {
       logger.error('Failed to trigger real-time event:', eventError)
     }
 
-    return {
-      id: updatedDepartment.id,
-      name: updatedDepartment.name,
-      createdAt: updatedDepartment.createdAt,
-      internetSpeed: updatedDepartment.internetSpeed || undefined,
-      ipSubnet: updatedDepartment.ipSubnet || undefined,
-      bridgeName: updatedDepartment.bridgeName || undefined,
-      gatewayIP: updatedDepartment.gatewayIP || undefined,
-      dnsServers: updatedDepartment.dnsServers,
-      ntpServers: updatedDepartment.ntpServers,
-      totalMachines: updatedDepartment.machines.length,
-      firewallPolicy: updatedDepartment.firewallPolicy,
-      firewallDefaultConfig: updatedDepartment.firewallDefaultConfig || undefined,
-      firewallCustomRules: updatedDepartment.firewallCustomRules || undefined
-    }
+    return toDepartmentDto(updatedDepartment)
   }
 
   /**
@@ -620,21 +569,7 @@ export class DepartmentResolver {
       logger.error('Failed to trigger real-time event:', eventError)
     }
 
-    return {
-      id: updatedDepartment.id,
-      name: updatedDepartment.name,
-      createdAt: updatedDepartment.createdAt,
-      internetSpeed: updatedDepartment.internetSpeed || undefined,
-      ipSubnet: updatedDepartment.ipSubnet || undefined,
-      bridgeName: updatedDepartment.bridgeName || undefined,
-      gatewayIP: updatedDepartment.gatewayIP || undefined,
-      dnsServers: updatedDepartment.dnsServers,
-      ntpServers: updatedDepartment.ntpServers,
-      totalMachines: updatedDepartment.machines.length,
-      firewallPolicy: updatedDepartment.firewallPolicy,
-      firewallDefaultConfig: updatedDepartment.firewallDefaultConfig || undefined,
-      firewallCustomRules: updatedDepartment.firewallCustomRules || undefined
-    }
+    return toDepartmentDto(updatedDepartment)
   }
 
   /**
@@ -689,6 +624,251 @@ export class DepartmentResolver {
       const errorMessage = error instanceof Error ? error.message : String(error)
       throw new UserInputError(`Failed to capture DHCP traffic: ${sanitizeErrorForUser(errorMessage)}`)
     }
+  }
+
+  // ===========================================================================
+  // Department Overview, Quotas, Auto-Sleep & Bulk Actions
+  // ===========================================================================
+
+  @Query(() => DepartmentOverviewType)
+  @Can('department:view', { id: (a) => a.departmentId })
+  async departmentOverview (
+    @Arg('departmentId') departmentId: string,
+    @Ctx() { prisma }: InfinibayContext
+  ): Promise<DepartmentOverviewType> {
+    const svc = new DepartmentOverviewService(prisma)
+    return await svc.getOverview(departmentId)
+  }
+
+  @Mutation(() => DepartmentType)
+  @Can('department:edit', { id: (a) => a.input.departmentId })
+  async updateDepartmentSettings (
+    @Arg('input') input: UpdateDepartmentSettingsInput,
+    @Ctx() { prisma, user }: InfinibayContext
+  ): Promise<DepartmentType> {
+    const dept = await prisma.department.findUnique({ where: { id: input.departmentId } })
+    if (!dept) throw new UserInputError('Department not found')
+
+    if (input.autoSleepIdleMinutes !== undefined && (input.autoSleepIdleMinutes < 5 || input.autoSleepIdleMinutes > 1440)) {
+      throw new UserInputError('Auto-sleep idle timeout must be between 5 and 1440 minutes')
+    }
+
+    const updated = await prisma.department.update({
+      where: { id: input.departmentId },
+      data: {
+        ...(input.maxVcpus !== undefined && { maxVcpus: input.maxVcpus }),
+        ...(input.maxRamGB !== undefined && { maxRamGB: input.maxRamGB }),
+        ...(input.maxVramGB !== undefined && { maxVramGB: input.maxVramGB }),
+        ...(input.maxStorageGB !== undefined && { maxStorageGB: input.maxStorageGB }),
+        ...(input.maxDesktops !== undefined && { maxDesktops: input.maxDesktops }),
+        ...(input.autoSleepEnabled !== undefined && { autoSleepEnabled: input.autoSleepEnabled }),
+        ...(input.autoSleepIdleMinutes !== undefined && { autoSleepIdleMinutes: input.autoSleepIdleMinutes })
+      },
+      include: { machines: true }
+    })
+
+    try {
+      await getEventManager().dispatchEvent('departments', 'update', { id: updated.id }, user?.id)
+    } catch { /* non-fatal */ }
+
+    return toDepartmentDto(updated)
+  }
+
+  @Mutation(() => DepartmentActionResultType)
+  @Can('department:edit', { id: (a) => a.departmentId })
+  async stopIdleDepartmentDesktops (
+    @Arg('departmentId') departmentId: string,
+    @Ctx() { prisma }: InfinibayContext
+  ): Promise<DepartmentActionResultType> {
+    const svc = new DepartmentOverviewService(prisma)
+    return await svc.stopIdleDesktops(departmentId)
+  }
+
+  @Mutation(() => DepartmentActionResultType)
+  @Can('department:edit', { id: (a) => a.departmentId })
+  async bulkDepartmentVmAction (
+    @Arg('departmentId') departmentId: string,
+    @Arg('machineIds', () => [String]) machineIds: string[],
+    @Arg('action') action: string,
+    @Ctx() { prisma }: InfinibayContext
+  ): Promise<DepartmentActionResultType> {
+    const normalized = action.toLowerCase()
+    if (!['start', 'stop', 'pause', 'snapshot'].includes(normalized)) {
+      throw new UserInputError('Action must be start, stop, pause, or snapshot')
+    }
+    const svc = new DepartmentOverviewService(prisma)
+    return await svc.bulkVmAction(departmentId, machineIds, normalized as 'start' | 'stop' | 'pause' | 'snapshot')
+  }
+
+  // ===========================================================================
+  // Advanced Department Networking (Policies, WireGuard VPN, DHCP Pinning, Port Fwd)
+  // ===========================================================================
+
+  @Query(() => DepartmentNetworkConfigType)
+  @Can('department:view', { id: (a) => a.departmentId })
+  async departmentNetworkConfig (
+    @Arg('departmentId') departmentId: string,
+    @Ctx() { prisma }: InfinibayContext
+  ): Promise<DepartmentNetworkConfigType> {
+    const svc = new DepartmentAdvancedNetworkService(prisma)
+    return await svc.getNetworkConfig(departmentId)
+  }
+
+  @Mutation(() => DepartmentNetworkConfigType)
+  @Can('department:edit', { id: (a) => a.departmentId })
+  async updateDepartmentNetworkPolicies (
+    @Arg('departmentId') departmentId: string,
+    @Arg('input') input: UpdateDepartmentNetworkPoliciesInput,
+    @Ctx() { prisma }: InfinibayContext
+  ): Promise<DepartmentNetworkConfigType> {
+    const svc = new DepartmentAdvancedNetworkService(prisma)
+    return await svc.updateNetworkPolicies(departmentId, input)
+  }
+
+  @Mutation(() => DepartmentNetworkConfigType)
+  @Can('department:edit', { id: (a) => a.departmentId })
+  async toggleDepartmentVpn (
+    @Arg('departmentId') departmentId: string,
+    @Arg('enabled') enabled: boolean,
+    @Ctx() { prisma }: InfinibayContext
+  ): Promise<DepartmentNetworkConfigType> {
+    const svc = new DepartmentAdvancedNetworkService(prisma)
+    return await svc.toggleVpn(departmentId, enabled)
+  }
+
+  @Mutation(() => AddDepartmentVpnPeerResultType)
+  @Can('department:edit', { id: (a) => a.departmentId })
+  async addDepartmentVpnPeer (
+    @Arg('departmentId') departmentId: string,
+    @Arg('name') name: string,
+    @Ctx() { prisma }: InfinibayContext
+  ): Promise<AddDepartmentVpnPeerResultType> {
+    const svc = new DepartmentAdvancedNetworkService(prisma)
+    return await svc.addVpnPeer(departmentId, name)
+  }
+
+  @Mutation(() => Boolean)
+  @Can('department:edit')
+  async removeDepartmentVpnPeer (
+    @Arg('peerId') peerId: string,
+    @Ctx() { prisma }: InfinibayContext
+  ): Promise<boolean> {
+    const svc = new DepartmentAdvancedNetworkService(prisma)
+    return await svc.removeVpnPeer(peerId)
+  }
+
+  @Mutation(() => DepartmentNetworkConfigType)
+  @Can('department:edit', { id: (a) => a.departmentId })
+  async pinDepartmentDhcpLease (
+    @Arg('departmentId', () => String) departmentId: string,
+    @Arg('macAddress', () => String) macAddress: string,
+    @Arg('ipAddress', () => String) ipAddress: string,
+    @Arg('hostname', () => String, { nullable: true }) hostname: string | undefined,
+    @Arg('machineId', () => String, { nullable: true }) machineId: string | undefined,
+    @Ctx() { prisma }: InfinibayContext
+  ): Promise<DepartmentNetworkConfigType> {
+    const svc = new DepartmentAdvancedNetworkService(prisma)
+    return await svc.pinDhcpLease(departmentId, macAddress, ipAddress, hostname, machineId)
+  }
+
+  @Mutation(() => DepartmentNetworkConfigType)
+  @Can('department:edit')
+  async unpinDepartmentDhcpLease (
+    @Arg('reservationId') reservationId: string,
+    @Ctx() { prisma }: InfinibayContext
+  ): Promise<DepartmentNetworkConfigType> {
+    const svc = new DepartmentAdvancedNetworkService(prisma)
+    return await svc.unpinDhcpLease(reservationId)
+  }
+
+  @Mutation(() => DepartmentNetworkConfigType)
+  @Can('department:edit', { id: (a) => a.departmentId })
+  async addDepartmentPortForward (
+    @Arg('departmentId') departmentId: string,
+    @Arg('input') input: AddDepartmentPortForwardInput,
+    @Ctx() { prisma }: InfinibayContext
+  ): Promise<DepartmentNetworkConfigType> {
+    const svc = new DepartmentAdvancedNetworkService(prisma)
+    return await svc.addPortForward(departmentId, input)
+  }
+
+  @Mutation(() => DepartmentNetworkConfigType)
+  @Can('department:edit')
+  async removeDepartmentPortForward (
+    @Arg('id') id: string,
+    @Ctx() { prisma }: InfinibayContext
+  ): Promise<DepartmentNetworkConfigType> {
+    const svc = new DepartmentAdvancedNetworkService(prisma)
+    return await svc.removePortForward(id)
+  }
+
+  // ===========================================================================
+  // Department Shared Storage
+  // ===========================================================================
+
+  @Query(() => DepartmentSharedStorageType)
+  @Can('department:view', { id: (a) => a.departmentId })
+  async departmentSharedStorage (
+    @Arg('departmentId') departmentId: string,
+    @Ctx() { prisma }: InfinibayContext
+  ): Promise<DepartmentSharedStorageType> {
+    const svc = new DepartmentSharedStorageService(prisma)
+    return await svc.getSharedStorage(departmentId)
+  }
+
+  @Mutation(() => DepartmentSharedStorageType)
+  @Can('department:edit', { id: (a) => a.departmentId })
+  async updateDepartmentSharedStorage (
+    @Arg('departmentId') departmentId: string,
+    @Arg('input') input: UpdateDepartmentSharedStorageInput,
+    @Ctx() { prisma }: InfinibayContext
+  ): Promise<DepartmentSharedStorageType> {
+    const svc = new DepartmentSharedStorageService(prisma)
+    return await svc.updateSharedStorage(departmentId, input)
+  }
+
+  @Mutation(() => DepartmentSharedStorageType)
+  @Can('department:edit', { id: (a) => a.departmentId })
+  async createDepartmentSharedFolder (
+    @Arg('departmentId') departmentId: string,
+    @Arg('name') name: string,
+    @Ctx() { prisma }: InfinibayContext
+  ): Promise<DepartmentSharedStorageType> {
+    const svc = new DepartmentSharedStorageService(prisma)
+    return await svc.createFolder(departmentId, name)
+  }
+
+  @Mutation(() => DepartmentSharedStorageType)
+  @Can('department:edit', { id: (a) => a.departmentId })
+  async uploadDepartmentSharedFile (
+    @Arg('departmentId') departmentId: string,
+    @Arg('fileName') fileName: string,
+    @Arg('contentBase64') contentBase64: string,
+    @Ctx() { prisma }: InfinibayContext
+  ): Promise<DepartmentSharedStorageType> {
+    const svc = new DepartmentSharedStorageService(prisma)
+    return await svc.uploadFile(departmentId, fileName, contentBase64)
+  }
+
+  @Mutation(() => DepartmentSharedStorageType)
+  @Can('department:edit', { id: (a) => a.departmentId })
+  async deleteDepartmentSharedEntry (
+    @Arg('departmentId') departmentId: string,
+    @Arg('name') name: string,
+    @Ctx() { prisma }: InfinibayContext
+  ): Promise<DepartmentSharedStorageType> {
+    const svc = new DepartmentSharedStorageService(prisma)
+    return await svc.deleteEntry(departmentId, name)
+  }
+
+  @Mutation(() => MountDepartmentSharedStorageResultType)
+  @Can('department:edit', { id: (a) => a.departmentId })
+  async mountDepartmentSharedStorage (
+    @Arg('departmentId') departmentId: string,
+    @Ctx() { prisma }: InfinibayContext
+  ): Promise<MountDepartmentSharedStorageResultType> {
+    const svc = new DepartmentSharedStorageService(prisma)
+    return await svc.mountOnRunningLinuxVMs(departmentId)
   }
 
   /**

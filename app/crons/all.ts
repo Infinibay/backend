@@ -2,6 +2,7 @@ import UpdateVmStatusJob from './UpdateVmStatus'
 import UpdateGraphicsInformationJob from './UpdateGraphicsInformation'
 import PoolRefillJob from './PoolRefill'
 import DetectStuckInstallsJob from './DetectStuckInstalls'
+import DepartmentAutoSleepJob from './DepartmentAutoSleep'
 import { createProcessHealthQueueJob } from './ProcessHealthQueue'
 import { createScheduleOverallScansJob } from './ScheduleOverallScans'
 import { createMetricsWatchdogJob } from './MetricsWatchdog'
@@ -20,6 +21,7 @@ export async function startCrons (): Promise<CronHandles> {
   UpdateGraphicsInformationJob.start()
   PoolRefillJob.start()
   DetectStuckInstallsJob.start()
+  DepartmentAutoSleepJob.start()
 
   // Start health monitoring cron jobs
   const eventManager = getEventManager()
@@ -52,6 +54,7 @@ export async function startCrons (): Promise<CronHandles> {
       UpdateGraphicsInformationJob.stop()
       PoolRefillJob.stop()
       DetectStuckInstallsJob.stop()
+      DepartmentAutoSleepJob.stop()
       processHealthQueueJob.stop()
       scheduleOverallScansJob.stop()
       metricsWatchdogJob.stop()

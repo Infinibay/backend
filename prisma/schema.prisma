@@ -878,7 +878,84 @@ model Department {
   firewallDefaultConfig String?        @default("allow_outbound")
   firewallCustomRules   Json?
 
+  // Resource quotas (null = unlimited)
+  maxVcpus     Int?
+  maxRamGB     Int?
+  maxVramGB    Int?
+  maxStorageGB Int?
+  maxDesktops  Int?
+
+  // Smart Autopilot / Auto-Sleep
+  autoSleepEnabled     Boolean @default(false)
+  autoSleepIdleMinutes Int     @default(30)
+
+  // Advanced Network Policies & WireGuard VPN
+  privateDnsEnabled  Boolean @default(true)
+  privateDnsDomain   String?
+  vmIsolationEnabled Boolean @default(false)
+  airGappedEnabled   Boolean @default(false)
+  vpnEnabled         Boolean @default(false)
+  vpnPort            Int?
+  vpnPrivateKey      String?
+  vpnPublicKey       String?
+  vpnSubnet          String?
+
+  // Department Shared Storage
+  sharedStorageEnabled Boolean @default(false)
+  sharedStorageQuotaGB Int     @default(100)
+  sharedStoragePath    String?
+
+  // Advanced network relations
+  vpnPeers         DepartmentVpnPeer[]
+  dhcpReservations DepartmentDhcpReservation[]
+  portForwards     DepartmentPortForward[]
+
   @@index([bridgeName])
+}
+
+model DepartmentVpnPeer {
+  id              String     @id @default(uuid())
+  departmentId    String
+  department      Department @relation(fields: [departmentId], references: [id], onDelete: Cascade)
+  name            String
+  publicKey       String
+  allowedIp       String
+  lastHandshakeAt DateTime?
+  createdAt       DateTime   @default(now())
+
+  @@unique([departmentId, allowedIp])
+  @@index([departmentId])
+}
+
+model DepartmentDhcpReservation {
+  id           String     @id @default(uuid())
+  departmentId String
+  department   Department @relation(fields: [departmentId], references: [id], onDelete: Cascade)
+  macAddress   String
+  ipAddress    String
+  hostname     String?
+  machineId    String?
+  createdAt    DateTime   @default(now())
+
+  @@unique([departmentId, macAddress])
+  @@unique([departmentId, ipAddress])
+  @@index([departmentId])
+}
+
+model DepartmentPortForward {
+  id           String     @id @default(uuid())
+  departmentId String
+  department   Department @relation(fields: [departmentId], references: [id], onDelete: Cascade)
+  machineId    String?
+  targetIp     String
+  targetPort   Int
+  hostPort     Int        @unique
+  protocol     String     @default("tcp")
+  label        String?
+  enabled      Boolean    @default(true)
+  createdAt    DateTime   @default(now())
+
+  @@index([departmentId])
 }
 
 // Explicit, role-bearing membership of a user in a department. This is the

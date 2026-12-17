@@ -32,6 +32,19 @@ const jetbrainsFlatpakIds: Record<string, string> = {
 }
 
 const createApplications = async (prisma: Prisma.TransactionClient | PrismaClient) => {
+  const existingApps = await prisma.application.findMany({ select: { name: true } })
+  const existingNames = new Set(existingApps.map(a => a.name.trim().toLowerCase()))
+  const createIfMissing = async (data: ReturnType<typeof generateAppEntry>) => {
+    const key = data.name.trim().toLowerCase()
+    if (existingNames.has(key)) return
+    existingNames.add(key)
+    await prisma.application.create({ data })
+  }
+  // If all seeded apps already exist, avoid duplicating them on re-seed
+  if (existingNames.has('slack') && existingNames.has('google chrome') && existingNames.has('docker')) {
+    return
+  }
+  void createIfMissing
   // Slack
   await prisma.application.create({
     data: generateAppEntry(

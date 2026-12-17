@@ -59,7 +59,18 @@ export class MachineTemplateCategoryResolver implements MachineTemplateCategoryR
       })
     )
 
-    return categoriesWithCounts
+    // Deduplicate categories with identical names (e.g. repeated Default Category seeds),
+    // preferring the category that holds templates.
+    const byName = new Map<string, MachineTemplateCategoryType>()
+    for (const cat of categoriesWithCounts) {
+      const key = cat.name.trim().toLowerCase()
+      const existing = byName.get(key)
+      if (!existing || (cat.totalTemplates ?? 0) > (existing.totalTemplates ?? 0)) {
+        byName.set(key, cat)
+      }
+    }
+
+    return Array.from(byName.values())
   }
 
   /**

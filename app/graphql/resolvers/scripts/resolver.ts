@@ -799,8 +799,21 @@ export class ScriptResolver {
         };
       }
 
-      // Verify script is assigned to machine's department
-      if (machine.departmentId) {
+      // Built-in system scripts (createdById == null) are available to all VMs out of the box.
+      // Custom scripts still verify department assignment when the machine belongs to a department.
+      const targetScript = await ctx.prisma.script.findUnique({
+        where: { id: input.scriptId },
+        select: { createdById: true }
+      });
+
+      if (!targetScript) {
+        return {
+          success: false,
+          error: 'Script not found'
+        };
+      }
+
+      if (machine.departmentId && targetScript.createdById !== null) {
         const scriptAssignment = await ctx.prisma.departmentScript.findUnique({
           where: {
             departmentId_scriptId: {

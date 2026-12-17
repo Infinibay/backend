@@ -69,7 +69,7 @@ export class GpuVramOptimizationChecker extends RecommendationChecker {
           results.push({
             type: 'OTHER',
             text: `Shared GPU (${gpu.model}) has ${currentVramMinMb}MB minimum VRAM reserved, but live usage is ~${perVmUsedMb}MB (${gpu.utilizationPercent}% GPU util)`,
-            actionText: `Lower gpuVramMinMb from ${currentVramMinMb}MB to ${recommendedVramMinMb}MB to free ${reclaimableVramMb}MB of reserved VRAM for other shared VMs`,
+            actionText: `Lower minimum reserved VRAM from ${currentVramMinMb}MB to ${recommendedVramMinMb}MB to free ${reclaimableVramMb}MB of reserved VRAM for other shared VMs`,
             data: {
               subType: 'GPU_VRAM_OPTIMIZATION',
               checkType: 'GPU_VRAM_OPTIMIZATION',
@@ -103,7 +103,7 @@ export class GpuVramOptimizationChecker extends RecommendationChecker {
           results.push({
             type: 'OTHER',
             text: `Shared GPU (${gpu.model}) VRAM usage (~${perVmUsedMb}MB) is near the ${currentVramMaxMb}MB burst ceiling (${gpu.utilizationPercent}% GPU util)`,
-            actionText: `Increase gpuVramMaxMb from ${currentVramMaxMb}MB to ${recommendedVramMaxMb}MB to prevent GPU memory throttling`,
+            actionText: `Increase maximum burst VRAM from ${currentVramMaxMb}MB to ${recommendedVramMaxMb}MB to prevent GPU memory throttling`,
             data: {
               subType: 'GPU_VRAM_OPTIMIZATION',
               checkType: 'GPU_VRAM_OPTIMIZATION',

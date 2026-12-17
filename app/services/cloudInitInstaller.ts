@@ -340,6 +340,9 @@ NETWORK_HELPER_EOF`,
       // the in-target download can run here.
       ...this.generateInfiniServiceInstallCommands(),
 
+      // Install harmless, idempotent VirtIO-9p Department Shared Drive auto-mount hook
+      ...this.generateSharedStorageMountCommands(),
+
       // Create post-installation script
       `cat > /target/var/lib/cloud/scripts/per-instance/post_install.py << 'EOF'
 ${this.generateMasterInstallScript()}
@@ -495,6 +498,80 @@ EOF`,
     ]
 
     return commands
+  }
+
+  /**
+   * Generates a harmless, idempotent boot hook + systemd unit that detects any
+   * attached VirtIO-9p Department Shared Drive (`infinibay-shared-*` -> /mnt/shared)
+   * and InfiniGPU Client Share (`infinigpu-client-share` -> /mnt/client-share),
+   * adds `nofail` entries to /etc/fstab, and mounts them.
+   * VMs without shared folders attached exit 0 immediately and boot normally.
+   */
+  private generateSharedStorageMountCommands (): string[] {
+    return [
+      `cat > /target/usr/local/bin/infinibay-mount-shared.sh << 'SHARED_MOUNT_EOF'
+#!/bin/bash
+# Auto-mount Infinibay Department Shared Drive and InfiniGPU Client Share (VirtIO-9p) if attached.
+set -u
+
+modprobe 9pnet_virtio 2>/dev/null || true
+modprobe 9p 2>/dev/null || true
+
+mount_9p_tag() {
+    local tag="\$1"
+    local mount_point="\$2"
+    local fstab_pattern="\$3"
+
+    mkdir -p "\$mount_point"
+
+    if ! grep -qE "^[[:space:]]*\${tag}[[:space:]]+\${mount_point}[[:space:]]" /etc/fstab 2>/dev/null; then
+        sed -i "\\|^\${fstab_pattern}[[:space:]]\${mount_point}[[:space:]]|d" /etc/fstab 2>/dev/null || true
+        echo "\${tag} \${mount_point} 9p trans=virtio,version=9p2000.L,rw,_netdev,nofail 0 0" >> /etc/fstab
+    fi
+
+    if ! mountpoint -q "\$mount_point"; then
+        mount -t 9p -o trans=virtio,version=9p2000.L,rw "\$tag" "\$mount_point" || return 0
+    fi
+
+    chmod 777 "\$mount_point" 2>/dev/null || true
+}
+
+DEPT_TAG=""
+CLIENT_TAG=""
+for tag_file in /sys/bus/virtio/drivers/9pnet_virtio/virtio*/mount_tag; do
+    [ -r "\$tag_file" ] || continue
+    candidate="\$(tr -d '\\0\\r\\n' < "\$tag_file" 2>/dev/null || true)"
+    case "\$candidate" in
+        infinibay-shared-*)
+            DEPT_TAG="\$candidate"
+            ;;
+        infinigpu-client-share)
+            CLIENT_TAG="\$candidate"
+            ;;
+    esac
+done
+
+[ -n "\$DEPT_TAG" ] && mount_9p_tag "\$DEPT_TAG" "/mnt/shared" "infinibay-shared-.*"
+[ -n "\$CLIENT_TAG" ] && mount_9p_tag "\$CLIENT_TAG" "/mnt/client-share" "infinigpu-client-share"
+
+exit 0
+SHARED_MOUNT_EOF`,
+      'chmod +x /target/usr/local/bin/infinibay-mount-shared.sh',
+      `cat > /target/etc/systemd/system/infinibay-shared-mount.service << 'SHARED_UNIT_EOF'
+[Unit]
+Description=Mount Infinibay Department Shared Drive (VirtIO-9p)
+After=local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/infinibay-mount-shared.sh
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+SHARED_UNIT_EOF`,
+      'curtin in-target -- systemctl enable infinibay-shared-mount.service || true'
+    ]
   }
 
 

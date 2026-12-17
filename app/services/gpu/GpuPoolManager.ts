@@ -204,8 +204,8 @@ export class GpuPoolManager {
       for (const cfg of configs) {
         if (!cfg.gpuRenderNode) continue
         const status = (cfg.machine?.status ?? '').toLowerCase()
-        // Exclude deleted/archived machines from active shared GPU slots
-        if (status === 'archived' || status === 'deleting' || status === 'delete_failed') {
+        // Only count actively running/starting VMs as active shared GPU slots
+        if (status !== 'running' && status !== 'starting' && status !== 'provisioning' && status !== 'moving') {
           continue
         }
         const prev = stats.get(cfg.gpuRenderNode) ?? { count: 0, reservedMinMb: 0 }

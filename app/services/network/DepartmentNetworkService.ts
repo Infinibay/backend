@@ -1358,13 +1358,52 @@ net.bridge.bridge-nf-call-arptables=0
   private async startDnsmasq (config: SubnetConfig): Promise<number> {
     const { configPath, pidPath, leasePath, logPath } = getDnsmasqPaths(config.bridgeName)
 
+    let extraDnsmasq: {
+      privateDnsEnabled?: boolean
+      privateDnsDomain?: string | null
+      dhcpReservations?: Array<{ macAddress: string, ipAddress: string, hostname?: string | null }>
+      dnsHosts?: Array<{ hostname: string, ipAddress: string }>
+    } | undefined
+
+    try {
+      const dept = await this.prisma.department.findFirst({
+        where: { bridgeName: config.bridgeName },
+        include: {
+          dhcpReservations: true,
+          machines: { select: { name: true, localIP: true } }
+        }
+      })
+      if (dept) {
+        const slug = dept.name.toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '') || 'dept'
+        const dnsHosts: Array<{ hostname: string, ipAddress: string }> = []
+        for (const m of dept.machines) {
+          if (m.localIP) {
+            dnsHosts.push({ hostname: m.name.toLowerCase().replace(/[^a-z0-9-]+/g, '-'), ipAddress: m.localIP })
+          }
+        }
+        for (const r of dept.dhcpReservations) {
+          if (r.hostname) {
+            dnsHosts.push({ hostname: r.hostname, ipAddress: r.ipAddress })
+          }
+        }
+        extraDnsmasq = {
+          privateDnsEnabled: dept.privateDnsEnabled,
+          privateDnsDomain: dept.privateDnsDomain || `${slug}.local`,
+          dhcpReservations: dept.dhcpReservations,
+          dnsHosts
+        }
+      }
+    } catch (lookupErr) {
+      debug.warn('Could not load extra dnsmasq options from DB, continuing with defaults:', lookupErr)
+    }
+
     const {
       configContent,
       subnetMask,
       droppedDnsServers,
       ntpServers,
       droppedNtpServers
-    } = buildDnsmasqConfig(config, { leasePath, logPath })
+    } = buildDnsmasqConfig(config, { leasePath, logPath }, extraDnsmasq)
 
     if (droppedDnsServers.length > 0) {
       debug.warn(`Filtered out invalid DNS servers (not IP addresses): ${droppedDnsServers.join(', ')}`)

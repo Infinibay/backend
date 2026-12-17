@@ -212,7 +212,17 @@ export class VMOperationsService {
     // a VM whose L2 cannot be built must not power on silently partitioned.
     const placement = await this.prisma.machine.findUnique({
       where: { id: machineId },
-      select: { nodeId: true, departmentId: true }
+      select: {
+        nodeId: true,
+        departmentId: true,
+        department: {
+          select: {
+            id: true,
+            sharedStorageEnabled: true,
+            sharedStoragePath: true
+          }
+        }
+      }
     })
     if (placement?.nodeId && placement.departmentId) {
       try {
@@ -224,10 +234,29 @@ export class VMOperationsService {
     }
 
     // Thread the operator's seccomp-sandbox opt-out (read from the master's env)
-    // into start too, so a VM created with the sandbox disabled does not re-enable
-    // it on stop/start. Default keeps the sandbox ON. Travels in the config over the
-    // verb RPC, so it applies whether the VM runs locally or on a remote node.
-    const startConfig = process.env.INFINIZATION_DISABLE_SANDBOX === '1' ? { disableSandbox: true } : undefined
+    // and department shared storage (virtio-9p) into startConfig.
+    const startConfigObj: Record<string, any> = {}
+    if (process.env.INFINIZATION_DISABLE_SANDBOX === '1') {
+      startConfigObj.disableSandbox = true
+    }
+    if (placement?.department?.sharedStorageEnabled) {
+      const baseDir = process.env.INFINIBAY_SHARED_STORAGE_DIR || '/opt/infinibay/shared'
+      const sharePath =
+        placement.department.sharedStoragePath && placement.department.sharedStoragePath.startsWith(baseDir)
+          ? placement.department.sharedStoragePath
+          : `${baseDir}/${placement.department.id}`
+      try {
+        const fs = await import('fs')
+        fs.mkdirSync(sharePath, { recursive: true })
+        startConfigObj.sharedFolder = {
+          hostPath: sharePath,
+          mountTag: `infinibay-shared-${placement.department.id.slice(0, 8)}`
+        }
+      } catch (err: any) {
+        this.debug.warn(`Could not prepare shared storage directory ${sharePath}: ${err?.message}`)
+      }
+    }
+    const startConfig = Object.keys(startConfigObj).length > 0 ? startConfigObj : undefined
     return this.runOperation(
       machineId, 'Starting', 'Machine started successfully', 'Failed to start machine',
       // Only pass a config when there is one, so the default call shape (and the

@@ -206,6 +206,12 @@ async function provisionDefaultDepartmentNetwork () {
 
 async function createDefaultMachineTemplateCategory () {
   try {
+    const existing = await prisma.machineTemplateCategory.findFirst({
+      where: { name: 'Default Category' }
+    })
+    if (existing) {
+      return existing
+    }
     const defaultCategory = await prisma.machineTemplateCategory.create({
       data: {
         name: 'Default Category',

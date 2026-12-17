@@ -50,13 +50,32 @@ export function getDnsmasqPaths (bridgeName: string): DnsmasqPaths {
   }
 }
 
+export interface DhcpReservationConfig {
+  macAddress: string
+  ipAddress: string
+  hostname?: string | null
+}
+
+export interface DnsHostConfig {
+  hostname: string
+  ipAddress: string
+}
+
+export interface DnsmasqExtraOptions {
+  privateDnsEnabled?: boolean
+  privateDnsDomain?: string | null
+  dhcpReservations?: DhcpReservationConfig[]
+  dnsHosts?: DnsHostConfig[]
+}
+
 /**
  * Builds the dnsmasq configuration file content for a department bridge,
  * filtering invalid DNS/NTP entries to IPv4 addresses only (defense-in-depth).
  */
 export function buildDnsmasqConfig (
   config: SubnetConfig,
-  paths: Pick<DnsmasqPaths, 'leasePath' | 'logPath'>
+  paths: Pick<DnsmasqPaths, 'leasePath' | 'logPath'>,
+  extra?: DnsmasqExtraOptions
 ): DnsmasqBuildResult {
   const networkAddresses = calculateNetworkAddresses(config)
 
@@ -73,6 +92,27 @@ export function buildDnsmasqConfig (
   const droppedNtpServers = configuredNtp.filter(ntp => !isValidIPv4(ntp))
 
   const mtu = config.mtu ?? 1500
+  const privateDnsEnabled = extra?.privateDnsEnabled ?? true
+  const rawDomain = (extra?.privateDnsDomain || 'infinibay.local').replace(/[^a-zA-Z0-9.-]/g, '').toLowerCase() || 'infinibay.local'
+
+  const reservationLines = (extra?.dhcpReservations ?? [])
+    .filter(r => /^[0-9a-fA-F:]{17}$/.test(r.macAddress) && isValidIPv4(r.ipAddress))
+    .map(r => {
+      const safeHost = r.hostname ? r.hostname.replace(/[^a-zA-Z0-9-]/g, '').toLowerCase() : ''
+      return safeHost
+        ? `dhcp-host=${r.macAddress},${safeHost},${r.ipAddress}`
+        : `dhcp-host=${r.macAddress},${r.ipAddress}`
+    })
+
+  const dnsHostLines = privateDnsEnabled
+    ? (extra?.dnsHosts ?? [])
+        .filter(h => h.hostname && isValidIPv4(h.ipAddress))
+        .map(h => {
+          const safeHost = h.hostname.replace(/[^a-zA-Z0-9-]/g, '').toLowerCase()
+          return safeHost ? `address=/${safeHost}.${rawDomain}/${h.ipAddress}` : ''
+        })
+        .filter(Boolean)
+    : []
 
   // See: https://thekelleys.org.uk/dnsmasq/docs/dnsmasq-man.html
   const configContent = `# ============================================================================
@@ -115,10 +155,10 @@ dhcp-option=1,${networkAddresses.subnetMask}
 dhcp-option=3,${config.gatewayIP}
 
 # Option 6: DNS Servers (configurable per department)
-dhcp-option=6,${dnsServers.join(',')}
+dhcp-option=6,${privateDnsEnabled ? `${config.gatewayIP},${dnsServers.join(',')}` : dnsServers.join(',')}
 
 # Option 15: Domain Name
-dhcp-option=15,infinibay.local
+dhcp-option=15,${rawDomain}
 
 # Option 26: Interface MTU (Maximum Transmission Unit)
 dhcp-option=26,${mtu}
@@ -128,6 +168,11 @@ dhcp-option=28,${networkAddresses.broadcastAddress}
 
 # Option 42: NTP Servers (configurable per department, requires IP addresses)
 ${ntpServers.length > 0 ? `dhcp-option=42,${ntpServers.join(',')}` : '# NTP servers not configured (requires IP addresses, not hostnames)'}
+
+# ----------------------------------------------------------------------------
+# Static DHCP Reservations (Pinned IPs)
+# ----------------------------------------------------------------------------
+${reservationLines.length > 0 ? reservationLines.join('\n') : '# No static DHCP reservations'}
 
 # ----------------------------------------------------------------------------
 # DHCP Optimization for Virtual Machines
@@ -157,6 +202,10 @@ no-resolv
 
 # Query upstream servers in strict order (with timeout fallback)
 strict-order
+
+# Private Department DNS
+${privateDnsEnabled ? `domain=${rawDomain}\nlocal=/${rawDomain}/\nexpand-hosts` : '# Private DNS disabled'}
+${dnsHostLines.length > 0 ? dnsHostLines.join('\n') : ''}
 
 # Upstream DNS servers (configurable per department)
 ${dnsServers.map(dns => `server=${dns}`).join('\n')}

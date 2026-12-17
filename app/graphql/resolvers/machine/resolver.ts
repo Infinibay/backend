@@ -903,7 +903,11 @@ export class MachineMutations {
       let result
       switch (action) {
       case 'powerOn':
-        result = await vmOpsService.startMachine(id)
+        if (machine.status === 'suspended' || machine.status === 'paused') {
+          result = await vmOpsService.resumeMachine(id)
+        } else {
+          result = await vmOpsService.startMachine(id)
+        }
         break
       case 'destroy':
         result = await vmOpsService.forcePowerOff(id)

@@ -221,13 +221,19 @@ export function parseIncomingInstallPayload (
  * Swallows DB errors gracefully (e.g. if the machine was deleted) so callers
  * like VM creation never crash due to logging failures.
  */
+function redactLogSecrets (text: string): string {
+  return text
+    .replace(/([?&]token=)[^&\s'"`)]+/gi, '$1[REDACTED]')
+    .replace(/(Authorization:\s*Bearer\s+)[^\s'"`]+/gi, '$1[REDACTED]')
+}
+
 export async function appendInstallLog (input: AppendInstallLogInput): Promise<void> {
   if (!input.machineId) return
 
   const phase = (input.phase || 'install').trim().slice(0, 128)
   const level = normalizeLevel(input.level)
   const source = (input.source || 'host').trim().slice(0, 64)
-  const message = truncateMessage(String(input.message ?? ''))
+  const message = truncateMessage(redactLogSecrets(String(input.message ?? '')))
 
   try {
     const delegate = (prisma as any).machineInstallLog
