@@ -753,6 +753,31 @@ export class CreateMachineServiceV2 {
       uuid: machine.internalName
     }
 
+    // Attach the department's shared drive (virtio-9p) on initial creation boot too,
+    // not just on subsequent startMachine() calls.
+    if (machine.departmentId) {
+      const dept = await this.prisma.department.findUnique({
+        where: { id: machine.departmentId },
+        select: { id: true, sharedStorageEnabled: true, sharedStoragePath: true }
+      })
+      if (dept?.sharedStorageEnabled) {
+        const baseDir = process.env.INFINIBAY_SHARED_STORAGE_DIR || '/opt/infinibay/shared'
+        const sharePath =
+          dept.sharedStoragePath && dept.sharedStoragePath.startsWith(baseDir)
+            ? dept.sharedStoragePath
+            : `${baseDir}/${dept.id}`
+        try {
+          fs.mkdirSync(sharePath, { recursive: true })
+          config.sharedFolder = {
+            hostPath: sharePath,
+            mountTag: `infinibay-shared-${dept.id.slice(0, 8)}`
+          }
+        } catch (err: any) {
+          this.debug.warn(`Could not prepare shared storage directory ${sharePath}: ${err?.message}`)
+        }
+      }
+    }
+
     return config
   }
 
