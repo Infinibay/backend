@@ -283,7 +283,7 @@ export class CreateMachineServiceV2 {
       })
 
       if (vmConfig.displayType === 'infinigpu' && result.displayPort > 0) {
-        await notifyHostDaemonAttach(machine.id, result.displayPort)
+        await notifyHostDaemonAttach(machine.id, result.displayPort, vmConfig.gpuRenderNode ?? null)
       }
 
       currentPhase = 'ready'

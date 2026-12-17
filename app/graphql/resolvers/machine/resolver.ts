@@ -364,7 +364,7 @@ export class MachineQueries {
           renderNode: machine.configuration.gpuRenderNode ?? null,
           fallbackSpiceLink: fallbackLink
         })
-        await notifyHostDaemonAttach(machine.id, port)
+        await notifyHostDaemonAttach(machine.id, port, machine.configuration.gpuRenderNode ?? null)
         const infiniGpuPort = Number.parseInt(process.env.INFINIGPU_TCP_PORT ?? '9443', 10) || 9443
         return {
           link: `infinigpu://${session.ticket}@${ingressHost}:${infiniGpuPort}/${machine.id}`,

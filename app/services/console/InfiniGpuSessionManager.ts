@@ -194,7 +194,8 @@ export function getInfiniGpuSessionManager (): InfiniGpuSessionManager {
  */
 export async function notifyHostDaemonAttach (
   machineId: string,
-  displayPort: number
+  displayPort: number,
+  renderNode?: string | null
 ): Promise<boolean> {
   const baseUrl = process.env.INFINIGPU_HOST_HTTP_URL?.trim()
   if (!baseUrl || !machineId || !Number.isFinite(displayPort) || displayPort <= 0) {
@@ -219,11 +220,26 @@ export async function notifyHostDaemonAttach (
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), 1000)
 
+  let gpuIndex: number | undefined
+  if (renderNode) {
+    const m = /renderD(\d+)$/.exec(renderNode.trim())
+    if (m) {
+      const idx = Number.parseInt(m[1], 10) - 128
+      if (Number.isInteger(idx) && idx >= 0) {
+        gpuIndex = idx
+      }
+    }
+  }
+
   try {
     const res = await fetch(url, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ rfb_addr: bridgeAddr }),
+      body: JSON.stringify({
+        rfb_addr: bridgeAddr,
+        ...(gpuIndex !== undefined ? { gpu_index: gpuIndex } : {}),
+        ...(renderNode ? { render_node: renderNode.trim() } : {})
+      }),
       signal: controller.signal
     })
     return res.ok
