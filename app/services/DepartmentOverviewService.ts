@@ -14,7 +14,7 @@ export class DepartmentOverviewService {
     this.prisma = prisma
   }
 
-  async getOverview (departmentId: string) {
+  async getOverview (departmentId: string, options?: { includeAudit?: boolean }) {
     const dept = await this.prisma.department.findUnique({
       where: { id: departmentId },
       include: {
@@ -121,9 +121,17 @@ export class DepartmentOverviewService {
       }
     }
 
-    // Recent activity from SystemEvent (for department VMs) + PolicyAuditLog (for department)
+    // Recent activity from AuditEvent, SystemEvent (for department VMs) + PolicyAuditLog (for department)
+    const includeAudit = options?.includeAudit === true
     const machineIds = dept.machines.map(m => m.id)
-    const [systemEvents, policyLogs] = await Promise.all([
+    const [auditEvents, systemEvents, policyLogs] = await Promise.all([
+      includeAudit
+        ? this.prisma.auditEvent.findMany({
+          where: { departmentId },
+          orderBy: { timestamp: 'desc' },
+          take: 10
+        })
+        : Promise.resolve([]),
       machineIds.length > 0
         ? this.prisma.systemEvent.findMany({
           where: { machineId: { in: machineIds } },
@@ -131,16 +139,25 @@ export class DepartmentOverviewService {
           take: 10
         })
         : Promise.resolve([]),
-      this.prisma.policyAuditLog.findMany({
-        where: { targetId: departmentId },
-        include: { actor: { select: { firstName: true, lastName: true, email: true } } },
-        orderBy: { createdAt: 'desc' },
-        take: 10
-      })
+      includeAudit
+        ? this.prisma.policyAuditLog.findMany({
+          where: { targetId: departmentId },
+          include: { actor: { select: { firstName: true, lastName: true, email: true } } },
+          orderBy: { createdAt: 'desc' },
+          take: 10
+        })
+        : Promise.resolve([])
     ])
 
     const machineNameById = new Map(dept.machines.map(m => [m.id, m.name]))
     const activity = [
+      ...auditEvents.map(ev => ({
+        id: `aud-${ev.id}`,
+        title: ev.summary,
+        detail: ev.actorName || ev.actorEmail || ev.actorType,
+        severity: (ev.severity || 'INFO').toUpperCase(),
+        timestamp: ev.timestamp
+      })),
       ...systemEvents.map(ev => ({
         id: `ev-${ev.id}`,
         title: ev.title || ev.eventType.replace(/_/g, ' '),

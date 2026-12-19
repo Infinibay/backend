@@ -4,6 +4,8 @@ import infiniserviceRouter from '../routes/infiniservice'
 import scriptsRouter from '../routes/scripts'
 import wallpapersRouter from '../routes/wallpapers'
 import clusterRouter from '../routes/cluster'
+import machinesRouter from '../routes/machines'
+import auditExportRouter from '../routes/auditExport'
 
 export const configureRoutes = (app: Express): void => {
   // Add health check endpoint
@@ -25,4 +27,10 @@ export const configureRoutes = (app: Express): void => {
 
   // Mount the cluster router — node-agent heartbeat/registration (multi-node)
   app.use('/cluster', clusterRouter)
+
+  // Mount the machines API router — downloadable InfiniGPU connection files
+  app.use('/api/machines', machinesRouter)
+
+  // Mount the audit export API router — streaming CSV/NDJSON exports
+  app.use('/api/audit/export', auditExportRouter)
 }

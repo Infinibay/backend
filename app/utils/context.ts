@@ -1,5 +1,6 @@
 import { Request, Response } from 'express'
 import { PrismaClient, User } from '@prisma/client'
+import type { AuditContextHelper } from '@main/audit'
 import { EventManager } from '../services/EventManager'
 import { VirtioSocketWatcherService } from '../services/VirtioSocketWatcherService'
 
@@ -93,6 +94,13 @@ export interface InfinibayContext {
     baseWhere?: Record<string, unknown>,
     opts?: { ownerField?: string, deptField?: string }
   ) => Promise<Record<string, unknown>>
+  // ── Persistent audit log context ─────────────────────────────────────────
+  /** Correlation ID propagated via x-request-id / AsyncLocalStorage. */
+  requestId?: string
+  /** Set to true once an explicit audit event is recorded for this request. */
+  auditRecorded?: boolean
+  /** Helper for recording enriched audit events bound to this request. */
+  audit?: AuditContextHelper
 }
 
 /**

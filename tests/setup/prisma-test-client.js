@@ -124,7 +124,10 @@ class PrismaTestClient {
                 return { tables: [], durationMs: 0 };
             }
             const quoted = tables.map(t => `"${t}"`).join(', ');
-            yield this._client.$executeRawUnsafe(`TRUNCATE TABLE ${quoted} RESTART IDENTITY CASCADE;`);
+            yield this._client.$transaction((tx) => __awaiter(this, void 0, void 0, function* () {
+                yield tx.$executeRawUnsafe("SELECT set_config('infinibay.audit_purge_allowed', 'true', true);");
+                yield tx.$executeRawUnsafe(`TRUNCATE TABLE ${quoted} RESTART IDENTITY CASCADE;`);
+            }));
             return { tables, durationMs: Date.now() - start };
         });
     }

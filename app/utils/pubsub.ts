@@ -31,5 +31,6 @@ export const pubsub: TypeGraphQLPubSub & {
 
 // Topic constants — single source of truth for subscription trigger names
 export const TOPICS = {
-  SYSTEM_METRICS_UPDATED: 'SYSTEM_METRICS_UPDATED'
+  SYSTEM_METRICS_UPDATED: 'SYSTEM_METRICS_UPDATED',
+  AUDIT_EVENT_CREATED: 'AUDIT_EVENT_CREATED'
 } as const

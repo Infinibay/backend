@@ -4,6 +4,8 @@
 
 import path from 'path'
 import { SubnetConfig, calculateNetworkAddresses, isValidIPv4 } from './networkShellHelpers'
+import { sanitizeDnsLabel } from './dnsHostname'
+import { isValidFilterDomain } from './networkFilterHelpers'
 
 /** Default configuration and runtime directories for department dnsmasq instances */
 export const DNSMASQ_CONFIG_DIR = '/etc/infinibay/dnsmasq.d'
@@ -61,11 +63,18 @@ export interface DnsHostConfig {
   ipAddress: string
 }
 
+export interface DnsFilterRuleConfig {
+  domain: string
+  action: 'BLOCK' | 'REDIRECT'
+  redirectTo?: string | null
+}
+
 export interface DnsmasqExtraOptions {
   privateDnsEnabled?: boolean
   privateDnsDomain?: string | null
   dhcpReservations?: DhcpReservationConfig[]
   dnsHosts?: DnsHostConfig[]
+  domainFilters?: DnsFilterRuleConfig[]
 }
 
 /**
@@ -98,21 +107,50 @@ export function buildDnsmasqConfig (
   const reservationLines = (extra?.dhcpReservations ?? [])
     .filter(r => /^[0-9a-fA-F:]{17}$/.test(r.macAddress) && isValidIPv4(r.ipAddress))
     .map(r => {
-      const safeHost = r.hostname ? r.hostname.replace(/[^a-zA-Z0-9-]/g, '').toLowerCase() : ''
+      const safeHost = sanitizeDnsLabel(r.hostname)
       return safeHost
         ? `dhcp-host=${r.macAddress},${safeHost},${r.ipAddress}`
         : `dhcp-host=${r.macAddress},${r.ipAddress}`
     })
 
+  const seenDnsHosts = new Set<string>()
   const dnsHostLines = privateDnsEnabled
     ? (extra?.dnsHosts ?? [])
         .filter(h => h.hostname && isValidIPv4(h.ipAddress))
         .map(h => {
-          const safeHost = h.hostname.replace(/[^a-zA-Z0-9-]/g, '').toLowerCase()
-          return safeHost ? `address=/${safeHost}.${rawDomain}/${h.ipAddress}` : ''
+          const safeHost = sanitizeDnsLabel(h.hostname)
+          if (!safeHost || seenDnsHosts.has(safeHost)) return ''
+          seenDnsHosts.add(safeHost)
+          return `host-record=${safeHost}.${rawDomain},${h.ipAddress}`
         })
         .filter(Boolean)
     : []
+
+  const seenFilterDomains = new Set<string>()
+  const domainFilterLines = (extra?.domainFilters ?? [])
+    .map(f => {
+      const domain = (f.domain || '').trim().toLowerCase()
+      if (!isValidFilterDomain(domain) || seenFilterDomains.has(domain)) return ''
+      seenFilterDomains.add(domain)
+      if (f.action === 'REDIRECT') {
+        const redirectIp = (f.redirectTo || '').trim()
+        if (!isValidIPv4(redirectIp)) return ''
+        return `address=/${domain}/${redirectIp}`
+      }
+      // Empty address in dnsmasq >= 2.86 returns NXDOMAIN for A & AAAA
+      return `address=/${domain}/`
+    })
+    .filter(Boolean)
+
+  // When domain filtering is active, only hand out the gateway DNS IP via DHCP
+  // so clients cannot fall back to public upstream resolvers and bypass blocks.
+  // Non-blocked queries are still forwarded by dnsmasq to the `server=` list below.
+  const hasDomainFilters = domainFilterLines.length > 0
+  const dhcpDnsOption = hasDomainFilters
+    ? config.gatewayIP
+    : privateDnsEnabled
+      ? `${config.gatewayIP},${dnsServers.join(',')}`
+      : dnsServers.join(',')
 
   // See: https://thekelleys.org.uk/dnsmasq/docs/dnsmasq-man.html
   const configContent = `# ============================================================================
@@ -155,7 +193,7 @@ dhcp-option=1,${networkAddresses.subnetMask}
 dhcp-option=3,${config.gatewayIP}
 
 # Option 6: DNS Servers (configurable per department)
-dhcp-option=6,${privateDnsEnabled ? `${config.gatewayIP},${dnsServers.join(',')}` : dnsServers.join(',')}
+dhcp-option=6,${dhcpDnsOption}
 
 # Option 15: Domain Name
 dhcp-option=15,${rawDomain}
@@ -206,6 +244,9 @@ strict-order
 # Private Department DNS
 ${privateDnsEnabled ? `domain=${rawDomain}\nlocal=/${rawDomain}/\nexpand-hosts` : '# Private DNS disabled'}
 ${dnsHostLines.length > 0 ? dnsHostLines.join('\n') : ''}
+
+# Content & Network DNS Filters (block / redirect)
+${domainFilterLines.length > 0 ? domainFilterLines.join('\n') : '# No active domain filters'}
 
 # Upstream DNS servers (configurable per department)
 ${dnsServers.map(dns => `server=${dns}`).join('\n')}

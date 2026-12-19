@@ -13,6 +13,7 @@ import {
 import { VMRecommendationService } from '../../services/VMRecommendationService'
 import { UserInputError } from '../../utils/errors'
 import { getEventManager } from '../../services/EventManager'
+import { AUDIT_ACTIONS } from '@main/audit'
 
 @Resolver()
 export class VMRecommendationResolver {
@@ -313,6 +314,15 @@ export class VMRecommendationResolver {
     try {
       await getEventManager().dispatchEvent('recommendations', 'completed', { id }, context.user?.id)
     } catch { /* best-effort */ }
+
+    await context.audit?.record({
+      action: AUDIT_ACTIONS.RECOMMENDATION_DISMISSED,
+      resourceType: 'machine',
+      resourceId: rec.machineId,
+      departmentId: rec.machine.departmentId ?? null,
+      summary: `Dismissed recommendation ${id} (${rec.type})`,
+      metadata: { recommendationId: id, type: rec.type }
+    }).catch(() => {})
 
     return { success: true, dismissedCount: 1 }
   }

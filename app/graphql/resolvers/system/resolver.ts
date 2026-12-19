@@ -10,6 +10,7 @@ import { ApolloError } from '@utils/errors'
 import { sanitizeErrorForUser } from '@utils/sanitizeError'
 import { GpuPoolManager } from '@services/gpu/GpuPoolManager'
 import { SelfHealService } from '@services/SelfHealService'
+import { AUDIT_ACTIONS } from '@main/audit'
 
 /**
  * Mirrors CreateMachineServiceV2.validateGpuPassthrough. Returns a non-null
@@ -62,8 +63,11 @@ export class SystemResolver {
     @Ctx() context: InfinibayContext
   ): Promise<SystemResources> {
     try {
-      // Get CPU information
-      const cpuData = await si.cpu()
+      // Get CPU information & live load
+      const [cpuData, loadData] = await Promise.all([
+        si.cpu(),
+        si.currentLoad().catch(() => null)
+      ])
 
       // Get memory information
       const memData = await si.mem()
@@ -97,6 +101,10 @@ export class SystemResolver {
       // Calculate available cores (total cores minus some reserve for system)
       const totalCores = cpuData.cores
       const availableCores = Math.max(1, totalCores - 1) // Reserve 1 core for system
+      const usagePercent =
+        loadData && Number.isFinite(loadData.currentLoad)
+          ? Math.min(100, Math.max(0, Math.round(loadData.currentLoad * 10) / 10))
+          : null
 
       // Calculate available memory (in GB)
       const totalMemoryGB = memData.total / (1024 * 1024 * 1024)
@@ -110,7 +118,8 @@ export class SystemResolver {
       return {
         cpu: {
           total: totalCores,
-          available: availableCores
+          available: availableCores,
+          usagePercent
         },
         memory: {
           total: Math.round(totalMemoryGB),
@@ -307,6 +316,37 @@ export class SystemResolver {
     @Arg('targetId', () => String, { nullable: true }) targetId: string | null,
     @Ctx() context: InfinibayContext
   ): Promise<SelfHealResultType> {
-    return await SelfHealService.applyFix(context.prisma, fixAction, targetId)
+    await context.audit?.record({
+      action: AUDIT_ACTIONS.FIXIT_REMEDIATION_STARTED,
+      resourceType: 'machine',
+      resourceId: targetId ?? null,
+      summary: `Started self-heal remediation "${fixAction}"`,
+      metadata: { fixAction, targetId }
+    }).catch(() => {})
+
+    try {
+      const result = await SelfHealService.applyFix(context.prisma, fixAction, targetId)
+      await context.audit?.record({
+        action: result.success ? AUDIT_ACTIONS.FIXIT_REMEDIATION_SUCCEEDED : AUDIT_ACTIONS.FIXIT_REMEDIATION_FAILED,
+        status: result.success ? 'SUCCESS' : 'FAILURE',
+        errorMessage: result.success ? null : result.message,
+        resourceType: 'machine',
+        resourceId: targetId ?? null,
+        summary: `Self-heal remediation "${fixAction}" ${result.success ? 'succeeded' : 'failed'}`,
+        metadata: { fixAction, targetId, fixedCount: result.fixedCount }
+      }).catch(() => {})
+      return result
+    } catch (error) {
+      await context.audit?.record({
+        action: AUDIT_ACTIONS.FIXIT_REMEDIATION_FAILED,
+        status: 'FAILURE',
+        error,
+        resourceType: 'machine',
+        resourceId: targetId ?? null,
+        summary: `Self-heal remediation "${fixAction}" failed`,
+        metadata: { fixAction, targetId }
+      }).catch(() => {})
+      throw error
+    }
   }
 }

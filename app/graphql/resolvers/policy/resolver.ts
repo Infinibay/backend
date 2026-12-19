@@ -175,6 +175,7 @@ export class PolicyResolver {
       actorId: ctx.user?.id, action: 'role.create', targetType: 'role', targetId: role.id,
       summary: `Created role "${role.name}"`, metadata: { key: role.key, permissions: input.permissions }
     })
+    ctx.auditRecorded = true
     emitPolicyEvent(ctx, 'create', { kind: 'role', roleId: role.id })
     return toRoleDto(role)
   }
@@ -198,6 +199,7 @@ export class PolicyResolver {
       actorId: ctx.user?.id, action: 'role.update', targetType: 'role', targetId: role.id,
       summary: `Updated role "${role.name}"`, metadata: { name: input.name, description: input.description }
     })
+    ctx.auditRecorded = true
     emitPolicyEvent(ctx, 'update', { kind: 'role', roleId: role.id })
     return toRoleDto(role)
   }
@@ -214,6 +216,7 @@ export class PolicyResolver {
       actorId: ctx.user?.id, action: 'role.delete', targetType: 'role', targetId: id,
       summary: `Deleted role "${role.name}"`, metadata: { key: role.key }
     })
+    ctx.auditRecorded = true
     emitPolicyEvent(ctx, 'delete', { kind: 'role', roleId: id })
     return true
   }
@@ -238,6 +241,7 @@ export class PolicyResolver {
       summary: `Granted ${input.permission} (${input.scope}) to "${role.name}"`,
       metadata: { permission: input.permission, scope: input.scope }
     })
+    ctx.auditRecorded = true
     emitPolicyEvent(ctx, 'update', { kind: 'role', roleId: input.roleId })
     const updated = await ctx.prisma.role.findUnique({ where: { id: input.roleId }, include: ROLE_INCLUDE })
     return toRoleDto(updated as RoleWithRels)
@@ -255,6 +259,7 @@ export class PolicyResolver {
       actorId: ctx.user?.id, action: 'role_permission.remove', targetType: 'role', targetId: input.roleId,
       summary: `Revoked ${input.permission} from "${role.name}"`, metadata: { permission: input.permission }
     })
+    ctx.auditRecorded = true
     emitPolicyEvent(ctx, 'update', { kind: 'role', roleId: input.roleId })
     const updated = await ctx.prisma.role.findUnique({ where: { id: input.roleId }, include: ROLE_INCLUDE })
     return toRoleDto(updated as RoleWithRels)
@@ -275,6 +280,7 @@ export class PolicyResolver {
       actorId: ctx.user?.id, action: 'role.reset', targetType: 'role', targetId: roleId,
       summary: `Reset role "${role.name}" to default permissions`, metadata: { key: role.key }
     })
+    ctx.auditRecorded = true
     emitPolicyEvent(ctx, 'update', { kind: 'role', roleId })
     const updated = await ctx.prisma.role.findUnique({ where: { id: roleId }, include: ROLE_INCLUDE })
     return toRoleDto(updated as RoleWithRels)
@@ -316,6 +322,7 @@ export class PolicyResolver {
       actorId: ctx.user?.id, action: 'user_role.assign', targetType: 'user', targetId: input.userId,
       summary: `Assigned role "${role.name}" to ${user.email}`, metadata: { roleId: role.id, roleKey: role.key }
     })
+    ctx.auditRecorded = true
     emitPolicyEvent(ctx, 'update', { kind: 'userRole', userId: input.userId })
     return true
   }
@@ -342,6 +349,7 @@ export class PolicyResolver {
       summary: `${input.effect} ${input.permission} (${input.scope}) for ${user.email}`,
       metadata: { permission: input.permission, scope: input.scope, effect: input.effect }
     })
+    ctx.auditRecorded = true
     emitPolicyEvent(ctx, 'update', { kind: 'override', userId: input.userId })
     return { id: override.id, userId: override.userId, permission: override.permission, scope: override.scope, effect: override.effect }
   }
@@ -371,6 +379,7 @@ export class PolicyResolver {
         actorId: ctx.user?.id, action: 'user_override.clear', targetType: 'user', targetId: userId,
         summary: `Cleared override ${permission} for user ${userId}`, metadata: { permission }
       })
+      ctx.auditRecorded = true
       emitPolicyEvent(ctx, 'update', { kind: 'override', userId })
     }
     return res.count > 0
@@ -416,6 +425,7 @@ export class PolicyResolver {
       summary: `Set ${member.user.email} as ${input.role} in department ${input.departmentId}`,
       metadata: { departmentId: input.departmentId, userId: input.userId, role: input.role }
     })
+    ctx.auditRecorded = true
     emitPolicyEvent(ctx, 'update', { kind: 'member', departmentId: input.departmentId })
     return toMemberDto(member)
   }
@@ -433,6 +443,7 @@ export class PolicyResolver {
         actorId: ctx.user?.id, action: 'department_member.remove', targetType: 'department', targetId: departmentId,
         summary: `Removed user ${userId} from department ${departmentId}`, metadata: { departmentId, userId }
       })
+      ctx.auditRecorded = true
       emitPolicyEvent(ctx, 'delete', { kind: 'member', departmentId })
     }
     return removed
@@ -440,7 +451,7 @@ export class PolicyResolver {
 
   // ── Audit ────────────────────────────────────────────────────────────────
   @Query(() => [PolicyAuditEntryType])
-  @Can('audit:view')
+  @Can('audit:view', { minScope: 'ANY' })
   async policyAuditLog (
     @Arg('input', () => PolicyAuditQueryInput, { nullable: true }) input: PolicyAuditQueryInput | undefined,
     @Ctx() ctx: InfinibayContext

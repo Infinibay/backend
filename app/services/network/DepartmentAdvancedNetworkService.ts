@@ -7,11 +7,19 @@ import { resolveConnectHost } from '@utils/resolveConnectHost'
 import { DepartmentNetworkService } from './DepartmentNetworkService'
 import { execFileAsync, isValidIPv4 } from './networkShellHelpers'
 import { getDnsmasqPaths, parseDnsmasqLeases } from './dnsmasqConfigBuilder'
+import {
+  isValidIPv4OrCidr,
+  normalizeFilterTarget,
+  parseBulkFilterTargets,
+  type NetworkFilterAction
+} from './networkFilterHelpers'
 
 const debug = logger.child({ module: 'dept-advanced-network' })
 
 const NFT_POLICY_TABLE = 'infinibay_dept_pol'
 const NFT_PORTFWD_TABLE = 'infinibay_portfwd'
+const NFT_FILTER_TABLE = 'infinibay_dept_filter'
+const NFT_FILTER_NAT_TABLE = 'infinibay_dept_filter_nat'
 
 function slugifyDepartment (name: string): string {
   return name.toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '') || 'dept'
@@ -24,6 +32,24 @@ function wgInterfaceName (departmentId: string): string {
 
 function isValidMac (mac: string): boolean {
   return /^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$/.test(mac.trim())
+}
+
+async function execNftStdin (script: string): Promise<string> {
+  const { spawn } = await import('child_process')
+  return await new Promise((resolve, reject) => {
+    const child = spawn('nft', ['-f', '-'], { stdio: ['pipe', 'pipe', 'pipe'] })
+    let out = ''
+    let err = ''
+    child.stdout.on('data', (d) => { out += d.toString() })
+    child.stderr.on('data', (d) => { err += d.toString() })
+    child.on('error', reject)
+    child.on('close', (code) => {
+      if (code === 0) resolve(out.trim())
+      else reject(new Error(err.trim() || `nft -f - exited with code ${code}`))
+    })
+    child.stdin.write(script)
+    child.stdin.end()
+  })
 }
 
 async function execWgStdin (args: string[], stdinText: string): Promise<string> {
@@ -51,11 +77,43 @@ async function generateWgKeypair (): Promise<{ privateKey: string, publicKey: st
   return { privateKey, publicKey }
 }
 
+export function formatEndpoint (host: string, port: number): string {
+  return host.includes(':') && !host.startsWith('[') ? `[${host}]:${port}` : `${host}:${port}`
+}
+
+/**
+ * Resolve the client-facing WireGuard endpoint host for a department VPN.
+ * Precedence (skipping blank/wildcard/loopback values):
+ *   1. INFINIBAY_WG_ENDPOINT_HOST (explicit WireGuard/public IP or FQDN override)
+ *   2. GRAPHIC_HOST               (shared public host override)
+ *   3. HOST_IP                    (explicit host IP override)
+ *   4. APP_HOST                   (host LAN IP configured in .env / docker-compose)
+ *   5. requestHost                (Host / X-Forwarded-Host header used to reach the API)
+ *   6. 'localhost'                (last resort when nothing routable is known)
+ */
+export function resolveVpnEndpointHost (
+  requestHost?: string | null,
+  env: NodeJS.ProcessEnv = process.env
+): string {
+  const explicitOverride = resolveConnectHost({
+    configuredHost: env.INFINIBAY_WG_ENDPOINT_HOST,
+    envHost: env.GRAPHIC_HOST
+  })
+  return resolveConnectHost({
+    configuredHost: explicitOverride,
+    nodeAddress: env.HOST_IP,
+    envHost: env.APP_HOST,
+    requestHost
+  })
+}
+
 export class DepartmentAdvancedNetworkService {
   private prisma: PrismaClient
+  private requestHost: string | null
 
-  constructor (prisma: PrismaClient) {
+  constructor (prisma: PrismaClient, requestHost?: string | null) {
     this.prisma = prisma
+    this.requestHost = requestHost ?? null
   }
 
   /**
@@ -72,10 +130,12 @@ export class DepartmentAdvancedNetworkService {
         vpnPeers: { orderBy: { createdAt: 'desc' } },
         dhcpReservations: { orderBy: { createdAt: 'desc' } },
         portForwards: { orderBy: { createdAt: 'desc' } },
+        networkFilters: { orderBy: [{ createdAt: 'desc' }, { target: 'asc' }] },
         machines: {
           select: {
             id: true,
             name: true,
+            dnsHostname: true,
             status: true,
             localIP: true,
             configuration: { select: { tapDeviceName: true } }
@@ -101,6 +161,7 @@ export class DepartmentAdvancedNetworkService {
       macAddress: string
       ipAddress: string
       hostname?: string
+      dnsHostname?: string
       machineId?: string
       machineName?: string
       machineStatus?: string
@@ -131,6 +192,7 @@ export class DepartmentAdvancedNetworkService {
         macAddress: lease.macAddress,
         ipAddress: lease.ipAddress,
         hostname: res?.hostname || (lease.hostname !== '*' ? lease.hostname : vm?.name),
+        dnsHostname: vm?.dnsHostname || undefined,
         machineId: vm?.id || res?.machineId || undefined,
         machineName: vm?.name,
         machineStatus: vm?.status,
@@ -149,6 +211,7 @@ export class DepartmentAdvancedNetworkService {
         macAddress: res.macAddress,
         ipAddress: res.ipAddress,
         hostname: res.hostname || vm?.name,
+        dnsHostname: vm?.dnsHostname || undefined,
         machineId: vm?.id || res.machineId || undefined,
         machineName: vm?.name,
         machineStatus: vm?.status,
@@ -166,6 +229,7 @@ export class DepartmentAdvancedNetworkService {
           macAddress: '',
           ipAddress: vm.localIP,
           hostname: vm.name,
+          dnsHostname: vm.dnsHostname || undefined,
           machineId: vm.id,
           machineName: vm.name,
           machineStatus: vm.status,
@@ -176,7 +240,7 @@ export class DepartmentAdvancedNetworkService {
 
     // Live WireGuard handshake lookup (best-effort)
     const handshakes = dept.vpnEnabled ? await this.readWgHandshakes(wgInterfaceName(dept.id)) : new Map<string, Date>()
-    const endpointHost = resolveConnectHost({ envHost: process.env.GRAPHIC_HOST })
+    const endpointHost = resolveVpnEndpointHost(this.requestHost)
 
     return {
       departmentId: dept.id,
@@ -192,7 +256,7 @@ export class DepartmentAdvancedNetworkService {
       vpnPort: dept.vpnPort || undefined,
       vpnPublicKey: dept.vpnPublicKey || undefined,
       vpnSubnet: dept.vpnSubnet || undefined,
-      vpnEndpoint: dept.vpnPort ? `${endpointHost}:${dept.vpnPort}` : undefined,
+      vpnEndpoint: dept.vpnPort ? formatEndpoint(endpointHost, dept.vpnPort) : undefined,
       vpnPeers: dept.vpnPeers.map(p => ({
         id: p.id,
         name: p.name,
@@ -216,7 +280,20 @@ export class DepartmentAdvancedNetworkService {
           enabled: pf.enabled,
           createdAt: pf.createdAt
         }
-      })
+      }),
+      networkFilters: dept.networkFilters.map(f => ({
+        id: f.id,
+        departmentId: f.departmentId,
+        target: f.target,
+        targetType: f.targetType,
+        action: f.action,
+        redirectTo: f.redirectTo || undefined,
+        category: f.category || undefined,
+        note: f.note || undefined,
+        enabled: f.enabled,
+        createdAt: f.createdAt,
+        updatedAt: f.updatedAt
+      }))
     }
   }
 
@@ -354,7 +431,7 @@ export class DepartmentAdvancedNetworkService {
       debug.warn(`Could not live-add peer to ${iface} (will apply on interface bring-up):`, err)
     }
 
-    const endpointHost = resolveConnectHost({ envHost: process.env.GRAPHIC_HOST })
+    const endpointHost = resolveVpnEndpointHost(this.requestHost)
     const allowedCidrs = [activeDept.vpnSubnet, activeDept.ipSubnet].filter(Boolean).join(', ')
     const dnsLine = activeDept.gatewayIP ? `DNS = ${activeDept.gatewayIP}\n` : ''
     const clientConfig = [
@@ -365,7 +442,7 @@ export class DepartmentAdvancedNetworkService {
       '',
       '[Peer]',
       `PublicKey = ${activeDept.vpnPublicKey}`,
-      `Endpoint = ${endpointHost}:${activeDept.vpnPort}`,
+      `Endpoint = ${formatEndpoint(endpointHost, activeDept.vpnPort!)}`,
       `AllowedIPs = ${allowedCidrs || '10.10.0.0/16'}`,
       'PersistentKeepalive = 25'
     ].filter(line => line !== undefined).join('\n').replace(/\n\n\n+/g, '\n\n')
@@ -510,6 +587,266 @@ export class DepartmentAdvancedNetworkService {
     await this.prisma.departmentPortForward.delete({ where: { id } })
     await this.syncPortForwardsNft()
     return await this.getNetworkConfig(pf.departmentId)
+  }
+
+  // -------------------------------------------------------------------------
+  // Content & Network Filter rules (DNS block/redirect + IP block/DNAT)
+  // -------------------------------------------------------------------------
+
+  private parseFilterAction (rawAction: string, redirectTo?: string | null): { action: NetworkFilterAction, redirectTo: string | null } {
+    const action = (rawAction || 'BLOCK').trim().toUpperCase()
+    if (action !== 'BLOCK' && action !== 'REDIRECT') {
+      throw new UserInputError('Action must be BLOCK or REDIRECT')
+    }
+    if (action === 'REDIRECT') {
+      const dest = (redirectTo || '').trim()
+      if (!isValidIPv4(dest)) {
+        throw new UserInputError('Redirect destination must be a valid IPv4 address (e.g. 10.10.1.50 or 127.0.0.1)')
+      }
+      return { action, redirectTo: dest }
+    }
+    return { action, redirectTo: null }
+  }
+
+  private async applyFilterEnforcement (departmentId: string, domainChanged: boolean, ipChanged: boolean): Promise<void> {
+    if (ipChanged) {
+      await this.syncNetworkFiltersNft()
+    }
+    if (domainChanged) {
+      try {
+        const dept = await this.prisma.department.findUnique({
+          where: { id: departmentId },
+          select: { bridgeName: true, ipSubnet: true }
+        })
+        if (dept?.bridgeName && dept?.ipSubnet) {
+          const netSvc = new DepartmentNetworkService(this.prisma)
+          await netSvc.restartDnsmasq(departmentId)
+        }
+      } catch (err) {
+        debug.warn(`Could not restart dnsmasq after network filter update for ${departmentId}:`, err)
+      }
+    }
+  }
+
+  async addNetworkFilter (
+    departmentId: string,
+    input: {
+      target: string
+      action: string
+      redirectTo?: string | null
+      category?: string | null
+      note?: string | null
+    }
+  ) {
+    const parsed = normalizeFilterTarget(input.target)
+    if (!parsed) {
+      throw new UserInputError(`Invalid domain, URL, IPv4, or CIDR: "${input.target}"`)
+    }
+    const { action, redirectTo } = this.parseFilterAction(input.action, input.redirectTo)
+
+    const dept = await this.prisma.department.findUnique({ where: { id: departmentId }, select: { id: true } })
+    if (!dept) throw new UserInputError('Department not found')
+
+    await this.prisma.departmentNetworkFilter.upsert({
+      where: { departmentId_target: { departmentId, target: parsed.target } },
+      update: {
+        targetType: parsed.targetType,
+        action,
+        redirectTo,
+        category: input.category?.trim() || null,
+        note: input.note?.trim() || null,
+        enabled: true
+      },
+      create: {
+        departmentId,
+        target: parsed.target,
+        targetType: parsed.targetType,
+        action,
+        redirectTo,
+        category: input.category?.trim() || null,
+        note: input.note?.trim() || null,
+        enabled: true
+      }
+    })
+
+    await this.applyFilterEnforcement(departmentId, parsed.targetType === 'DOMAIN', parsed.targetType === 'IP')
+    return await this.getNetworkConfig(departmentId)
+  }
+
+  async bulkImportNetworkFilters (
+    departmentId: string,
+    input: {
+      rawList: string
+      action?: string | null
+      redirectTo?: string | null
+      category?: string | null
+    }
+  ) {
+    const { action, redirectTo } = this.parseFilterAction(input.action || 'BLOCK', input.redirectTo)
+    const { entries, skipped } = parseBulkFilterTargets(input.rawList || '', 2000)
+    if (entries.length === 0) {
+      throw new UserInputError('No valid domains, URLs, or IPv4/CIDR addresses found in the list')
+    }
+
+    const dept = await this.prisma.department.findUnique({ where: { id: departmentId }, select: { id: true } })
+    if (!dept) throw new UserInputError('Department not found')
+
+    const category = input.category?.trim() || null
+    const existing = await this.prisma.departmentNetworkFilter.findMany({
+      where: { departmentId, target: { in: entries.map(e => e.target) } },
+      select: { target: true }
+    })
+    const existingSet = new Set(existing.map(e => e.target))
+    const toCreate = entries.filter(e => !existingSet.has(e.target))
+
+    if (toCreate.length > 0) {
+      await this.prisma.departmentNetworkFilter.createMany({
+        data: toCreate.map(e => ({
+          departmentId,
+          target: e.target,
+          targetType: e.targetType,
+          action,
+          redirectTo,
+          category,
+          enabled: true
+        })),
+        skipDuplicates: true
+      })
+    }
+
+    const domainChanged = toCreate.some(e => e.targetType === 'DOMAIN')
+    const ipChanged = toCreate.some(e => e.targetType === 'IP')
+    if (domainChanged || ipChanged) {
+      await this.applyFilterEnforcement(departmentId, domainChanged, ipChanged)
+    }
+
+    return {
+      added: toCreate.length,
+      duplicates: existingSet.size,
+      skipped,
+      config: await this.getNetworkConfig(departmentId)
+    }
+  }
+
+  async updateNetworkFilter (
+    departmentId: string,
+    id: string,
+    input: {
+      enabled?: boolean | null
+      action?: string | null
+      redirectTo?: string | null
+      category?: string | null
+      note?: string | null
+    }
+  ) {
+    const existing = await this.prisma.departmentNetworkFilter.findFirst({
+      where: { id, departmentId }
+    })
+    if (!existing) throw new UserInputError('Network filter rule not found')
+
+    const nextActionRaw = input.action ?? existing.action
+    const nextRedirectRaw = input.redirectTo !== undefined ? input.redirectTo : existing.redirectTo
+    const { action, redirectTo } = this.parseFilterAction(nextActionRaw, nextRedirectRaw)
+
+    await this.prisma.departmentNetworkFilter.update({
+      where: { id: existing.id },
+      data: {
+        ...(input.enabled !== undefined && input.enabled !== null ? { enabled: input.enabled } : {}),
+        action,
+        redirectTo,
+        ...(input.category !== undefined ? { category: input.category?.trim() || null } : {}),
+        ...(input.note !== undefined ? { note: input.note?.trim() || null } : {})
+      }
+    })
+
+    await this.applyFilterEnforcement(
+      departmentId,
+      existing.targetType === 'DOMAIN',
+      existing.targetType === 'IP'
+    )
+    return await this.getNetworkConfig(departmentId)
+  }
+
+  async removeNetworkFilter (departmentId: string, id: string) {
+    const existing = await this.prisma.departmentNetworkFilter.findFirst({
+      where: { id, departmentId }
+    })
+    if (!existing) throw new UserInputError('Network filter rule not found')
+
+    await this.prisma.departmentNetworkFilter.delete({ where: { id: existing.id } })
+    await this.applyFilterEnforcement(
+      departmentId,
+      existing.targetType === 'DOMAIN',
+      existing.targetType === 'IP'
+    )
+    return await this.getNetworkConfig(departmentId)
+  }
+
+  async clearNetworkFilters (departmentId: string, category?: string | null) {
+    const trimmedCategory = category?.trim() || null
+    const where = trimmedCategory
+      ? { departmentId, category: trimmedCategory }
+      : { departmentId }
+
+    const matching = await this.prisma.departmentNetworkFilter.findMany({
+      where,
+      select: { targetType: true }
+    })
+    if (matching.length === 0) {
+      return await this.getNetworkConfig(departmentId)
+    }
+
+    await this.prisma.departmentNetworkFilter.deleteMany({ where })
+    const domainChanged = matching.some(m => m.targetType === 'DOMAIN')
+    const ipChanged = matching.some(m => m.targetType === 'IP')
+    await this.applyFilterEnforcement(departmentId, domainChanged, ipChanged)
+    return await this.getNetworkConfig(departmentId)
+  }
+
+  async syncNetworkFiltersNft (): Promise<void> {
+    try {
+      const rules = await this.prisma.departmentNetworkFilter.findMany({
+        where: {
+          enabled: true,
+          targetType: 'IP',
+          department: { bridgeName: { not: null } }
+        },
+        include: {
+          department: { select: { bridgeName: true } }
+        }
+      })
+
+      const lines: string[] = [
+        `add table inet ${NFT_FILTER_TABLE}`,
+        `add chain inet ${NFT_FILTER_TABLE} forward { type filter hook forward priority -4; policy accept; }`,
+        `flush chain inet ${NFT_FILTER_TABLE} forward`,
+        `add table ip ${NFT_FILTER_NAT_TABLE}`,
+        `add chain ip ${NFT_FILTER_NAT_TABLE} prerouting { type nat hook prerouting priority -105; policy accept; }`,
+        `flush chain ip ${NFT_FILTER_NAT_TABLE} prerouting`
+      ]
+
+      for (const rule of rules) {
+        const bridge = rule.department?.bridgeName
+        if (!bridge || !/^[a-zA-Z0-9_-]{1,15}$/.test(bridge)) continue
+        if (!isValidIPv4OrCidr(rule.target)) continue
+
+        if (rule.action === 'REDIRECT' && rule.redirectTo && isValidIPv4(rule.redirectTo)) {
+          lines.push(
+            `add rule ip ${NFT_FILTER_NAT_TABLE} prerouting iifname "${bridge}" ip daddr ${rule.target} dnat to ${rule.redirectTo}`
+          )
+        } else if (rule.action === 'BLOCK') {
+          lines.push(
+            `add rule inet ${NFT_FILTER_TABLE} forward iifname "${bridge}" ip daddr ${rule.target} drop`,
+            `add rule inet ${NFT_FILTER_TABLE} forward oifname "${bridge}" ip saddr ${rule.target} drop`
+          )
+        }
+      }
+
+      await execNftStdin(`${lines.join('\n')}\n`)
+      debug.info(`Synced ${rules.length} active IP network filter rule(s) to nftables`)
+    } catch (err) {
+      debug.warn('Could not sync IP network filters to nftables:', err)
+    }
   }
 
   // -------------------------------------------------------------------------

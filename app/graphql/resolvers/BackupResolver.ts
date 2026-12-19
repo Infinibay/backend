@@ -2,6 +2,7 @@ import { Arg, Ctx, ID, Mutation, Query, Resolver } from 'type-graphql'
 
 import logger from '@main/logger'
 import { Can } from '@main/permissions'
+import { AUDIT_ACTIONS } from '@main/audit'
 import {
   Backup as BackupGql,
   BackupDiskInfo,
@@ -88,6 +89,14 @@ export class BackupResolver {
       // Row is returned in IN_PROGRESS state; the actual backup runs in the
       // background. `success` here means "queued successfully". Poll the
       // `backups` query for status/progress updates.
+      await ctx.audit?.record({
+        action: AUDIT_ACTIONS.BACKUP_CREATED,
+        resourceType: 'backup',
+        resourceId: row.backupId,
+        summary: `Created ${row.type} backup for VM ${row.vmId}`,
+        metadata: { vmId: row.vmId, type: row.type, compression: input.compression }
+      }).catch(() => {})
+
       return {
         success: true,
         backupId: row.backupId,
@@ -123,6 +132,16 @@ export class BackupResolver {
         allowInPlaceSnapshotRevert: input.allowInPlaceSnapshotRevert ?? false,
         triggeredBy: ctx.user?.id
       })
+      await ctx.audit?.record({
+        action: AUDIT_ACTIONS.BACKUP_RESTORE_STARTED,
+        status: result.success ? 'SUCCESS' : 'FAILURE',
+        errorMessage: result.error ?? null,
+        resourceType: 'backup',
+        resourceId: input.backupId,
+        summary: `Restore backup ${input.backupId} for VM ${input.vmId}`,
+        metadata: { vmId: input.vmId, overwriteExisting: input.overwriteExisting }
+      }).catch(() => {})
+
       return {
         success: result.success,
         backupId: result.backupId,
@@ -149,6 +168,12 @@ export class BackupResolver {
       const service = getBackupService(ctx.prisma)
       // input.backupId is the database ID (friendlier for FE than disk UUID)
       await service.deleteBackup(input.backupId, ctx.user?.id)
+      await ctx.audit?.record({
+        action: AUDIT_ACTIONS.BACKUP_DELETED,
+        resourceType: 'backup',
+        resourceId: input.backupId,
+        summary: `Deleted backup ${input.backupId}`
+      }).catch(() => {})
       return { success: true, message: 'Backup deleted' }
     } catch (err) {
       logger.error(`deleteBackup failed: ${err instanceof Error ? err.message : String(err)}`)
@@ -209,6 +234,14 @@ export class BackupResolver {
         enabled: input.enabled ?? undefined,
         label: input.label ?? undefined
       }, ctx.user?.id)
+      await ctx.audit?.record({
+        action: AUDIT_ACTIONS.BACKUP_SCHEDULE_CREATED,
+        resourceType: 'backup',
+        resourceId: schedule.id,
+        resourceName: schedule.label ?? null,
+        summary: `Created backup schedule for VM ${input.vmId} (${input.cronExpression})`,
+        metadata: { vmId: input.vmId, type: input.type, cronExpression: input.cronExpression }
+      }).catch(() => {})
       return toScheduleGql(schedule)
     } catch (err) {
       logger.error(`createBackupSchedule failed: ${err instanceof Error ? err.message : String(err)}`)
@@ -237,6 +270,14 @@ export class BackupResolver {
         enabled: input.enabled ?? undefined,
         label: input.label ?? undefined
       }, ctx.user?.id)
+      await ctx.audit?.record({
+        action: AUDIT_ACTIONS.BACKUP_SCHEDULE_UPDATED,
+        resourceType: 'backup',
+        resourceId: id,
+        resourceName: schedule.label ?? null,
+        summary: `Updated backup schedule ${id}`,
+        metadata: { vmId: schedule.vmId, cronExpression: schedule.cronExpression, enabled: schedule.enabled }
+      }).catch(() => {})
       return toScheduleGql(schedule)
     } catch (err) {
       logger.error(`updateBackupSchedule failed: ${err instanceof Error ? err.message : String(err)}`)
@@ -256,6 +297,12 @@ export class BackupResolver {
       const backupService = getBackupService(ctx.prisma)
       const scheduleService = getBackupScheduleService(ctx.prisma, backupService)
       await scheduleService.deleteSchedule(id, ctx.user?.id)
+      await ctx.audit?.record({
+        action: AUDIT_ACTIONS.BACKUP_SCHEDULE_DELETED,
+        resourceType: 'backup',
+        resourceId: id,
+        summary: `Deleted backup schedule ${id}`
+      }).catch(() => {})
       return { success: true, message: 'Schedule deleted' }
     } catch (err) {
       logger.error(`deleteBackupSchedule failed: ${err instanceof Error ? err.message : String(err)}`)

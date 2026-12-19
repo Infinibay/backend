@@ -5,6 +5,7 @@ import { InfinibayContext } from '../../utils/context'
 import { RecommendationResolutionType, ResolveRecommendationParamsInput } from '../types/RecommendationResolutionTypes'
 import { RecommendationResolverService } from '../../services/recommendations/RecommendationResolverService'
 import { sanitizeErrorForUser } from '../../utils/sanitizeError'
+import { AUDIT_ACTIONS } from '@main/audit'
 
 function toGql (r: any): RecommendationResolutionType {
   return {
@@ -50,6 +51,13 @@ export class RecommendationResolutionResolver {
         userRole: context.user.role,
         params: params as Record<string, unknown> | undefined
       })
+      await context.audit?.record({
+        action: AUDIT_ACTIONS.RECOMMENDATION_RESOLVED,
+        resourceType: 'machine',
+        resourceId: resolution.machineId,
+        summary: `Triggered resolution (${actionKey}) for recommendation ${id}`,
+        metadata: { recommendationId: id, resolutionId: resolution.id, actionKey }
+      }).catch(() => {})
       return toGql(resolution)
     } catch (err: any) {
       const msg = err?.message || 'Failed to resolve recommendation'
@@ -79,6 +87,13 @@ export class RecommendationResolutionResolver {
     const service = new RecommendationResolverService(context.prisma)
     try {
       const resolution = await service.cancel(id, context.user.id, context.user.role)
+      await context.audit?.record({
+        action: AUDIT_ACTIONS.FIXIT_REMEDIATION_CANCELLED,
+        resourceType: 'machine',
+        resourceId: resolution.machineId,
+        summary: `Cancelled remediation resolution ${id}`,
+        metadata: { resolutionId: id, recommendationId: resolution.recommendationId }
+      }).catch(() => {})
       return toGql(resolution)
     } catch (err: any) {
       // Mirror resolveRecommendation's mapping so authz denials surface as

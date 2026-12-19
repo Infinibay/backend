@@ -17,6 +17,7 @@ import {
 import { UserRole } from '../user/type'
 import { IdentityProviderService } from '../../../services/identity/IdentityProviderService'
 import { Can } from '@main/permissions'
+import { AUDIT_ACTIONS } from '@main/audit'
 import { BackgroundTaskService } from '@services/BackgroundTaskService'
 import { emitAdminResourceEvent } from '../../../services/AdminBroadcastEventManager'
 import logger from '@main/logger'
@@ -157,6 +158,14 @@ export class IdentityProviderResolver {
     try {
       const provider = await prisma.identityProvider.create({ data })
       emitAdminResourceEvent('identity', 'create', { id: provider.id })
+      await context.audit?.record({
+        action: AUDIT_ACTIONS.IDP_CREATED,
+        resourceType: 'identity_provider',
+        resourceId: provider.id,
+        resourceName: provider.name,
+        summary: `Created identity provider "${provider.name}"`,
+        metadata: { providerType: provider.providerType, host: provider.host, domain: provider.domain, enabled: provider.enabled }
+      }).catch(() => {})
       return toIdentityProviderType(provider)
     } catch (error) {
       // Don't echo raw directory/database errors to the client; log them instead.
@@ -178,6 +187,14 @@ export class IdentityProviderResolver {
     try {
       const provider = await prisma.identityProvider.update({ where: { id }, data })
       emitAdminResourceEvent('identity', 'update', { id })
+      await context.audit?.record({
+        action: AUDIT_ACTIONS.IDP_UPDATED,
+        resourceType: 'identity_provider',
+        resourceId: provider.id,
+        resourceName: provider.name,
+        summary: `Updated identity provider "${provider.name}"`,
+        metadata: { providerType: provider.providerType, host: provider.host, domain: provider.domain, enabled: provider.enabled }
+      }).catch(() => {})
       return toIdentityProviderType(provider)
     } catch (error) {
       // Don't echo raw directory/database errors to the client; log them instead.
@@ -193,8 +210,15 @@ export class IdentityProviderResolver {
     @Ctx() context: InfinibayContext
   ): Promise<boolean> {
     const { prisma } = context
-    await prisma.identityProvider.delete({ where: { id } })
+    const deleted = await prisma.identityProvider.delete({ where: { id } })
     emitAdminResourceEvent('identity', 'delete', { id })
+    await context.audit?.record({
+      action: AUDIT_ACTIONS.IDP_DELETED,
+      resourceType: 'identity_provider',
+      resourceId: id,
+      resourceName: deleted.name,
+      summary: `Deleted identity provider "${deleted.name}"`
+    }).catch(() => {})
     return true
   }
 
@@ -274,6 +298,17 @@ export class IdentityProviderResolver {
     })
     // Connection test flipped the provider's status/lastTestAt — refresh admins live.
     emitAdminResourceEvent('identity', 'update', { id })
+
+    await context.audit?.record({
+      action: AUDIT_ACTIONS.IDP_TESTED,
+      status: result.success ? 'SUCCESS' : 'FAILURE',
+      errorMessage: result.success ? null : 'Unable to validate directory connection',
+      resourceType: 'identity_provider',
+      resourceId: id,
+      resourceName: provider.name,
+      summary: `Tested identity provider "${provider.name}" (${result.success ? 'connected' : 'failed'})`,
+      metadata: { latencyMs: result.latencyMs }
+    }).catch(() => {})
 
     if (!result.success) {
       // Keep the detailed directory/bind error in provider.lastError and logs only;
@@ -359,6 +394,15 @@ export class IdentityProviderResolver {
         logger.error(`Identity provider sync failed for ${id}: ${(error as Error).message}`)
       })
     }
+
+    await context.audit?.record({
+      action: AUDIT_ACTIONS.IDP_SYNC_STARTED,
+      resourceType: 'identity_provider',
+      resourceId: id,
+      resourceName: provider.name,
+      summary: `Started directory sync for identity provider "${provider.name}"`,
+      mode: 'batch'
+    }).catch(() => {})
 
     return {
       success: true,

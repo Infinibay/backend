@@ -16,7 +16,13 @@ import 'reflect-metadata'
 import cors from 'cors'
 
 // Prisma Client (with callbacks extension applied automatically)
-import prisma from './utils/database'
+import prisma, { disableDatabaseSignalHandlers, registerBeforeDisconnect } from './utils/database'
+import {
+  createAuditContextHelper,
+  getAuditContext,
+  getAuditService,
+  setAuditActorFromUser
+} from './audit'
 
 // Configuration Imports
 import { configureServer, buildCorsOptions } from './config/server'
@@ -58,6 +64,7 @@ import { getBackupService } from './services/BackupService'
 import { getBackupScheduleService, BackupScheduleService } from './services/BackupScheduleService'
 
 // Store services for cleanup
+registerBeforeDisconnect(() => getAuditService().flushAndClose())
 let virtioSocketWatcherService: ReturnType<typeof createVirtioSocketWatcherService> | null = null
 let httpServerRef: http.Server | null = null
 let cronHandles: CronHandles | null = null
@@ -124,14 +131,29 @@ async function bootstrap (): Promise<void> {
           const debugAuth = process.env.DEBUG_AUTH === '1' || process.env.NODE_ENV !== 'production'
           const authResult = await verifyRequestAuth(req, { method: 'context', debugAuth })
           const userHelpers = createUserValidationHelpers(authResult.user, authResult.meta)
-          return {
+          const requestId = (rawReq as express.Request & { requestId?: string }).requestId || getAuditContext()?.requestId
+          const wsCtx: {
+            prisma: typeof prisma
+            user: typeof authResult.user
+            setupMode: boolean
+            virtioSocketWatcher: typeof virtioSocketWatcher
+            auth: typeof authResult.meta
+            userHelpers: typeof userHelpers
+            requestId?: string
+            auditRecorded: boolean
+            audit?: ReturnType<typeof createAuditContextHelper>
+          } = {
             prisma,
             user: authResult.user,
             setupMode: await isSetupOpen(prisma),
             virtioSocketWatcher,
             auth: authResult.meta,
-            userHelpers
+            userHelpers,
+            requestId,
+            auditRecorded: false
           }
+          wsCtx.audit = createAuditContextHelper(wsCtx)
+          return wsCtx
         }
       },
       wsServer
@@ -171,7 +193,12 @@ async function bootstrap (): Promise<void> {
           // Create user validation helpers
           const userHelpers = createUserValidationHelpers(authResult.user, authResult.meta)
 
-          return {
+          const requestId = (req as express.Request & { requestId?: string }).requestId || getAuditContext()?.requestId
+          if (authResult.user) {
+            setAuditActorFromUser(authResult.user)
+          }
+
+          const ctx: InfinibayContext = {
             prisma,
             req,
             res,
@@ -179,8 +206,12 @@ async function bootstrap (): Promise<void> {
             setupMode: await isSetupOpen(prisma),
             virtioSocketWatcher,
             auth: authResult.meta,
-            userHelpers
+            userHelpers,
+            requestId,
+            auditRecorded: false
           }
+          ctx.audit = createAuditContextHelper(ctx)
+          return ctx
         }
       })
     )
@@ -464,6 +495,9 @@ async function shutdown (): Promise<void> {
     }
   }
 
+  // Flush queued audit events before disconnecting Prisma
+  await getAuditService().flushAndClose().catch(() => {})
+
   // Disconnect Prisma
   await prisma.$disconnect()
   logger.info('✅ Database connections closed')
@@ -471,9 +505,10 @@ async function shutdown (): Promise<void> {
   process.exit(0)
 }
 
-// Handle shutdown signals
+// Handle shutdown signals (take exclusive ownership from database.ts)
 process.on('SIGTERM', shutdown)
 process.on('SIGINT', shutdown)
+disableDatabaseSignalHandlers()
 
 // Defense-in-depth: never let a stray synchronous throw in an EventEmitter
 // listener (e.g. a malformed WebSocket upgrade) or an unhandled promise

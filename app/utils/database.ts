@@ -67,11 +67,24 @@ if (process.env.NODE_ENV !== 'production') {
 // alive, causing `beforeExit` to fire again on the next tick. Without a
 // once-flag this becomes an infinite "Disconnecting from database..."
 // loop (see Node.js docs on the beforeExit/exit lifecycle).
+const beforeDisconnectHooks: Array<() => Promise<void> | void> = []
+
+export const registerBeforeDisconnect = (fn: () => Promise<void> | void): void => {
+  beforeDisconnectHooks.push(fn)
+}
+
 let disconnecting = false
 const disconnect = async (reason: string): Promise<void> => {
   if (disconnecting) return
   disconnecting = true
   logger.info(`${reason}, disconnecting from database...`)
+  for (const hook of beforeDisconnectHooks) {
+    try {
+      await hook()
+    } catch (err) {
+      logger.error('Error during beforeDisconnect hook:', err)
+    }
+  }
   try {
     await prisma.$disconnect()
   } catch (err) {
@@ -85,14 +98,22 @@ process.on('beforeExit', () => {
   void disconnect('process exiting')
 })
 
-process.on('SIGINT', async () => {
+const onSigInt = async (): Promise<void> => {
   await disconnect('SIGINT received')
   process.exit(0)
-})
+}
 
-process.on('SIGTERM', async () => {
+const onSigTerm = async (): Promise<void> => {
   await disconnect('SIGTERM received')
   process.exit(0)
-})
+}
+
+process.on('SIGINT', onSigInt)
+process.on('SIGTERM', onSigTerm)
+
+export const disableDatabaseSignalHandlers = (): void => {
+  process.off('SIGINT', onSigInt)
+  process.off('SIGTERM', onSigTerm)
+}
 
 export default prisma

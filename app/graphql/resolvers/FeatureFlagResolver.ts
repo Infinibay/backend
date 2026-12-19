@@ -4,6 +4,7 @@ import { FeatureFlagType } from '@graphql/types/FeatureFlagType'
 import { InfinibayContext } from '@utils/context'
 import { UserInputError } from '@utils/errors'
 import { Can } from '@main/permissions'
+import { AUDIT_ACTIONS } from '@main/audit'
 
 @Resolver()
 export class FeatureFlagResolver {
@@ -31,7 +32,16 @@ export class FeatureFlagResolver {
     @Ctx() context: InfinibayContext
   ): Promise<FeatureFlagType> {
     try {
-      return await new FeatureFlagService(context.prisma).set(key, enabled, context.user?.id ?? null)
+      const flag = await new FeatureFlagService(context.prisma).set(key, enabled, context.user?.id ?? null)
+      await context.audit?.record({
+        action: AUDIT_ACTIONS.FEATURE_FLAG_CHANGED,
+        resourceType: 'feature_flag',
+        resourceId: key,
+        resourceName: key,
+        summary: `Set feature flag "${key}" to ${enabled}`,
+        metadata: { key, enabled }
+      }).catch(() => {})
+      return flag
     } catch (error) {
       throw new UserInputError((error as Error).message)
     }

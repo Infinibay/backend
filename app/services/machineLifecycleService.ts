@@ -11,6 +11,7 @@ import { getEventManager } from '../services/EventManager'
 import { CreateMachineServiceV2 } from './CreateMachineServiceV2'
 import { DEFAULT_VM_VRAM_MIN_MB, DEFAULT_VM_VRAM_MAX_MB } from './gpu/GpuPoolManager'
 import { NodePlacementService } from './node/NodePlacementService'
+import { allocateMachineDnsHostname } from './network/dnsHostname'
 import { CreateMachineInputType, UpdateMachineHardwareInput, UpdateMachineNameInput, UpdateMachineUserInput, SuccessType, FirstBootScriptInputType } from '../graphql/resolvers/machine/type'
 import { DELETING_STATUS, REBUILDING_STATUS, MOVING_STATUS, GOLDEN_IMAGE_BUILD_BUSY_MESSAGE } from '../constants/machine-status'
 
@@ -231,9 +232,12 @@ export class MachineLifecycleService {
         diskSizeGB
       })
 
+      const dnsHostname = await allocateMachineDnsHostname(tx, department.id, input.name)
+
       const createdMachine = await tx.machine.create({
         data: {
           name: input.name,
+          dnsHostname,
           userId: this.user?.id,
           status: 'off',
           os: input.os,
@@ -701,9 +705,17 @@ export class MachineLifecycleService {
       throw new ApolloError(`Machine name "${name.trim()}" is already taken`)
     }
 
+    const trimmedName = name.trim()
+    const nextDnsHostname = machine.departmentId
+      ? await allocateMachineDnsHostname(this.prisma, machine.departmentId, trimmedName, id)
+      : undefined
+
     const updatedMachine = await this.prisma.machine.update({
       where: { id },
-      data: { name: name.trim() },
+      data: {
+        name: trimmedName,
+        ...(nextDnsHostname !== undefined ? { dnsHostname: nextDnsHostname } : {})
+      },
       include: {
         configuration: true,
         department: true,

@@ -5,6 +5,8 @@ import bodyParser from 'body-parser'
 import cors, { CorsOptions } from 'cors'
 import timeout from 'connect-timeout'
 import { Server } from 'node:http'
+import { v7 as uuidv7 } from 'uuid'
+import { isValidRequestId, parseTrustProxy, runWithAuditContext } from '@main/audit'
 import prisma from '@utils/database'
 import { GpuPoolManager } from '@services/gpu/GpuPoolManager'
 import { getInfiniGpuSessionManager } from '@services/console/InfiniGpuSessionManager'
@@ -16,6 +18,7 @@ import {
 } from '@services/installLogs/InstallLogService'
 import { verifyRequestAuth } from '@utils/jwtAuth'
 import vmShareRouter from '../routes/vmShare'
+import { attachConsoleStreamServer } from '../routes/consoleStream'
 
 // Constants
 const ONE_HOUR_MS = 60 * 60 * 1000
@@ -169,6 +172,9 @@ export const configureServer = (app: Express, httpServer: Server): void => {
   // Configure socket timeouts and logging
   configureSocketHandling(httpServer)
 
+  // Attach WebCodecs console stream WebSocket relay (/api/machines/:id/stream)
+  attachConsoleStreamServer(httpServer)
+
   // Configure express middleware
   configureMiddleware(app)
 }
@@ -219,16 +225,36 @@ export const securityHeadersMiddleware = (req: Request, res: Response, next: Nex
 }
 
 const configureMiddleware = (app: Express): void => {
+  app.set('trust proxy', parseTrustProxy(process.env.TRUST_PROXY))
+
   // Hide Express framework fingerprint and attach baseline security headers
   app.disable('x-powered-by')
+
+  // Propagate or generate correlation ID and initialize AsyncLocalStorage audit context
+  app.use((req: Request, res: Response, next: NextFunction): void => {
+    const rawHeader = req.headers['x-request-id']
+    const candidate = Array.isArray(rawHeader) ? rawHeader[0] : rawHeader
+    const requestId = isValidRequestId(candidate) ? candidate : uuidv7()
+    res.setHeader('x-request-id', requestId)
+    ;(req as Request & { requestId?: string }).requestId = requestId
+    runWithAuditContext(
+      {
+        requestId,
+        ipAddress: req.ip || req.socket?.remoteAddress || null,
+        userAgent: req.get('user-agent') || null
+      },
+      () => next()
+    )
+  })
+
   app.use(securityHeadersMiddleware)
 
   // Configure CORS first (origin/credentials policy centralized in buildCorsOptions)
   app.use(cors({
     ...buildCorsOptions(),
     methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
-    allowedHeaders: ['Content-Type', 'Authorization', 'X-Install-Token'],
-    exposedHeaders: ['Content-Length', 'Content-Range'],
+    allowedHeaders: ['Content-Type', 'Authorization', 'X-Install-Token', 'X-Request-Id'],
+    exposedHeaders: ['Content-Length', 'Content-Range', 'Content-Disposition', 'X-Request-Id'],
     maxAge: ONE_HOUR_MS / 1000 // Convert to seconds for CORS
   }))
 

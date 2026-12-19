@@ -511,6 +511,9 @@ export class DepartmentDhcpLeaseType {
     hostname?: string
 
   @Field({ nullable: true })
+    dnsHostname?: string
+
+  @Field({ nullable: true })
     machineId?: string
 
   @Field({ nullable: true })
@@ -560,6 +563,42 @@ export class DepartmentPortForwardType {
 
   @Field(() => GraphQLTimestamp)
     createdAt: Date = new Date()
+}
+
+@ObjectType()
+export class DepartmentNetworkFilterType {
+  @Field(() => ID)
+    id: string = ''
+
+  @Field(() => ID)
+    departmentId: string = ''
+
+  @Field()
+    target: string = ''
+
+  @Field()
+    targetType: string = 'DOMAIN'
+
+  @Field()
+    action: string = 'BLOCK'
+
+  @Field({ nullable: true })
+    redirectTo?: string
+
+  @Field({ nullable: true })
+    category?: string
+
+  @Field({ nullable: true })
+    note?: string
+
+  @Field()
+    enabled: boolean = true
+
+  @Field(() => GraphQLTimestamp)
+    createdAt: Date = new Date()
+
+  @Field(() => GraphQLTimestamp)
+    updatedAt: Date = new Date()
 }
 
 @ObjectType()
@@ -614,6 +653,9 @@ export class DepartmentNetworkConfigType {
 
   @Field(() => [DepartmentPortForwardType])
     portForwards: DepartmentPortForwardType[] = []
+
+  @Field(() => [DepartmentNetworkFilterType])
+    networkFilters: DepartmentNetworkFilterType[] = []
 }
 
 @InputType()
@@ -650,6 +692,72 @@ export class AddDepartmentPortForwardInput {
 
   @Field({ nullable: true })
     machineId?: string
+}
+
+@ObjectType()
+export class BulkImportNetworkFiltersResultType {
+  @Field(() => Int)
+    added: number = 0
+
+  @Field(() => Int)
+    duplicates: number = 0
+
+  @Field(() => Int)
+    skipped: number = 0
+
+  @Field(() => DepartmentNetworkConfigType)
+    config: DepartmentNetworkConfigType = new DepartmentNetworkConfigType()
+}
+
+@InputType()
+export class AddDepartmentNetworkFilterInput {
+  @Field()
+    target: string = ''
+
+  @Field({ defaultValue: 'BLOCK' })
+    action: string = 'BLOCK'
+
+  @Field({ nullable: true })
+    redirectTo?: string
+
+  @Field({ nullable: true })
+    category?: string
+
+  @Field({ nullable: true })
+    note?: string
+}
+
+@InputType()
+export class BulkImportDepartmentNetworkFiltersInput {
+  @Field()
+    rawList: string = ''
+
+  @Field({ nullable: true, defaultValue: 'BLOCK' })
+    action?: string
+
+  @Field({ nullable: true })
+    redirectTo?: string
+
+  @Field({ nullable: true })
+    category?: string
+}
+
+@InputType()
+export class UpdateDepartmentNetworkFilterInput {
+  @Field({ nullable: true })
+    enabled?: boolean
+
+  @Field({ nullable: true })
+    action?: string
+
+  @Field({ nullable: true })
+    redirectTo?: string
+
+  @Field({ nullable: true })
+    category?: string
+
+  @Field({ nullable: true })
+    note?: string
 }
 
 // ===========================================================================

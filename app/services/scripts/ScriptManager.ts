@@ -1,4 +1,5 @@
 import logger from '@main/logger'
+import { AUDIT_ACTIONS, getAuditContext, getAuditService } from '@main/audit'
 import { PrismaClient, Prisma, Script, OS, ShellType } from '@prisma/client';
 import fs from 'fs/promises';
 import path from 'path';
@@ -108,6 +109,26 @@ export class ScriptManager {
           userAgent: userAgent || undefined
         }
       })
+
+      const auditActionMap: Record<'CREATED' | 'EDITED' | 'DELETED', string> = {
+        CREATED: AUDIT_ACTIONS.SCRIPT_CREATED,
+        EDITED: AUDIT_ACTIONS.SCRIPT_UPDATED,
+        DELETED: AUDIT_ACTIONS.SCRIPT_DELETED
+      }
+      const scriptName = typeof details?.name === 'string' ? details.name : null
+      const alsActorId = getAuditContext()?.actorId
+      await getAuditService().record({
+        action: auditActionMap[action],
+        actorId: (action === 'DELETED' ? (alsActorId ?? userId) : userId) ?? undefined,
+        ipAddress: ipAddress ?? undefined,
+        userAgent: userAgent ?? undefined,
+        resourceType: 'script',
+        resourceId: scriptId,
+        resourceName: scriptName,
+        summary: scriptName ? `${auditActionMap[action]} (${scriptName})` : `${auditActionMap[action]} (${scriptId})`,
+        metadata: details ?? null,
+        mode: 'batch'
+      }).catch(() => {})
     } catch (error) {
       // Log error but don't fail the main operation
       logger.error('Failed to create audit log:', error)

@@ -16,6 +16,7 @@ import { sanitizeErrorForUser } from '@utils/sanitizeError'
 import { getSocketService } from '@services/SocketService'
 import { InfinibayContext } from '@utils/context'
 import { Can } from '@main/permissions'
+import { AUDIT_ACTIONS } from '@main/audit'
 
 @Resolver()
 export class SnapshotResolver {
@@ -35,7 +36,7 @@ export class SnapshotResolver {
       // Check if VM exists
       const machine = await ctx.prisma.machine.findUnique({
         where: { id: input.machineId },
-        select: { id: true, name: true, status: true, userId: true }
+        select: { id: true, name: true, status: true, userId: true, departmentId: true }
       })
 
       if (!machine) {
@@ -103,6 +104,16 @@ export class SnapshotResolver {
         }
       }
 
+      await ctx.audit?.record({
+        action: AUDIT_ACTIONS.SNAPSHOT_CREATED,
+        resourceType: 'snapshot',
+        resourceId: `${input.machineId}:${input.name}`,
+        resourceName: input.name,
+        departmentId: machine.departmentId ?? null,
+        summary: `Created snapshot "${input.name}" for VM "${machine.name}"`,
+        metadata: { machineId: input.machineId, machineName: machine.name }
+      }).catch(() => {})
+
       return {
         success: true,
         message: result.message,
@@ -130,7 +141,7 @@ export class SnapshotResolver {
       // Check if VM exists
       const machine = await ctx.prisma.machine.findUnique({
         where: { id: input.machineId },
-        select: { id: true, name: true, status: true, userId: true }
+        select: { id: true, name: true, status: true, userId: true, departmentId: true }
       })
 
       if (!machine) {
@@ -173,6 +184,18 @@ export class SnapshotResolver {
         }
       }
 
+      await ctx.audit?.record({
+        action: AUDIT_ACTIONS.SNAPSHOT_RESTORED,
+        status: result.success ? 'SUCCESS' : 'FAILURE',
+        errorMessage: result.success ? null : result.message,
+        resourceType: 'snapshot',
+        resourceId: `${input.machineId}:${input.snapshotName}`,
+        resourceName: input.snapshotName,
+        departmentId: machine.departmentId ?? null,
+        summary: `Restored VM "${machine.name}" to snapshot "${input.snapshotName}"`,
+        metadata: { machineId: input.machineId, machineName: machine.name }
+      }).catch(() => {})
+
       return {
         success: result.success,
         // Sanitize: service failure messages can embed host disk paths / qemu-img stderr.
@@ -200,7 +223,7 @@ export class SnapshotResolver {
       // Check if VM exists
       const machine = await ctx.prisma.machine.findUnique({
         where: { id: input.machineId },
-        select: { id: true, name: true, userId: true }
+        select: { id: true, name: true, userId: true, departmentId: true }
       })
 
       if (!machine) {
@@ -242,6 +265,18 @@ export class SnapshotResolver {
           logger.debug(`Failed to emit WebSocket event: ${eventError}`)
         }
       }
+
+      await ctx.audit?.record({
+        action: AUDIT_ACTIONS.SNAPSHOT_DELETED,
+        status: result.success ? 'SUCCESS' : 'FAILURE',
+        errorMessage: result.success ? null : result.message,
+        resourceType: 'snapshot',
+        resourceId: `${input.machineId}:${input.snapshotName}`,
+        resourceName: input.snapshotName,
+        departmentId: machine.departmentId ?? null,
+        summary: `Deleted snapshot "${input.snapshotName}" from VM "${machine.name}"`,
+        metadata: { machineId: input.machineId, machineName: machine.name }
+      }).catch(() => {})
 
       return {
         success: result.success,
@@ -394,7 +429,7 @@ export class SnapshotResolver {
       // Check if VM exists
       const machine = await ctx.prisma.machine.findUnique({
         where: { id: input.machineId },
-        select: { id: true, name: true, status: true }
+        select: { id: true, name: true, status: true, departmentId: true }
       })
 
       if (!machine) {
@@ -437,6 +472,18 @@ export class SnapshotResolver {
       )
 
       logger.info( `VM ${input.machineId} force-restored to snapshot '${input.snapshotName}'`)
+
+      await ctx.audit?.record({
+        action: AUDIT_ACTIONS.SNAPSHOT_RESTORED,
+        status: result.success ? 'SUCCESS' : 'FAILURE',
+        errorMessage: result.success ? null : result.message,
+        resourceType: 'snapshot',
+        resourceId: `${input.machineId}:${input.snapshotName}`,
+        resourceName: input.snapshotName,
+        departmentId: machine.departmentId ?? null,
+        summary: `Force-restored VM "${machine.name}" to snapshot "${input.snapshotName}"`,
+        metadata: { machineId: input.machineId, machineName: machine.name, force: true }
+      }).catch(() => {})
 
       // Derive the message from the actual outcome so an 'emergency recovery'
       // that failed can never be reported to the operator as a success.

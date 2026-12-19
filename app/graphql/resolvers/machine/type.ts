@@ -27,6 +27,9 @@ export class Machine {
     @Field(() => String)
       internalName: string = ''
 
+    @Field(() => String, { nullable: true })
+      dnsHostname: string | null = null
+
     @Field(() => String)
       os: string = ''
 

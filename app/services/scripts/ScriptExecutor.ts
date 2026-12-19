@@ -1,4 +1,5 @@
 import logger from '@main/logger'
+import { AUDIT_ACTIONS, getAuditService } from '@main/audit'
 import {
   PrismaClient,
   ExecutionType,
@@ -501,6 +502,18 @@ export class ScriptExecutor {
           userAgent: userAgent || null
         }
       })
+
+      await getAuditService().record({
+        action: AUDIT_ACTIONS.SCRIPT_EXECUTED,
+        actorId: userId ?? undefined,
+        ipAddress: ipAddress ?? undefined,
+        userAgent: userAgent ?? undefined,
+        resourceType: 'script',
+        resourceId: scriptId,
+        summary: `Executed script ${scriptId} on machine ${machineId}`,
+        metadata: details,
+        mode: 'batch'
+      }).catch(() => {})
     } catch (error) {
       logger.error('Failed to create execution audit log:', error)
     }

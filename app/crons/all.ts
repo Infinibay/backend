@@ -9,6 +9,7 @@ import { createMetricsWatchdogJob } from './MetricsWatchdog'
 import { createCleanupOrphanedHealthTasksJob } from './CleanupOrphanedHealthTasks'
 import ProcessMaintenanceQueue from './ProcessMaintenanceQueue'
 import CleanupStuckScripts from './CleanupStuckScripts'
+import AuditRetentionJob from './AuditRetention'
 import prisma from '../utils/database'
 import { getEventManager } from '../services/EventManager'
 
@@ -43,6 +44,10 @@ export async function startCrons (): Promise<CronHandles> {
   const cleanupStuckScripts = new CleanupStuckScripts(prisma)
   cleanupStuckScripts.start()
 
+  // Start audit log retention & archiving (runs daily at 03:15 UTC)
+  const auditRetention = new AuditRetentionJob(prisma)
+  auditRetention.start()
+
   // NOTE: Script schedules do NOT use a cron job.
   // Periodic rescheduling is handled in-place by VirtioSocketWatcherService.handleScriptCompletion()
   // which updates the same execution record with new scheduledFor = lastExecutedAt + repeatIntervalMinutes.
@@ -61,6 +66,7 @@ export async function startCrons (): Promise<CronHandles> {
       cleanupOrphanedHealthTasksJob.stop()
       maintenanceQueue.stop()
       cleanupStuckScripts.stop()
+      auditRetention.stop()
     }
   }
 }

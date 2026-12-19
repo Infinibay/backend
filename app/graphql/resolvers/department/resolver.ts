@@ -2,6 +2,7 @@ import logger from '@main/logger'
 import { PrismaClient } from '@prisma/client'
 import { Resolver, Query, Mutation, Arg, Ctx, Int } from 'type-graphql'
 import { UserInputError } from '../../../utils/errors'
+import { hostFromHeader } from '@utils/resolveConnectHost'
 import { sanitizeErrorForUser } from '../../../utils/sanitizeError'
 import {
   DepartmentType,
@@ -18,6 +19,10 @@ import {
   UpdateDepartmentNetworkPoliciesInput,
   AddDepartmentVpnPeerResultType,
   AddDepartmentPortForwardInput,
+  AddDepartmentNetworkFilterInput,
+  BulkImportDepartmentNetworkFiltersInput,
+  BulkImportNetworkFiltersResultType,
+  UpdateDepartmentNetworkFilterInput,
   DepartmentSharedStorageType,
   UpdateDepartmentSharedStorageInput,
   MountDepartmentSharedStorageResultType
@@ -35,6 +40,7 @@ import { FirewallOrchestrationService } from '../../../services/firewall/Firewal
 import { FirewallValidationService } from '../../../services/firewall/FirewallValidationService'
 import { InfinizationFirewallService } from '../../../services/firewall/InfinizationFirewallService'
 import { Can } from '@main/permissions'
+import { AUDIT_ACTIONS, resolveAuditScope } from '@main/audit'
 
 function toDepartmentDto (dep: any, totalMachines?: number): DepartmentType {
   return {
@@ -231,6 +237,17 @@ export class DepartmentResolver {
       // Don't fail the main operation if event triggering fails
     }
 
+    await context.audit?.record({
+      action: AUDIT_ACTIONS.DEPARTMENT_CREATED,
+      resourceType: 'department',
+      resourceId: updatedDepartment.id,
+      resourceName: updatedDepartment.name,
+      departmentId: updatedDepartment.id,
+      departmentName: updatedDepartment.name,
+      summary: `Created department "${updatedDepartment.name}"`,
+      metadata: { ipSubnet, firewallPolicy }
+    }).catch(() => {})
+
     return toDepartmentDto(updatedDepartment, 0)
   }
 
@@ -270,6 +287,16 @@ export class DepartmentResolver {
       logger.error('Failed to trigger real-time event:', eventError)
       // Don't fail the main operation if event triggering fails
     }
+
+    await context.audit?.record({
+      action: AUDIT_ACTIONS.DEPARTMENT_DELETED,
+      resourceType: 'department',
+      resourceId: id,
+      resourceName: department.name,
+      departmentId: id,
+      departmentName: department.name,
+      summary: `Deleted department "${department.name}"`
+    }).catch(() => {})
 
     return toDepartmentDto(department, 0)
   }
@@ -346,6 +373,17 @@ export class DepartmentResolver {
       logger.error('Failed to trigger real-time event:', eventError)
       // Don't fail the main operation if event triggering fails
     }
+
+    await context.audit?.record({
+      action: AUDIT_ACTIONS.DEPARTMENT_UPDATED,
+      resourceType: 'department',
+      resourceId: updatedDepartment.id,
+      resourceName: updatedDepartment.name,
+      departmentId: updatedDepartment.id,
+      departmentName: updatedDepartment.name,
+      summary: `Renamed department "${department.name}" to "${updatedDepartment.name}"`,
+      changes: { before: { name: department.name }, after: { name: updatedDepartment.name } }
+    }).catch(() => {})
 
     return toDepartmentDto(updatedDepartment)
   }
@@ -569,6 +607,26 @@ export class DepartmentResolver {
       logger.error('Failed to trigger real-time event:', eventError)
     }
 
+    await context.audit?.record({
+      action: AUDIT_ACTIONS.DEPARTMENT_UPDATED,
+      resourceType: 'department',
+      resourceId: updatedDepartment.id,
+      resourceName: updatedDepartment.name,
+      departmentId: updatedDepartment.id,
+      departmentName: updatedDepartment.name,
+      summary: `Updated firewall policy for department "${updatedDepartment.name}"`,
+      changes: {
+        before: {
+          firewallPolicy: department.firewallPolicy,
+          firewallDefaultConfig: department.firewallDefaultConfig
+        },
+        after: {
+          firewallPolicy: updatedDepartment.firewallPolicy,
+          firewallDefaultConfig: updatedDepartment.firewallDefaultConfig
+        }
+      }
+    }).catch(() => {})
+
     return toDepartmentDto(updatedDepartment)
   }
 
@@ -634,18 +692,25 @@ export class DepartmentResolver {
   @Can('department:view', { id: (a) => a.departmentId })
   async departmentOverview (
     @Arg('departmentId') departmentId: string,
-    @Ctx() { prisma }: InfinibayContext
+    @Ctx() ctx: InfinibayContext
   ): Promise<DepartmentOverviewType> {
-    const svc = new DepartmentOverviewService(prisma)
-    return await svc.getOverview(departmentId)
+    let includeAudit = false
+    if (ctx.user) {
+      const grants = ctx.permissionGrants ? await ctx.permissionGrants() : undefined
+      const { scope, departmentIds } = await resolveAuditScope(ctx.prisma, ctx.user.id, 'audit:view', grants)
+      includeAudit = scope === 'ANY' || (scope === 'DEPARTMENT' && departmentIds.includes(departmentId))
+    }
+    const svc = new DepartmentOverviewService(ctx.prisma)
+    return await svc.getOverview(departmentId, { includeAudit })
   }
 
   @Mutation(() => DepartmentType)
   @Can('department:edit', { id: (a) => a.input.departmentId })
   async updateDepartmentSettings (
     @Arg('input') input: UpdateDepartmentSettingsInput,
-    @Ctx() { prisma, user }: InfinibayContext
+    @Ctx() context: InfinibayContext
   ): Promise<DepartmentType> {
+    const { prisma, user } = context
     const dept = await prisma.department.findUnique({ where: { id: input.departmentId } })
     if (!dept) throw new UserInputError('Department not found')
 
@@ -670,6 +735,36 @@ export class DepartmentResolver {
     try {
       await getEventManager().dispatchEvent('departments', 'update', { id: updated.id }, user?.id)
     } catch { /* non-fatal */ }
+
+    await context.audit?.record({
+      action: AUDIT_ACTIONS.DEPARTMENT_UPDATED,
+      resourceType: 'department',
+      resourceId: updated.id,
+      resourceName: updated.name,
+      departmentId: updated.id,
+      departmentName: updated.name,
+      summary: `Updated settings for department "${updated.name}"`,
+      changes: {
+        before: {
+          maxVcpus: dept.maxVcpus,
+          maxRamGB: dept.maxRamGB,
+          maxVramGB: dept.maxVramGB,
+          maxStorageGB: dept.maxStorageGB,
+          maxDesktops: dept.maxDesktops,
+          autoSleepEnabled: dept.autoSleepEnabled,
+          autoSleepIdleMinutes: dept.autoSleepIdleMinutes
+        },
+        after: {
+          maxVcpus: updated.maxVcpus,
+          maxRamGB: updated.maxRamGB,
+          maxVramGB: updated.maxVramGB,
+          maxStorageGB: updated.maxStorageGB,
+          maxDesktops: updated.maxDesktops,
+          autoSleepEnabled: updated.autoSleepEnabled,
+          autoSleepIdleMinutes: updated.autoSleepIdleMinutes
+        }
+      }
+    }).catch(() => {})
 
     return toDepartmentDto(updated)
   }
@@ -708,9 +803,10 @@ export class DepartmentResolver {
   @Can('department:view', { id: (a) => a.departmentId })
   async departmentNetworkConfig (
     @Arg('departmentId') departmentId: string,
-    @Ctx() { prisma }: InfinibayContext
+    @Ctx() { prisma, req }: InfinibayContext
   ): Promise<DepartmentNetworkConfigType> {
-    const svc = new DepartmentAdvancedNetworkService(prisma)
+    const requestHost = hostFromHeader(req?.headers['x-forwarded-host'] ?? req?.headers.host)
+    const svc = new DepartmentAdvancedNetworkService(prisma, requestHost)
     return await svc.getNetworkConfig(departmentId)
   }
 
@@ -719,9 +815,10 @@ export class DepartmentResolver {
   async updateDepartmentNetworkPolicies (
     @Arg('departmentId') departmentId: string,
     @Arg('input') input: UpdateDepartmentNetworkPoliciesInput,
-    @Ctx() { prisma }: InfinibayContext
+    @Ctx() { prisma, req }: InfinibayContext
   ): Promise<DepartmentNetworkConfigType> {
-    const svc = new DepartmentAdvancedNetworkService(prisma)
+    const requestHost = hostFromHeader(req?.headers['x-forwarded-host'] ?? req?.headers.host)
+    const svc = new DepartmentAdvancedNetworkService(prisma, requestHost)
     return await svc.updateNetworkPolicies(departmentId, input)
   }
 
@@ -730,9 +827,10 @@ export class DepartmentResolver {
   async toggleDepartmentVpn (
     @Arg('departmentId') departmentId: string,
     @Arg('enabled') enabled: boolean,
-    @Ctx() { prisma }: InfinibayContext
+    @Ctx() { prisma, req }: InfinibayContext
   ): Promise<DepartmentNetworkConfigType> {
-    const svc = new DepartmentAdvancedNetworkService(prisma)
+    const requestHost = hostFromHeader(req?.headers['x-forwarded-host'] ?? req?.headers.host)
+    const svc = new DepartmentAdvancedNetworkService(prisma, requestHost)
     return await svc.toggleVpn(departmentId, enabled)
   }
 
@@ -741,9 +839,10 @@ export class DepartmentResolver {
   async addDepartmentVpnPeer (
     @Arg('departmentId') departmentId: string,
     @Arg('name') name: string,
-    @Ctx() { prisma }: InfinibayContext
+    @Ctx() { prisma, req }: InfinibayContext
   ): Promise<AddDepartmentVpnPeerResultType> {
-    const svc = new DepartmentAdvancedNetworkService(prisma)
+    const requestHost = hostFromHeader(req?.headers['x-forwarded-host'] ?? req?.headers.host)
+    const svc = new DepartmentAdvancedNetworkService(prisma, requestHost)
     return await svc.addVpnPeer(departmentId, name)
   }
 
@@ -765,9 +864,10 @@ export class DepartmentResolver {
     @Arg('ipAddress', () => String) ipAddress: string,
     @Arg('hostname', () => String, { nullable: true }) hostname: string | undefined,
     @Arg('machineId', () => String, { nullable: true }) machineId: string | undefined,
-    @Ctx() { prisma }: InfinibayContext
+    @Ctx() { prisma, req }: InfinibayContext
   ): Promise<DepartmentNetworkConfigType> {
-    const svc = new DepartmentAdvancedNetworkService(prisma)
+    const requestHost = hostFromHeader(req?.headers['x-forwarded-host'] ?? req?.headers.host)
+    const svc = new DepartmentAdvancedNetworkService(prisma, requestHost)
     return await svc.pinDhcpLease(departmentId, macAddress, ipAddress, hostname, machineId)
   }
 
@@ -775,9 +875,10 @@ export class DepartmentResolver {
   @Can('department:edit')
   async unpinDepartmentDhcpLease (
     @Arg('reservationId') reservationId: string,
-    @Ctx() { prisma }: InfinibayContext
+    @Ctx() { prisma, req }: InfinibayContext
   ): Promise<DepartmentNetworkConfigType> {
-    const svc = new DepartmentAdvancedNetworkService(prisma)
+    const requestHost = hostFromHeader(req?.headers['x-forwarded-host'] ?? req?.headers.host)
+    const svc = new DepartmentAdvancedNetworkService(prisma, requestHost)
     return await svc.unpinDhcpLease(reservationId)
   }
 
@@ -786,9 +887,10 @@ export class DepartmentResolver {
   async addDepartmentPortForward (
     @Arg('departmentId') departmentId: string,
     @Arg('input') input: AddDepartmentPortForwardInput,
-    @Ctx() { prisma }: InfinibayContext
+    @Ctx() { prisma, req }: InfinibayContext
   ): Promise<DepartmentNetworkConfigType> {
-    const svc = new DepartmentAdvancedNetworkService(prisma)
+    const requestHost = hostFromHeader(req?.headers['x-forwarded-host'] ?? req?.headers.host)
+    const svc = new DepartmentAdvancedNetworkService(prisma, requestHost)
     return await svc.addPortForward(departmentId, input)
   }
 
@@ -796,10 +898,72 @@ export class DepartmentResolver {
   @Can('department:edit')
   async removeDepartmentPortForward (
     @Arg('id') id: string,
-    @Ctx() { prisma }: InfinibayContext
+    @Ctx() { prisma, req }: InfinibayContext
   ): Promise<DepartmentNetworkConfigType> {
-    const svc = new DepartmentAdvancedNetworkService(prisma)
+    const requestHost = hostFromHeader(req?.headers['x-forwarded-host'] ?? req?.headers.host)
+    const svc = new DepartmentAdvancedNetworkService(prisma, requestHost)
     return await svc.removePortForward(id)
+  }
+
+  @Mutation(() => DepartmentNetworkConfigType)
+  @Can('department:edit', { id: (a) => a.departmentId })
+  async addDepartmentNetworkFilter (
+    @Arg('departmentId') departmentId: string,
+    @Arg('input') input: AddDepartmentNetworkFilterInput,
+    @Ctx() { prisma, req }: InfinibayContext
+  ): Promise<DepartmentNetworkConfigType> {
+    const requestHost = hostFromHeader(req?.headers['x-forwarded-host'] ?? req?.headers.host)
+    const svc = new DepartmentAdvancedNetworkService(prisma, requestHost)
+    return await svc.addNetworkFilter(departmentId, input)
+  }
+
+  @Mutation(() => BulkImportNetworkFiltersResultType)
+  @Can('department:edit', { id: (a) => a.departmentId })
+  async bulkImportDepartmentNetworkFilters (
+    @Arg('departmentId') departmentId: string,
+    @Arg('input') input: BulkImportDepartmentNetworkFiltersInput,
+    @Ctx() { prisma, req }: InfinibayContext
+  ): Promise<BulkImportNetworkFiltersResultType> {
+    const requestHost = hostFromHeader(req?.headers['x-forwarded-host'] ?? req?.headers.host)
+    const svc = new DepartmentAdvancedNetworkService(prisma, requestHost)
+    return await svc.bulkImportNetworkFilters(departmentId, input)
+  }
+
+  @Mutation(() => DepartmentNetworkConfigType)
+  @Can('department:edit', { id: (a) => a.departmentId })
+  async updateDepartmentNetworkFilter (
+    @Arg('departmentId') departmentId: string,
+    @Arg('id') id: string,
+    @Arg('input') input: UpdateDepartmentNetworkFilterInput,
+    @Ctx() { prisma, req }: InfinibayContext
+  ): Promise<DepartmentNetworkConfigType> {
+    const requestHost = hostFromHeader(req?.headers['x-forwarded-host'] ?? req?.headers.host)
+    const svc = new DepartmentAdvancedNetworkService(prisma, requestHost)
+    return await svc.updateNetworkFilter(departmentId, id, input)
+  }
+
+  @Mutation(() => DepartmentNetworkConfigType)
+  @Can('department:edit', { id: (a) => a.departmentId })
+  async removeDepartmentNetworkFilter (
+    @Arg('departmentId') departmentId: string,
+    @Arg('id') id: string,
+    @Ctx() { prisma, req }: InfinibayContext
+  ): Promise<DepartmentNetworkConfigType> {
+    const requestHost = hostFromHeader(req?.headers['x-forwarded-host'] ?? req?.headers.host)
+    const svc = new DepartmentAdvancedNetworkService(prisma, requestHost)
+    return await svc.removeNetworkFilter(departmentId, id)
+  }
+
+  @Mutation(() => DepartmentNetworkConfigType)
+  @Can('department:edit', { id: (a) => a.departmentId })
+  async clearDepartmentNetworkFilters (
+    @Arg('departmentId') departmentId: string,
+    @Arg('category', () => String, { nullable: true }) category: string | undefined,
+    @Ctx() { prisma, req }: InfinibayContext
+  ): Promise<DepartmentNetworkConfigType> {
+    const requestHost = hostFromHeader(req?.headers['x-forwarded-host'] ?? req?.headers.host)
+    const svc = new DepartmentAdvancedNetworkService(prisma, requestHost)
+    return await svc.clearNetworkFilters(departmentId, category)
   }
 
   // ===========================================================================

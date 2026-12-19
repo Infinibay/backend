@@ -25,7 +25,8 @@ const ADMIN_GRANTS: Array<{ permission: string, scope: Scope }> = [
   ...RESOURCE_KEYS.filter((k) => !ADMIN_GOVERNANCE_EXCLUDE.has(k)).map((k) => ({ permission: `${k}:manage`, scope: 'ANY' as Scope })),
   // governance is read-only for ADMIN; mutating roles/overrides is SUPER_ADMIN-only
   { permission: 'role:view', scope: 'ANY' },
-  { permission: 'audit:view', scope: 'ANY' }
+  { permission: 'audit:view', scope: 'ANY' },
+  { permission: 'audit:export', scope: 'ANY' }
 ]
 
 const USER_GRANTS: Array<{ permission: string, scope: Scope }> = [

@@ -5,6 +5,7 @@ import { UserInputError } from '@utils/errors'
 import { getEventManager } from '@services/EventManager'
 import { InfinibayContext } from '@utils/context'
 import { Can } from '@main/permissions'
+import { AUDIT_ACTIONS } from '@main/audit'
 
 import { FirewallOrchestrationService } from '@services/firewall/FirewallOrchestrationService'
 import { FirewallRuleService } from '@services/firewall/FirewallRuleService'
@@ -334,6 +335,17 @@ export class FirewallResolver {
       debug.error(`Failed to emit firewall event: ${err}`)
     }
 
+    await ctx.audit?.record({
+      action: AUDIT_ACTIONS.FIREWALL_RULE_CREATED,
+      resourceType: 'firewall_rule',
+      resourceId: rule.id,
+      resourceName: rule.name,
+      departmentId,
+      departmentName: department.name,
+      summary: `Created firewall rule "${rule.name}" for department "${department.name}"`,
+      metadata: { action: rule.action, direction: rule.direction, protocol: rule.protocol, priority: rule.priority }
+    }).catch(() => {})
+
     // Apply rules to all VMs in the department
     try {
       await orchestrationService.applyDepartmentRules(departmentId)
@@ -437,6 +449,16 @@ export class FirewallResolver {
       debug.error(`Failed to emit firewall event: ${err}`)
     }
 
+    await ctx.audit?.record({
+      action: AUDIT_ACTIONS.FIREWALL_RULE_CREATED,
+      resourceType: 'firewall_rule',
+      resourceId: rule.id,
+      resourceName: rule.name,
+      departmentId: vm.departmentId ?? null,
+      summary: `Created firewall rule "${rule.name}" for VM "${vm.name}"`,
+      metadata: { vmId, vmName: vm.name, action: rule.action, direction: rule.direction, protocol: rule.protocol, priority: rule.priority }
+    }).catch(() => {})
+
     // Apply rules to the VM
     try {
       await orchestrationService.applyVMRules(vmId)
@@ -503,6 +525,31 @@ export class FirewallResolver {
       debug.error(`Failed to emit firewall event: ${err}`)
     }
 
+    await ctx.audit?.record({
+      action: AUDIT_ACTIONS.FIREWALL_RULE_UPDATED,
+      resourceType: 'firewall_rule',
+      resourceId: rule.id,
+      resourceName: rule.name,
+      departmentId: existingRule.ruleSet.entityType === RuleSetType.DEPARTMENT ? existingRule.ruleSet.entityId : null,
+      summary: `Updated firewall rule "${rule.name}"`,
+      changes: {
+        before: {
+          name: existingRule.name,
+          action: existingRule.action,
+          direction: existingRule.direction,
+          priority: existingRule.priority,
+          protocol: existingRule.protocol
+        },
+        after: {
+          name: rule.name,
+          action: rule.action,
+          direction: rule.direction,
+          priority: rule.priority,
+          protocol: rule.protocol
+        }
+      }
+    }).catch(() => {})
+
     // Re-apply rules to affected entities
     try {
       if (existingRule.ruleSet.entityType === RuleSetType.DEPARTMENT) {
@@ -553,6 +600,15 @@ export class FirewallResolver {
     } catch (err) {
       debug.error(`Failed to emit firewall event: ${err}`)
     }
+
+    await ctx.audit?.record({
+      action: AUDIT_ACTIONS.FIREWALL_RULE_DELETED,
+      resourceType: 'firewall_rule',
+      resourceId: existingRule.id,
+      resourceName: existingRule.name,
+      departmentId: existingRule.ruleSet.entityType === RuleSetType.DEPARTMENT ? existingRule.ruleSet.entityId : null,
+      summary: `Deleted firewall rule "${existingRule.name}"`
+    }).catch(() => {})
 
     // Re-apply rules to affected entities
     try {

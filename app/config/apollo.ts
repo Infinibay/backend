@@ -22,6 +22,7 @@ import { authChecker } from '@main/utils/authChecker'
 import resolvers from '@main/graphql/resolvers'
 import { pubsub } from '@main/utils/pubsub'
 import { sanitizeErrorForUser } from '@main/utils/sanitizeError'
+import { createAuditPlugin } from '@main/audit'
 
 export interface ApolloServerBundle {
   server: ApolloServer
@@ -149,7 +150,7 @@ export const createApolloServer = async (): Promise<ApolloServerBundle> => {
     // Depth limit (static, variable-independent) bounds nested resolver fan-out;
     // the complexity ceiling runs per-request in complexityPlugin below.
     validationRules: [createDepthLimitRule(GRAPHQL_MAX_DEPTH)],
-    plugins: [complexityPlugin],
+    plugins: [complexityPlugin, createAuditPlugin()],
     formatError: (error: any): GraphQLError => {
       logger.error(error)
 

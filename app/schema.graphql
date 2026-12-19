@@ -14,6 +14,14 @@ type ActivityEvent {
   title: String!
 }
 
+input AddDepartmentNetworkFilterInput {
+  action: String! = "BLOCK"
+  category: String
+  note: String
+  redirectTo: String
+  target: String! = ""
+}
+
 input AddDepartmentPortForwardInput {
   hostPort: Int! = 0
   label: String
@@ -122,6 +130,92 @@ input AssignUserRoleInput {
   userId: ID! = ""
 }
 
+enum AuditActorType {
+  AGENT
+  API_KEY
+  SYSTEM
+  USER
+}
+
+type AuditCursor {
+  id: ID!
+  timestamp: DateTimeISO!
+}
+
+input AuditCursorInput {
+  id: ID!
+  timestamp: DateTimeISO!
+}
+
+type AuditEventConnection {
+  hasMore: Boolean!
+  items: [AuditEventType!]!
+  nextCursor: AuditCursor
+
+  """Exact matching event count."""
+  totalCount: Int
+}
+
+input AuditEventFilterInput {
+  action: String
+  actions: [String!]
+  actorEmail: String
+  actorId: String
+  categories: [String!]
+  category: String
+  departmentId: String
+  from: DateTimeISO
+  requestId: String
+  resourceId: String
+  resourceType: String
+  search: String
+  severity: AuditSeverity
+  status: AuditStatus
+  statuses: [AuditStatus!]
+  to: DateTimeISO
+}
+
+type AuditEventType {
+  action: String!
+  actorEmail: String
+  actorId: String
+  actorName: String
+  actorRole: String
+  actorType: AuditActorType!
+  category: String!
+  changes: JSONObject
+  departmentId: String
+  departmentName: String
+  errorMessage: String
+  eventHash: String
+  id: ID!
+  ipAddress: String
+  metadata: JSONObject
+  prevHash: String
+  requestId: String
+  resourceId: String
+  resourceName: String
+  resourceType: String
+  seq: String!
+  severity: AuditSeverity!
+  status: AuditStatus!
+  summary: String!
+  timestamp: DateTimeISO!
+  userAgent: String
+}
+
+enum AuditSeverity {
+  ERROR
+  INFO
+  WARNING
+}
+
+enum AuditStatus {
+  DENIED
+  FAILURE
+  SUCCESS
+}
+
 type BackgroundHealthServiceStatus {
   activeQueues: Int!
   cronActive: Boolean!
@@ -225,6 +319,25 @@ enum BackupType {
   SNAPSHOT
 }
 
+input BlueprintDensityInput {
+  cores: Int! = 4
+  goldenImageId: ID
+  gpuEnabled: Boolean = false
+  gpuMode: String
+  gpuVramMinMb: Int
+  ram: Int! = 8
+  storage: Int! = 50
+}
+
+type BlueprintGoldenImageSummary {
+  id: ID!
+  name: String!
+  sealedAt: DateTimeISO
+  sizeBytes: Float!
+  status: String!
+  version: Int!
+}
+
 type BrNetfilterDiagnosticsType {
   callArptables: Int!
   callIp6tables: Int!
@@ -245,6 +358,20 @@ type BridgeDiagnosticsType {
 input BridgeNameInput {
   bridgeName: String! = ""
   networkName: String! = ""
+}
+
+input BulkImportDepartmentNetworkFiltersInput {
+  action: String = "BLOCK"
+  category: String
+  rawList: String! = ""
+  redirectTo: String
+}
+
+type BulkImportNetworkFiltersResultType {
+  added: Int!
+  config: DepartmentNetworkConfigType!
+  duplicates: Int!
+  skipped: Int!
 }
 
 input CaptureGoldenImageFromMachineInput {
@@ -525,6 +652,7 @@ type DepartmentActivityItemType {
 }
 
 type DepartmentDhcpLeaseType {
+  dnsHostname: String
   expiresAt: Timestamp
   hostname: String
   id: String!
@@ -554,6 +682,7 @@ type DepartmentNetworkConfigType {
   dhcpLeases: [DepartmentDhcpLeaseType!]!
   gatewayIP: String
   ipSubnet: String
+  networkFilters: [DepartmentNetworkFilterType!]!
   portForwards: [DepartmentPortForwardType!]!
   privateDnsDomain: String!
   privateDnsEnabled: Boolean!
@@ -577,6 +706,20 @@ type DepartmentNetworkDiagnosticsType {
   nat: NatDiagnosticsType!
   recommendations: [String!]!
   timestamp: Timestamp!
+}
+
+type DepartmentNetworkFilterType {
+  action: String!
+  category: String
+  createdAt: Timestamp!
+  departmentId: ID!
+  enabled: Boolean!
+  id: ID!
+  note: String
+  redirectTo: String
+  target: String!
+  targetType: String!
+  updatedAt: Timestamp!
 }
 
 type DepartmentOverviewType {
@@ -1328,6 +1471,7 @@ type Machine {
   department: DepartmentType
   departmentId: String
   diskSizeGB: Int
+  dnsHostname: String
 
   """
   Non-null while a golden image is being built from this desktop; the desktop is frozen (no console/power/actions) until it clears.
@@ -1418,16 +1562,59 @@ input MachineTemplateInputType {
   """The ID of the category for the machine template"""
   categoryId: ID = null
 
+  """Use Copy-on-Write linked clones when backed by a golden image."""
+  copyOnWrite: Boolean
+
   """The number of cores for the machine"""
   cores: Int! = 0
 
   """A brief description of the machine template"""
   description: String! = ""
 
+  """Preferred display stream codec: 'h264' | 'h265' | 'av1'."""
+  displayCodec: String
+
+  """Target frame rate (30, 60, 120)."""
+  displayFps: Int
+
+  """
+  Maximum virtual display resolution (e.g. '1920x1080', '2560x1440', '3840x2160').
+  """
+  displayMaxRes: String
+
+  """Maximum supported virtual monitors (1–4)."""
+  displayMonitors: Int
+
   """
   Enable full-disk encryption (BitLocker on Windows, LUKS on Linux — LUKS is not yet wired).
   """
   encryptDisk: Boolean
+
+  """Optional sealed golden image linked to this blueprint."""
+  goldenImageId: ID
+
+  """
+  Enable hardware GPU acceleration (InfiniGPU shared or VFIO passthrough).
+  """
+  gpuEnabled: Boolean
+
+  """Hardware video encoder: 'auto' | 'nvenc' | 'vaapi' | 'software'."""
+  gpuEncoder: String
+
+  """GPU mode: 'none' | 'shared' | 'vfio'."""
+  gpuMode: String
+
+  """GPU scheduling policy: 'time-sliced' | 'exclusive'."""
+  gpuScheduling: String
+
+  """Preferred GPU vendor: 'auto' | 'nvidia' | 'amd' | 'intel'."""
+  gpuVendor: String
+
+  """Maximum elastic VRAM burst in MB (512–65536)."""
+  gpuVramMaxMb: Int
+
+  """Guaranteed minimum VRAM slice in MB (512–65536)."""
+  gpuVramMinMb: Int
 
   """The name of the machine template"""
   name: String! = ""
@@ -1446,8 +1633,14 @@ input MachineTemplateInputType {
   """FIRST_BOOT scripts run on every VM from this blueprint."""
   scripts: [TemplateScriptInput!]
 
+  """Blueprint lifecycle status: 'draft' | 'active' | 'archived'."""
+  status: String
+
   """The storage space (in GB) for the machine"""
   storage: Int! = 0
+
+  """Use thin-provisioned qcow2 storage allocation."""
+  thinProvisioned: Boolean
 
   """Desktop wallpaper path/URL applied on first boot."""
   wallpaperUrl: String
@@ -1478,17 +1671,34 @@ type MachineTemplateScriptLink {
 type MachineTemplateType {
   applications: [MachineTemplateApplicationLink!]
   categoryId: ID
+  copyOnWrite: Boolean
   cores: Int!
   createdAt: DateTimeISO!
   description: String
+  displayCodec: String
+  displayFps: Int
+  displayMaxRes: String
+  displayMonitors: Int
   encryptDisk: Boolean
+  estimatedBootSec: Int
+  goldenImage: BlueprintGoldenImageSummary
+  goldenImageId: ID
+  gpuEnabled: Boolean
+  gpuEncoder: String
+  gpuMode: String
+  gpuScheduling: String
+  gpuVendor: String
+  gpuVramMaxMb: Int
+  gpuVramMinMb: Int
   id: ID!
   name: String
   osType: String
   powerPlan: String
   ram: Int!
   scripts: [MachineTemplateScriptLink!]
+  status: String
   storage: Int!
+  thinProvisioned: Boolean
   totalMachines: Int
   wallpaperUrl: String
 }
@@ -1595,12 +1805,14 @@ type MountDepartmentSharedStorageResultType {
 }
 
 type Mutation {
+  addDepartmentNetworkFilter(departmentId: String!, input: AddDepartmentNetworkFilterInput!): DepartmentNetworkConfigType!
   addDepartmentPortForward(departmentId: String!, input: AddDepartmentPortForwardInput!): DepartmentNetworkConfigType!
   addDepartmentVpnPeer(departmentId: String!, name: String!): AddDepartmentVpnPeerResultType!
   approveNode(id: ID!, pairingCode: String): Boolean!
   assignScriptToDepartment(departmentId: ID!, scriptId: ID!): Boolean!
   assignUserRole(input: AssignUserRoleInput!): Boolean!
   bulkDepartmentVmAction(action: String!, departmentId: String!, machineIds: [String!]!): DepartmentActionResultType!
+  bulkImportDepartmentNetworkFilters(departmentId: String!, input: BulkImportDepartmentNetworkFiltersInput!): BulkImportNetworkFiltersResultType!
 
   """Calculate ISO checksum"""
   calculateISOChecksum(isoId: String!): String!
@@ -1618,6 +1830,7 @@ type Mutation {
   """Seal an existing VM into a new golden image (long-running)."""
   captureGoldenImageFromMachine(input: CaptureGoldenImageFromMachineInput!): GoldenImageResult!
   cleanupInfinibayFirewall: CleanupResultType!
+  clearDepartmentNetworkFilters(category: String, departmentId: String!): DepartmentNetworkConfigType!
   clearUserPermissionOverride(permission: String!, userId: String!): Boolean!
   completeSetup: SetupStatusType!
 
@@ -1729,6 +1942,7 @@ type Mutation {
   registerISO(filename: String!, os: String!, path: String!, size: Float!): ISO!
   rejectNode(id: ID!, stopRunningVms: Boolean): Boolean!
   removeDepartmentMember(departmentId: String!, userId: String!): Boolean!
+  removeDepartmentNetworkFilter(departmentId: String!, id: String!): DepartmentNetworkConfigType!
   removeDepartmentPortForward(id: String!): DepartmentNetworkConfigType!
   removeDepartmentVpnPeer(peerId: String!): Boolean!
 
@@ -1816,6 +2030,7 @@ type Mutation {
   updateDepartmentFirewallPolicy(departmentId: String!, input: UpdateDepartmentFirewallPolicyInput!): DepartmentType!
   updateDepartmentName(input: UpdateDepartmentNameInput!): DepartmentType!
   updateDepartmentNetwork(input: UpdateDepartmentNetworkInput!): DepartmentType!
+  updateDepartmentNetworkFilter(departmentId: String!, id: String!, input: UpdateDepartmentNetworkFilterInput!): DepartmentNetworkConfigType!
   updateDepartmentNetworkPolicies(departmentId: String!, input: UpdateDepartmentNetworkPoliciesInput!): DepartmentNetworkConfigType!
   updateDepartmentSettings(input: UpdateDepartmentSettingsInput!): DepartmentType!
   updateDepartmentSharedStorage(departmentId: String!, input: UpdateDepartmentSharedStorageInput!): DepartmentSharedStorageType!
@@ -1895,6 +2110,26 @@ input NetworkIpInput {
   address: String! = ""
   netmask: String! = ""
   networkName: String! = ""
+}
+
+type NodeDensityEstimate {
+  allocatedCores: Int!
+  allocatedRamGb: Int!
+  allocatedVramMb: Int!
+  bottleneck: String!
+  cpuUsagePct: Int!
+  estimatedBootSec: Int!
+  gpuCount: Int!
+  gpuSummary: String!
+  maxVmsFit: Int!
+  nodeId: ID!
+  nodeName: String!
+  nodeStatus: String!
+  ramUsagePct: Int!
+  totalCores: Int!
+  totalRamGb: Int!
+  totalVramMb: Int!
+  vramUsagePct: Int!
 }
 
 type NodeInventorySummary {
@@ -2189,6 +2424,17 @@ type Query {
   application(id: String!): ApplicationType
   applications: [ApplicationType!]!
 
+  """Canonical list of audit actions available for UI filter pickers."""
+  auditActionCatalog: [String!]!
+
+  """Full details of a single audit event (enforces RBAC scope)."""
+  auditEvent(id: ID!): AuditEventType
+
+  """
+  Cursor-paginated audit events with server-side filters and RBAC scoping.
+  """
+  auditEvents(cursor: AuditCursorInput, filter: AuditEventFilterInput, limit: Int = 50): AuditEventConnection!
+
   """OS ids that can be auto-downloaded (Linux net/desktop images)"""
   autoDownloadableOSes: [String!]!
 
@@ -2243,6 +2489,7 @@ type Query {
   departmentSharedStorage(departmentId: String!): DepartmentSharedStorageType!
   departments: [DepartmentType!]!
   dueMaintenanceTasks: [MaintenanceTask!]!
+  estimateBlueprintDensity(input: BlueprintDensityInput!): [NodeDensityEstimate!]!
   featureFlags: [FeatureFlagType!]!
   findDepartmentByName(name: String!): DepartmentType
 
@@ -2348,7 +2595,7 @@ type Query {
   policyAuditLog(input: PolicyAuditQueryInput): [PolicyAuditEntryType!]!
   pool(id: ID!): Pool
   pools: [Pool!]!
-  recentActivityEvents(limit: Int, resource: String): [ActivityEvent!]!
+  recentActivityEvents(limit: Int, resource: String): [ActivityEvent!]! @deprecated(reason: "Use auditEvents query instead.")
 
   """Fetch a single resolution. Poll this query to track progress."""
   recommendationResolution(id: ID!): RecommendationResolutionType
@@ -2893,6 +3140,10 @@ type SocketConnectionStats {
 }
 
 type Subscription {
+  """
+  Live stream of newly persisted audit events filtered by subscriber RBAC scope.
+  """
+  auditEventCreated(filter: AuditEventFilterInput): AuditEventType!
   systemMetricsUpdated(machineId: String): SystemMetrics!
 }
 
@@ -2950,6 +3201,7 @@ type SystemReadiness {
 type SystemResourceCPU {
   available: Float!
   total: Float!
+  usagePercent: Float
 }
 
 type SystemResourceDisk {
@@ -2994,6 +3246,14 @@ input UpdateDepartmentFirewallPolicyInput {
 input UpdateDepartmentNameInput {
   id: ID! = ""
   name: String! = ""
+}
+
+input UpdateDepartmentNetworkFilterInput {
+  action: String
+  category: String
+  enabled: Boolean
+  note: String
+  redirectTo: String
 }
 
 input UpdateDepartmentNetworkInput {

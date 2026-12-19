@@ -22,6 +22,7 @@
     "seed": "ts-node -r tsconfig-paths/register prisma/seed.ts",
     "preflight": "ts-node -r tsconfig-paths/register scripts/production-preflight.ts",
     "preflight:strict": "ts-node -r tsconfig-paths/register scripts/production-preflight.ts --strict",
+    "audit:verify": "ts-node -r tsconfig-paths/register scripts/verify-audit-chain.ts",
     "bootstrap:super-admin": "ts-node -r tsconfig-paths/register scripts/bootstrap-super-admin.ts",
     "setup": "ts-node -r tsconfig-paths/register scripts/install.ts",
     "cleanup:temp-isos": "ts-node -r tsconfig-paths/register scripts/cleanup-temp-isos.ts",

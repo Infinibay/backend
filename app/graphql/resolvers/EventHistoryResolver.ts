@@ -64,8 +64,8 @@ export class EventHistoryResolver {
    * backup, install, and system event tables so `/events` retains history across
    * page reloads.
    */
-  @Query(() => [ActivityEvent])
-  @Can('audit:view')
+  @Query(() => [ActivityEvent], { deprecationReason: 'Use auditEvents query instead.' })
+  @Can('audit:view', { minScope: 'ANY' })
   async recentActivityEvents (
     @Ctx() { prisma }: InfinibayContext,
     @Arg('limit', () => Int, { nullable: true }) limit?: number,

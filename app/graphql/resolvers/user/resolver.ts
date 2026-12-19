@@ -15,6 +15,7 @@ import { PaginationInputType, MAX_TAKE } from '@utils/pagination'
 import { InfinibayContext } from '@utils/context'
 import { getEventManager } from '../../../services/EventManager'
 import { Can, PermissionService, presetGrants, Scope } from '@main/permissions'
+import { AUDIT_ACTIONS } from '@main/audit'
 import { IdentityProviderService } from '../../../services/identity/IdentityProviderService'
 import {
   clearAuthCookies,
@@ -219,6 +220,18 @@ export class UserResolver implements UserResolverInterface {
     const ip = context.req?.ip || context.req?.socket?.remoteAddress || 'unknown'
     const key = `${email}|${ip}`
     if (!checkLoginAllowed(key).allowed) {
+      await context.audit?.record({
+        action: AUDIT_ACTIONS.AUTH_LOGIN_FAILED,
+        status: 'FAILURE',
+        mode: 'sync',
+        actorType: 'USER',
+        actorEmail: email,
+        resourceType: 'user',
+        resourceName: email,
+        summary: `Blocked login attempt for ${email} (account locked)`,
+        errorMessage: 'Too many login attempts, try again later',
+        metadata: { reason: 'account_locked' }
+      }).catch(() => {})
       throw new AuthenticationError('Too many login attempts, try again later')
     }
 
@@ -228,6 +241,16 @@ export class UserResolver implements UserResolverInterface {
       // wrong password by timing (user-enumeration fix). Keep the message identical.
       await bcrypt.compare(password, DUMMY_PASSWORD_HASH)
       recordLoginFailure(key)
+      await context.audit?.record({
+        action: AUDIT_ACTIONS.AUTH_LOGIN_FAILED,
+        status: 'FAILURE',
+        actorType: 'USER',
+        actorEmail: email,
+        resourceType: 'user',
+        resourceName: email,
+        summary: `Failed login attempt for ${email}`,
+        errorMessage: 'Invalid credentials'
+      }).catch(() => {})
       throw new AuthenticationError('Invalid credentials')
     }
 
@@ -253,6 +276,18 @@ export class UserResolver implements UserResolverInterface {
 
     if (!passwordMatch) {
       recordLoginFailure(key)
+      await context.audit?.record({
+        action: AUDIT_ACTIONS.AUTH_LOGIN_FAILED,
+        status: 'FAILURE',
+        actorType: 'USER',
+        actorId: user.id,
+        actorEmail: email,
+        resourceType: 'user',
+        resourceId: user.id,
+        resourceName: user.email,
+        summary: `Failed login attempt for ${email}`,
+        errorMessage: 'Invalid credentials'
+      }).catch(() => {})
       throw new AuthenticationError('Invalid credentials')
     }
 
@@ -276,6 +311,19 @@ export class UserResolver implements UserResolverInterface {
       },
       context.req
     )
+
+    await context.audit?.record({
+      action: AUDIT_ACTIONS.AUTH_LOGIN,
+      actorType: 'USER',
+      actorId: user.id,
+      actorEmail: user.email,
+      actorName: `${user.firstName} ${user.lastName}`.trim() || user.email,
+      actorRole: user.role,
+      resourceType: 'user',
+      resourceId: user.id,
+      resourceName: user.email,
+      summary: `User ${user.email} logged in`
+    }).catch(() => {})
 
     return {
       user: toUserType(user),
@@ -331,6 +379,19 @@ export class UserResolver implements UserResolverInterface {
       context.req
     )
 
+    await context.audit?.record({
+      action: AUDIT_ACTIONS.AUTH_TOKEN_REFRESH,
+      actorType: 'USER',
+      actorId: user.id,
+      actorEmail: user.email,
+      actorName: `${user.firstName} ${user.lastName}`.trim() || user.email,
+      actorRole: user.role,
+      resourceType: 'user',
+      resourceId: user.id,
+      resourceName: user.email,
+      summary: `Refreshed access token for ${user.email}`
+    }).catch(() => {})
+
     return {
       token,
       refreshToken: rotated.token,
@@ -358,6 +419,14 @@ export class UserResolver implements UserResolverInterface {
     })
     await revokeAllForUser(prisma, context.user.id)
     clearAuthCookies(context.res, context.req)
+
+    await context.audit?.record({
+      action: AUDIT_ACTIONS.AUTH_LOGOUT,
+      resourceType: 'user',
+      resourceId: context.user.id,
+      resourceName: context.user.email,
+      summary: `User ${context.user.email} logged out`
+    }).catch(() => {})
 
     return true
   }
@@ -430,6 +499,15 @@ export class UserResolver implements UserResolverInterface {
       logger.error('Failed to trigger real-time event:', eventError)
       // Don't fail the main operation if event triggering fails
     }
+
+    await context.audit?.record({
+      action: AUDIT_ACTIONS.USER_CREATED,
+      resourceType: 'user',
+      resourceId: user.id,
+      resourceName: user.email,
+      summary: `Created user ${user.email} (${user.role})`,
+      metadata: { email: user.email, firstName: user.firstName, lastName: user.lastName, role: user.role }
+    }).catch(() => {})
 
     return toUserType(user)
   }
@@ -579,6 +657,29 @@ export class UserResolver implements UserResolverInterface {
       // Don't fail the main operation if event triggering fails
     }
 
+    await context.audit?.record({
+      action: AUDIT_ACTIONS.USER_UPDATED,
+      resourceType: 'user',
+      resourceId: updatedUser.id,
+      resourceName: updatedUser.email,
+      summary: `Updated user ${updatedUser.email}`,
+      changes: {
+        before: {
+          email: user.email,
+          firstName: user.firstName,
+          lastName: user.lastName,
+          role: user.role
+        },
+        after: {
+          email: updatedUser.email,
+          firstName: updatedUser.firstName,
+          lastName: updatedUser.lastName,
+          role: updatedUser.role
+        }
+      },
+      metadata: input.password ? { passwordChanged: true } : undefined
+    }).catch(() => {})
+
     return toUserType(updatedUser)
   }
 
@@ -653,6 +754,15 @@ export class UserResolver implements UserResolverInterface {
       logger.error('Failed to trigger real-time event:', eventError)
       // Don't fail the main operation if event triggering fails
     }
+
+    await context.audit?.record({
+      action: AUDIT_ACTIONS.USER_DELETED,
+      resourceType: 'user',
+      resourceId: id,
+      resourceName: user.email,
+      summary: `Deleted user ${user.email}`,
+      metadata: { email: user.email, role: user.role }
+    }).catch(() => {})
 
     return true
   }

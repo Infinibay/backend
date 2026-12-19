@@ -107,6 +107,9 @@ export class SystemResourceCPU {
 
   @Field(() => Float)
     available!: number
+
+  @Field(() => Float, { nullable: true })
+    usagePercent?: number | null
 }
 
 @ObjectType()

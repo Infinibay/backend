@@ -8,7 +8,15 @@ import {
 } from 'type-graphql'
 import { InfinibayContext } from '@utils/context'
 import { UserInputError } from '@utils/errors'
-import { MachineTemplateType, MachineTemplateOrderBy, MachineTemplateInputType } from './type'
+import {
+  MachineTemplateType,
+  MachineTemplateOrderBy,
+  MachineTemplateInputType,
+  BlueprintDensityInput,
+  NodeDensityEstimate,
+  BlueprintGoldenImageSummary
+} from './type'
+import { BlueprintCapacityService } from '@services/BlueprintCapacityService'
 import { PaginationInputType } from '@utils/pagination'
 import { Can } from '@main/permissions'
 
@@ -37,7 +45,36 @@ const DEFAULT_PAGE_SIZE = 10
 // FIRST_BOOT script inputs), so they are validated at the trust boundary.
 const VALID_OS_TYPES = ['windows10', 'windows11', 'ubuntu', 'fedora']
 const VALID_POWER_PLANS = ['balanced', 'high-performance', 'power-saver']
+const VALID_GPU_MODES = ['none', 'shared', 'vfio']
+const VALID_GPU_VENDORS = ['auto', 'nvidia', 'amd', 'intel']
+const VALID_GPU_SCHEDULING = ['time-sliced', 'exclusive']
+const VALID_GPU_ENCODERS = ['auto', 'nvenc', 'vaapi', 'software']
+const VALID_DISPLAY_RES = ['1280x720', '1920x1080', '2560x1440', '3840x2160']
+const VALID_DISPLAY_FPS = [30, 60, 120]
+const VALID_DISPLAY_CODECS = ['h264', 'h265', 'av1']
+const VALID_STATUSES = ['draft', 'active', 'archived']
+const MIN_VRAM_MB = 512
+const MAX_VRAM_MB = 65536
 const MAX_WALLPAPER_URL_LENGTH = 1024
+
+function mapGoldenImageSummary (gi: {
+  id: string
+  name: string
+  status: string
+  version: number
+  sizeBytes: bigint
+  sealedAt: Date | null
+} | null | undefined): BlueprintGoldenImageSummary | null {
+  if (!gi) return null
+  return {
+    id: gi.id,
+    name: gi.name,
+    status: gi.status,
+    version: gi.version,
+    sizeBytes: Number(gi.sizeBytes),
+    sealedAt: gi.sealedAt
+  }
+}
 
 @Resolver(() => MachineTemplateType)
 export class MachineTemplateResolver implements MachineTemplateResolverInterface {
@@ -59,6 +96,7 @@ export class MachineTemplateResolver implements MachineTemplateResolverInterface
       where: { id },
       include: {
         category: true,
+        goldenImage: true,
         applications: { include: { application: true } },
         scripts: { include: { script: true }, orderBy: { order: 'asc' } }
       }
@@ -70,6 +108,7 @@ export class MachineTemplateResolver implements MachineTemplateResolverInterface
     if (!machineTemplate) return null
     const response : MachineTemplateType = {
       ...machineTemplate,
+      goldenImage: mapGoldenImageSummary(machineTemplate.goldenImage),
       totalMachines,
       applications: machineTemplate.applications.map((link) => ({
         applicationId: link.applicationId,
@@ -112,6 +151,7 @@ export class MachineTemplateResolver implements MachineTemplateResolverInterface
       take,
       include: {
         category: true,
+        goldenImage: true,
         applications: { include: { application: true } },
         scripts: { include: { script: true }, orderBy: { order: 'asc' } }
       }
@@ -125,6 +165,7 @@ export class MachineTemplateResolver implements MachineTemplateResolverInterface
         })
         return {
           ...template,
+          goldenImage: mapGoldenImageSummary(template.goldenImage),
           totalMachines,
           applications: template.applications.map((link) => ({
             applicationId: link.applicationId,
@@ -142,6 +183,30 @@ export class MachineTemplateResolver implements MachineTemplateResolverInterface
     )
 
     return templatesWithCount
+  }
+
+  /**
+   * Estimates how many VMs matching a blueprint's compute + GPU profile fit on
+   * each cluster host, along with projected CPU/RAM/VRAM utilization and boot time.
+   */
+  @Query(() => [NodeDensityEstimate])
+  @Can('machineTemplate:view')
+  async estimateBlueprintDensity (
+    @Arg('input', { nullable: false }) input: BlueprintDensityInput,
+    @Ctx() ctx: InfinibayContext
+  ): Promise<NodeDensityEstimate[]> {
+    this.checkConstraintValidity(input.cores, MIN_CORES, MAX_CORES, 'Cores must be between 1 and 64')
+    this.checkConstraintValidity(input.ram, MIN_RAM, MAX_RAM, 'RAM must be between 1 and 512')
+    this.checkConstraintValidity(input.storage, MIN_STORAGE, MAX_STORAGE, 'Storage must be between 1 and 1024')
+    if (input.gpuMode != null && !VALID_GPU_MODES.includes(input.gpuMode)) {
+      throw new UserInputError('Invalid gpuMode')
+    }
+    if (input.gpuVramMinMb != null && (input.gpuVramMinMb < MIN_VRAM_MB || input.gpuVramMinMb > MAX_VRAM_MB)) {
+      throw new UserInputError('gpuVramMinMb must be between 512 and 65536')
+    }
+
+    const service = new BlueprintCapacityService(ctx.prisma)
+    return await service.estimateDensity(input)
   }
 
   private resolveOrder (orderBy: MachineTemplateOrderBy | undefined) {
@@ -193,6 +258,9 @@ export class MachineTemplateResolver implements MachineTemplateResolverInterface
     this.checkTemplateInputValidity(input)
     await this.checkReferencesExist(prisma, input)
 
+    const gpuEnabled = Boolean(input.gpuEnabled)
+    const effectiveGpuMode = gpuEnabled ? (input.gpuMode ?? 'shared') : 'none'
+
     const createdMachineTemplate = await prisma.machineTemplate.create({
       data: {
         name: input.name,
@@ -202,9 +270,27 @@ export class MachineTemplateResolver implements MachineTemplateResolverInterface
         storage: input.storage,
         categoryId: input.categoryId,
         osType: input.osType ?? null,
+        goldenImageId: input.goldenImageId ?? null,
         wallpaperUrl: input.wallpaperUrl ?? null,
         powerPlan: input.powerPlan ?? null,
         encryptDisk: input.encryptDisk ?? false,
+        thinProvisioned: input.thinProvisioned ?? true,
+        copyOnWrite: input.copyOnWrite ?? true,
+        gpuEnabled,
+        gpuMode: effectiveGpuMode,
+        gpuVendor: input.gpuVendor ?? 'auto',
+        gpuVramMinMb: gpuEnabled && effectiveGpuMode === 'shared' ? (input.gpuVramMinMb ?? 4096) : null,
+        gpuVramMaxMb: gpuEnabled && effectiveGpuMode === 'shared'
+          ? (input.gpuVramMaxMb ?? input.gpuVramMinMb ?? 4096)
+          : null,
+        gpuScheduling: input.gpuScheduling ?? 'time-sliced',
+        gpuEncoder: input.gpuEncoder ?? 'auto',
+        displayMaxRes: input.displayMaxRes ?? '1920x1080',
+        displayFps: input.displayFps ?? 60,
+        displayMonitors: input.displayMonitors ?? 1,
+        displayCodec: input.displayCodec ?? 'h265',
+        status: input.status ?? 'active',
+        estimatedBootSec: input.goldenImageId ? 14 : 540,
         applications: input.applications && input.applications.length > 0
           ? {
             create: input.applications.map((a) => ({
@@ -223,10 +309,13 @@ export class MachineTemplateResolver implements MachineTemplateResolverInterface
           }
           : undefined
       },
-      include: { category: true }
+      include: { category: true, goldenImage: true }
     })
 
-    return createdMachineTemplate as MachineTemplateType
+    return {
+      ...createdMachineTemplate,
+      goldenImage: mapGoldenImageSummary(createdMachineTemplate.goldenImage)
+    } as MachineTemplateType
   }
 
   // Method for checking if machine template exists
@@ -266,6 +355,42 @@ export class MachineTemplateResolver implements MachineTemplateResolverInterface
         throw new UserInputError('Invalid wallpaperUrl')
       }
     }
+    if (input.gpuMode != null && !VALID_GPU_MODES.includes(input.gpuMode)) {
+      throw new UserInputError('Invalid gpuMode')
+    }
+    if (input.gpuVendor != null && !VALID_GPU_VENDORS.includes(input.gpuVendor)) {
+      throw new UserInputError('Invalid gpuVendor')
+    }
+    if (input.gpuScheduling != null && !VALID_GPU_SCHEDULING.includes(input.gpuScheduling)) {
+      throw new UserInputError('Invalid gpuScheduling')
+    }
+    if (input.gpuEncoder != null && !VALID_GPU_ENCODERS.includes(input.gpuEncoder)) {
+      throw new UserInputError('Invalid gpuEncoder')
+    }
+    if (input.displayMaxRes != null && !VALID_DISPLAY_RES.includes(input.displayMaxRes)) {
+      throw new UserInputError('Invalid displayMaxRes')
+    }
+    if (input.displayFps != null && !VALID_DISPLAY_FPS.includes(input.displayFps)) {
+      throw new UserInputError('Invalid displayFps')
+    }
+    if (input.displayMonitors != null && (input.displayMonitors < 1 || input.displayMonitors > 4)) {
+      throw new UserInputError('displayMonitors must be between 1 and 4')
+    }
+    if (input.displayCodec != null && !VALID_DISPLAY_CODECS.includes(input.displayCodec)) {
+      throw new UserInputError('Invalid displayCodec')
+    }
+    if (input.status != null && !VALID_STATUSES.includes(input.status)) {
+      throw new UserInputError('Invalid status')
+    }
+    if (input.gpuVramMinMb != null && (input.gpuVramMinMb < MIN_VRAM_MB || input.gpuVramMinMb > MAX_VRAM_MB)) {
+      throw new UserInputError('gpuVramMinMb must be between 512 and 65536')
+    }
+    if (input.gpuVramMaxMb != null && (input.gpuVramMaxMb < MIN_VRAM_MB || input.gpuVramMaxMb > MAX_VRAM_MB)) {
+      throw new UserInputError('gpuVramMaxMb must be between 512 and 65536')
+    }
+    if (input.gpuVramMinMb != null && input.gpuVramMaxMb != null && input.gpuVramMinMb > input.gpuVramMaxMb) {
+      throw new UserInputError('gpuVramMinMb cannot exceed gpuVramMaxMb')
+    }
   }
 
   private hasControlChar (value: string): boolean {
@@ -284,6 +409,13 @@ export class MachineTemplateResolver implements MachineTemplateResolverInterface
       const categoryCount = await prisma.machineTemplateCategory.count({ where: { id: input.categoryId } })
       if (!categoryCount) {
         throw new UserInputError('Category not found')
+      }
+    }
+
+    if (input.goldenImageId) {
+      const imageCount = await prisma.goldenImage.count({ where: { id: input.goldenImageId } })
+      if (!imageCount) {
+        throw new UserInputError('Golden image not found')
       }
     }
 
@@ -375,7 +507,7 @@ export class MachineTemplateResolver implements MachineTemplateResolverInterface
           })
         }
       }
-      return await tx.machineTemplate.update({
+      const updated = await tx.machineTemplate.update({
         where: { id },
         data: {
           name: input.name,
@@ -389,6 +521,12 @@ export class MachineTemplateResolver implements MachineTemplateResolverInterface
           // provides one we honour it so blueprints created before the column
           // existed can be back-filled through the edit form.
           ...(input.osType !== undefined ? { osType: input.osType ?? null } : {}),
+          ...(input.goldenImageId !== undefined
+            ? {
+              goldenImageId: input.goldenImageId ?? null,
+              estimatedBootSec: input.goldenImageId ? 14 : 540
+            }
+            : {}),
           wallpaperUrl: input.wallpaperUrl ?? null,
           powerPlan: input.powerPlan ?? null,
           // Previously omitted — toggling disk encryption on an existing
@@ -396,10 +534,29 @@ export class MachineTemplateResolver implements MachineTemplateResolverInterface
           // only when the caller actually sends it: an unconditional `?? false`
           // would silently disable encryption on any partial update that omits
           // the field.
-          ...(input.encryptDisk !== undefined ? { encryptDisk: input.encryptDisk } : {})
+          ...(input.encryptDisk !== undefined ? { encryptDisk: input.encryptDisk } : {}),
+          ...(input.thinProvisioned !== undefined ? { thinProvisioned: input.thinProvisioned } : {}),
+          ...(input.copyOnWrite !== undefined ? { copyOnWrite: input.copyOnWrite } : {}),
+          ...(input.gpuEnabled !== undefined ? { gpuEnabled: input.gpuEnabled } : {}),
+          ...(input.gpuMode !== undefined ? { gpuMode: input.gpuMode ?? 'none' } : {}),
+          ...(input.gpuVendor !== undefined ? { gpuVendor: input.gpuVendor ?? 'auto' } : {}),
+          ...(input.gpuVramMinMb !== undefined ? { gpuVramMinMb: input.gpuVramMinMb } : {}),
+          ...(input.gpuVramMaxMb !== undefined ? { gpuVramMaxMb: input.gpuVramMaxMb } : {}),
+          ...(input.gpuScheduling !== undefined ? { gpuScheduling: input.gpuScheduling ?? 'time-sliced' } : {}),
+          ...(input.gpuEncoder !== undefined ? { gpuEncoder: input.gpuEncoder ?? 'auto' } : {}),
+          ...(input.displayMaxRes !== undefined ? { displayMaxRes: input.displayMaxRes ?? '1920x1080' } : {}),
+          ...(input.displayFps !== undefined ? { displayFps: input.displayFps ?? 60 } : {}),
+          ...(input.displayMonitors !== undefined ? { displayMonitors: input.displayMonitors ?? 1 } : {}),
+          ...(input.displayCodec !== undefined ? { displayCodec: input.displayCodec ?? 'h265' } : {}),
+          ...(input.status !== undefined ? { status: input.status ?? 'active' } : {})
         },
-        include: { category: true }
+        include: { category: true, goldenImage: true }
       })
+
+      return {
+        ...updated,
+        goldenImage: mapGoldenImageSummary(updated.goldenImage)
+      } as MachineTemplateType
     })
   }
 

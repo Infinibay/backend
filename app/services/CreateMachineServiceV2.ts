@@ -142,9 +142,20 @@ export class CreateMachineServiceV2 {
         message: `Initializing VM creation for "${machine.name}" (os=${machine.os})`
       })
 
-      // Resolve effective GPU mode (default: 'vfio' if pciBus provided without explicit mode, else 'none')
+      // Fetch template up front so blueprint-level InfiniGPU profile
+      // (gpuEnabled / gpuMode / gpuVramMinMb / gpuVramMaxMb) propagates
+      // cleanly into GPU allocation when the caller didn't explicitly override it.
+      const template = await this.fetchMachineTemplate(machine)
+      const templateGpuMode =
+        template?.gpuEnabled && (template.gpuMode === 'shared' || template.gpuMode === 'vfio')
+          ? template.gpuMode
+          : undefined
+
+      // Resolve effective GPU mode (explicit override > blueprint GPU profile > pciBus > 'none')
       const requestedGpuMode: 'none' | 'vfio' | 'shared' =
-        gpuMode ?? (pciBus ? 'vfio' : 'none')
+        gpuMode ?? templateGpuMode ?? (pciBus ? 'vfio' : 'none')
+      const requestedVramMinMb = gpuVramMinMb ?? (template?.gpuEnabled ? template.gpuVramMinMb : null)
+      const requestedVramMaxMb = gpuVramMaxMb ?? (template?.gpuEnabled ? template.gpuVramMaxMb : null)
 
       let effectiveGpuMode: 'none' | 'vfio' | 'shared' = requestedGpuMode
       let allocatedRenderNode: string | null = null
@@ -156,8 +167,8 @@ export class CreateMachineServiceV2 {
       this.validatePreconditions(machine)
       currentPhase = 'gpu_allocation'
       if (requestedGpuMode === 'shared') {
-        const minVramMb = gpuVramMinMb ?? DEFAULT_VM_VRAM_MIN_MB
-        const maxVramMb = gpuVramMaxMb ?? Math.max(minVramMb, DEFAULT_VM_VRAM_MAX_MB)
+        const minVramMb = requestedVramMinMb ?? DEFAULT_VM_VRAM_MIN_MB
+        const maxVramMb = requestedVramMaxMb ?? Math.max(minVramMb, DEFAULT_VM_VRAM_MAX_MB)
         if (!Number.isInteger(minVramMb) || !Number.isInteger(maxVramMb) || minVramMb < 512 || minVramMb > maxVramMb) {
           throw new Error('Invalid GPU VRAM bounds: require integers with 512 <= gpuVramMinMb <= gpuVramMaxMb')
         }
@@ -201,8 +212,7 @@ export class CreateMachineServiceV2 {
         })
       }
 
-      // Fetch related data
-      const template = await this.fetchMachineTemplate(machine)
+      // Fetch remaining related data (template already fetched above for GPU profile)
       // Resolve the golden image this VM clones from. An explicit override
       // (pool provisioning passes the pool's golden image) wins over the
       // blueprint's own; otherwise fall back to the template's. This is the

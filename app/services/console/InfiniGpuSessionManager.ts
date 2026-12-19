@@ -10,6 +10,7 @@ export interface CreateInfiniGpuSessionInput {
 
 export interface InfiniGpuSessionRecord {
   sessionId: string
+  jti: string
   ticket: string
   machineId: string
   userId: string | null
@@ -23,6 +24,7 @@ export interface InfiniGpuSessionRecord {
 
 export interface VerifiedInfiniGpuSession {
   sessionId: string
+  jti: string
   machineId: string
   userId: string | null
   renderNode: string | null
@@ -31,7 +33,7 @@ export interface VerifiedInfiniGpuSession {
   fallbackSpiceAvailable: boolean
 }
 
-const DEFAULT_SESSION_TTL_MS = 5 * 60 * 1000 // 5 minutes
+const DEFAULT_SESSION_TTL_MS = 60 * 1000 // 60 seconds
 
 export class InfiniGpuSessionManager {
   private readonly secret: string
@@ -70,7 +72,7 @@ export class InfiniGpuSessionManager {
   }
 
   /**
-   * Mints an ephemeral HMAC-SHA256 signed session ticket (5-minute default TTL)
+   * Mints an ephemeral HMAC-SHA256 signed session ticket (60-second default TTL)
    * and registers it in the in-memory session registry.
    */
   createSession (input: CreateInfiniGpuSessionInput): InfiniGpuSessionRecord {
@@ -80,9 +82,11 @@ export class InfiniGpuSessionManager {
     const ttlMs = input.ttlMs && input.ttlMs > 0 ? input.ttlMs : DEFAULT_SESSION_TTL_MS
     const expiresAtMs = now + ttlMs
     const sessionId = crypto.randomBytes(16).toString('hex')
+    const jti = crypto.randomBytes(16).toString('hex')
 
     const payload = {
       sid: sessionId,
+      jti,
       mid: input.machineId,
       uid: input.userId ?? null,
       rn: input.renderNode ?? null,
@@ -95,6 +99,7 @@ export class InfiniGpuSessionManager {
 
     const record: InfiniGpuSessionRecord = {
       sessionId,
+      jti,
       ticket,
       machineId: input.machineId,
       userId: input.userId ?? null,
@@ -145,6 +150,7 @@ export class InfiniGpuSessionManager {
 
     return {
       sessionId: session.sessionId,
+      jti: session.jti,
       machineId: session.machineId,
       userId: session.userId,
       renderNode: session.renderNode,

@@ -312,6 +312,8 @@ model Machine {
   id                 String                @id @default(uuid())
   name               String
   internalName       String
+  /// Unique DNS label within the machine's department (e.g. `ubuntu`, `ubuntu-2`).
+  dnsHostname        String?
   /// QEMU process state. Allowed values: off | starting | running | suspended | paused | updating_hardware | powering_off_update | rebuilding | deleting | moving | backing_up | restoring | snapshotting | archived | delete_failed | error.
   /// 'rebuilding' is a transient lock set while a non-persistent pool desktop is re-baselined to its golden image (see NonPersistentResetService).
   /// 'backing_up' | 'restoring' | 'snapshotting' are transient disk-op locks that claim a stopped VM for an exclusive qemu-img operation; power-on is refused while they are set (see constants/machine-status.ts, audit H1). Free-form String column — adding these required NO migration.
@@ -374,6 +376,7 @@ model Machine {
   backups            Backup[]
   backupSchedules    BackupSchedule[]
 
+  @@unique([departmentId, dnsHostname])
   @@index([nodeId])
 }
 
@@ -644,8 +647,32 @@ model MachineTemplate {
   // Windows: BitLocker on C: (requires TPM, auto-configured by infinization
   // for Win11; Win10 must have TPM exposed). Linux: currently NOT APPLIED —
   // LUKS requires unattended-install rework. Field persists for future use.
-  encryptDisk   Boolean                      @default(false)
-  machines      Machine[]
+  encryptDisk      Boolean                      @default(false)
+  // Storage provisioning flags (qcow2 thin allocation + CoW backing chain).
+  thinProvisioned  Boolean                      @default(true)
+  copyOnWrite      Boolean                      @default(true)
+  // InfiniGPU & display acceleration profile (multi-vendor ready).
+  gpuEnabled       Boolean                      @default(false)
+  // 'none' | 'shared' | 'vfio'
+  gpuMode          String                       @default("none")
+  // 'auto' | 'nvidia' | 'amd' | 'intel'
+  gpuVendor        String                       @default("auto")
+  // Elastic GPU VRAM bounds in MB (e.g. 2048, 4096, 8192, 16384)
+  gpuVramMinMb     Int?
+  gpuVramMaxMb     Int?
+  // 'time-sliced' | 'exclusive'
+  gpuScheduling    String                       @default("time-sliced")
+  // 'auto' | 'nvenc' | 'vaapi' | 'software'
+  gpuEncoder       String                       @default("auto")
+  displayMaxRes    String                       @default("1920x1080")
+  displayFps       Int                          @default(60)
+  displayMonitors  Int                          @default(1)
+  // 'h264' | 'h265' | 'av1'
+  displayCodec     String                       @default("h265")
+  // Lifecycle status: 'draft' | 'active' | 'archived'
+  status           String                       @default("active")
+  estimatedBootSec Int?
+  machines         Machine[]
   category      MachineTemplateCategory?     @relation(fields: [categoryId], references: [id])
   goldenImage   GoldenImage?                 @relation(fields: [goldenImageId], references: [id])
   // Apps pre-installed on every VM instantiated from this blueprint.
@@ -909,6 +936,7 @@ model Department {
   vpnPeers         DepartmentVpnPeer[]
   dhcpReservations DepartmentDhcpReservation[]
   portForwards     DepartmentPortForward[]
+  networkFilters   DepartmentNetworkFilter[]
 
   @@index([bridgeName])
 }
@@ -956,6 +984,24 @@ model DepartmentPortForward {
   createdAt    DateTime   @default(now())
 
   @@index([departmentId])
+}
+
+model DepartmentNetworkFilter {
+  id           String     @id @default(uuid())
+  departmentId String
+  department   Department @relation(fields: [departmentId], references: [id], onDelete: Cascade)
+  target       String     // normalized domain (e.g. "facebook.com") or IPv4 / CIDR
+  targetType   String     // "DOMAIN" | "IP"
+  action       String     // "BLOCK" | "REDIRECT"
+  redirectTo   String?    // IPv4 address when action = "REDIRECT"
+  category     String?    // optional label/group (e.g. "Social Media", "Ads", "Malware")
+  note         String?
+  enabled      Boolean    @default(true)
+  createdAt    DateTime   @default(now())
+  updatedAt    DateTime   @updatedAt
+
+  @@unique([departmentId, target])
+  @@index([departmentId, enabled])
 }
 
 // Explicit, role-bearing membership of a user in a department. This is the
@@ -1489,9 +1535,12 @@ model AppSettings {
   setupCompletedAt DateTime?
   // Forward-looking storage backend config (NFS/Ceph reconfigure UI is future work).
   // The StorageProvider factory prefers this over the INFINIBAY_STORAGE_BACKEND env.
-  storageConfig    Json?
-  createdAt        DateTime  @default(now())
-  updatedAt        DateTime  @updatedAt
+  storageConfig       Json?
+  // ── Audit log retention overrides (null = use env defaults) ──
+  auditRetentionDays  Int?
+  auditArchiveEnabled Boolean?
+  createdAt           DateTime  @default(now())
+  updatedAt           DateTime  @updatedAt
 
   @@index([id])
 }
@@ -1947,4 +1996,91 @@ model BackupSchedule {
 
   @@index([vmId])
   @@index([enabled])
+}
+
+// ============================================================================
+// PERSISTENT AUDIT LOG
+// ============================================================================
+
+enum AuditActorType {
+  USER
+  SYSTEM
+  AGENT
+  API_KEY
+}
+
+enum AuditStatus {
+  SUCCESS
+  FAILURE
+  DENIED
+}
+
+enum AuditSeverity {
+  INFO
+  WARNING
+  ERROR
+}
+
+model AuditEvent {
+  /// UUIDv7 generated in application (`uuid` v14 `v7()`): time-sortable
+  /// with good insert locality on PostgreSQL B-tree indexes.
+  id             String         @id
+
+  /// Strict monotonic sequence for same-millisecond tie-breaking
+  /// and deterministic hash-chain linking.
+  /// Migration `20261218182200_fix_audit_seq_lock_order` intentionally dropped
+  /// the column DEFAULT so `compute_audit_event_hash()` assigns `seq` after the
+  /// advisory lock — do NOT apply a generated `SET DEFAULT`.
+  seq            BigInt         @unique @default(autoincrement())
+
+  /// UTC timestamp of the operation (millisecond precision).
+  timestamp      DateTime       @default(now()) @db.Timestamptz(3)
+
+  // ── Actor (immutable snapshots; no @relation / FK) ────────────────────────
+  actorType      AuditActorType
+  actorId        String?
+  actorEmail     String?        @db.VarChar(320)
+  actorName      String?        @db.VarChar(200)
+  actorRole      String?        @db.VarChar(64)
+
+  // ── Origin context ────────────────────────────────────────────────────────
+  ipAddress      String?        @db.VarChar(45)
+  userAgent      String?        @db.VarChar(512)
+  requestId      String?        @db.VarChar(64)
+
+  // ── Action & classification ───────────────────────────────────────────────
+  action         String         @db.VarChar(128)
+  category       String         @db.VarChar(64)
+
+  // ── Affected resource (immutable snapshot) ────────────────────────────────
+  resourceType   String?        @db.VarChar(64)
+  resourceId     String?        @db.VarChar(128)
+  resourceName   String?        @db.VarChar(255)
+
+  // ── Organizational scope (for RBAC DEPARTMENT scoping; no @relation) ──────
+  departmentId   String?
+  departmentName String?        @db.VarChar(255)
+
+  // ── Outcome & details ─────────────────────────────────────────────────────
+  status         AuditStatus
+  severity       AuditSeverity  @default(INFO)
+  summary        String         @db.VarChar(500)
+  errorMessage   String?        @db.VarChar(1000)
+  changes        Json?
+  metadata       Json?
+
+  // ── Tamper-evidence (optional SHA-256 hash-chain) ─────────────────────────
+  prevHash       String?        @db.Char(64)
+  eventHash      String?        @db.Char(64)
+
+  // ── Indexes for common filters & keyset pagination ────────────────────────
+  @@index([timestamp(sort: Desc), id(sort: Desc)], map: "idx_audit_ts_id_desc")
+  @@index([actorId, timestamp(sort: Desc)], map: "idx_audit_actor_ts")
+  @@index([departmentId, timestamp(sort: Desc)], map: "idx_audit_dept_ts")
+  @@index([resourceType, resourceId, timestamp(sort: Desc)], map: "idx_audit_resource_ts")
+  @@index([action, timestamp(sort: Desc)], map: "idx_audit_action_ts")
+  @@index([category, timestamp(sort: Desc)], map: "idx_audit_category_ts")
+  @@index([status, timestamp(sort: Desc)], map: "idx_audit_status_ts")
+  @@index([requestId], map: "idx_audit_request_id")
+  @@map("audit_events")
 }

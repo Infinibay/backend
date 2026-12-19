@@ -1,0 +1,16 @@
+-- AlterTable
+ALTER TABLE "MachineTemplate" ADD COLUMN     "copyOnWrite" BOOLEAN NOT NULL DEFAULT true,
+ADD COLUMN     "displayCodec" TEXT NOT NULL DEFAULT 'h265',
+ADD COLUMN     "displayFps" INTEGER NOT NULL DEFAULT 60,
+ADD COLUMN     "displayMaxRes" TEXT NOT NULL DEFAULT '1920x1080',
+ADD COLUMN     "displayMonitors" INTEGER NOT NULL DEFAULT 1,
+ADD COLUMN     "estimatedBootSec" INTEGER,
+ADD COLUMN     "gpuEnabled" BOOLEAN NOT NULL DEFAULT false,
+ADD COLUMN     "gpuEncoder" TEXT NOT NULL DEFAULT 'auto',
+ADD COLUMN     "gpuMode" TEXT NOT NULL DEFAULT 'none',
+ADD COLUMN     "gpuScheduling" TEXT NOT NULL DEFAULT 'time-sliced',
+ADD COLUMN     "gpuVendor" TEXT NOT NULL DEFAULT 'auto',
+ADD COLUMN     "gpuVramMaxMb" INTEGER,
+ADD COLUMN     "gpuVramMinMb" INTEGER,
+ADD COLUMN     "status" TEXT NOT NULL DEFAULT 'active',
+ADD COLUMN     "thinProvisioned" BOOLEAN NOT NULL DEFAULT true;

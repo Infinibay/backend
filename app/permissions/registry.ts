@@ -103,8 +103,8 @@ export const RESOURCES: ResourceDef[] = [
     verbs: ['view', 'create', 'edit', 'delete', 'assign'] },
   { key: 'permission', label: 'Permission overrides', group: 'Governance', scoped: false, nav: 'policies',
     verbs: ['grantUser'] },
-  { key: 'audit', label: 'Audit log', group: 'Governance', scoped: false, nav: 'policies',
-    verbs: ['view'] },
+  { key: 'audit', label: 'Audit log', group: 'Governance', scoped: true, nav: 'policies',
+    verbs: ['view', 'export'] },
 
   // ── Settings (global) ───────────────────────────────────────────────────
   { key: 'appSettings', label: 'App settings', group: 'System', scoped: false, nav: 'settings',

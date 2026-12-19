@@ -1,5 +1,20 @@
 import { Prisma, PrismaClient } from '@prisma/client'
 import logger from '@main/logger'
+import { AUDIT_ACTIONS, getAuditService } from '@main/audit'
+
+const POLICY_ACTION_MAP: Record<string, string> = {
+  'role.create': AUDIT_ACTIONS.ROLE_CREATED,
+  'role.update': AUDIT_ACTIONS.ROLE_UPDATED,
+  'role.delete': AUDIT_ACTIONS.ROLE_DELETED,
+  'role_permission.set': AUDIT_ACTIONS.ROLE_PERMISSION_CHANGED,
+  'role_permission.remove': AUDIT_ACTIONS.ROLE_PERMISSION_CHANGED,
+  'role.reset': AUDIT_ACTIONS.ROLE_RESET_TO_PRESET,
+  'user_role.assign': AUDIT_ACTIONS.ROLE_ASSIGNED,
+  'user_override.set': AUDIT_ACTIONS.PERMISSION_OVERRIDE_SET,
+  'user_override.clear': AUDIT_ACTIONS.PERMISSION_OVERRIDE_REMOVED,
+  'department_member.set': AUDIT_ACTIONS.DEPARTMENT_MEMBER_ADDED,
+  'department_member.remove': AUDIT_ACTIONS.DEPARTMENT_MEMBER_REMOVED
+}
 
 /**
  * Append-only audit trail for authorization changes (role-permission matrix
@@ -29,6 +44,18 @@ export class PolicyAuditService {
           summary: input.summary,
           metadata: (input.metadata as Prisma.InputJsonValue) ?? Prisma.JsonNull
         }
+      })
+
+      const canonicalAction = POLICY_ACTION_MAP[input.action] ?? input.action
+      await getAuditService().record({
+        action: canonicalAction,
+        actorId: input.actorId ?? undefined,
+        resourceType: input.targetType,
+        resourceId: input.targetId ?? null,
+        departmentId: input.targetType === 'department' ? (input.targetId ?? null) : null,
+        summary: input.summary,
+        metadata: input.metadata ?? null,
+        mode: 'sync'
       })
     } catch (err) {
       logger.warn(`policy audit record failed: ${err instanceof Error ? err.message : String(err)}`)

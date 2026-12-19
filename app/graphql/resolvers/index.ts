@@ -35,6 +35,7 @@ import { NodeResolver } from './node/resolver'
 import { IdentityProviderResolver } from './identity/resolver'
 import { PolicyResolver } from './policy/resolver'
 import { EventHistoryResolver } from './EventHistoryResolver'
+import { AuditResolver } from './AuditResolver'
 
 const resolvers: NonEmptyArray<ClassType> = [
   UserResolver,
@@ -71,7 +72,8 @@ const resolvers: NonEmptyArray<ClassType> = [
   NodeResolver,
   IdentityProviderResolver,
   PolicyResolver,
-  EventHistoryResolver
+  EventHistoryResolver,
+  AuditResolver
 ]
 
 export default resolvers

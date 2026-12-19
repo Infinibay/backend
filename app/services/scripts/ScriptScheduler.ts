@@ -1,4 +1,5 @@
 import logger from '@main/logger'
+import { AUDIT_ACTIONS, getAuditService } from '@main/audit'
 import { PrismaClient, ExecutionType, ExecutionStatus, Prisma, OS } from '@prisma/client';
 import { ScriptManager, ScriptWithContent } from './ScriptManager';
 import { TemplateEngine } from './TemplateEngine';
@@ -753,6 +754,16 @@ export class ScriptScheduler {
           userAgent: null,
         },
       });
+
+      await getAuditService().record({
+        action: AUDIT_ACTIONS.SCRIPT_SCHEDULED,
+        actorId: userId,
+        resourceType: 'script',
+        resourceId: scriptId,
+        summary: `Scheduled script ${scriptId} (${scheduleType}) on machine ${machineId}`,
+        metadata: details,
+        mode: 'batch'
+      }).catch(() => {})
     } catch (error) {
       logger.error('Failed to create schedule audit log:', error);
     }

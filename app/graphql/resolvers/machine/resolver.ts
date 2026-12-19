@@ -49,6 +49,7 @@ import { DomainJoinService } from '../../../services/DomainJoinService'
 import { Machine as PrismaMachine, MachineTemplate as PrismaMachineTemplate, Department as PrismaDepartment, MachineConfiguration, Node as PrismaNode, PrismaClient } from '@prisma/client'
 import { SafeUser } from '@utils/context'
 import { Can } from '@main/permissions'
+import { AUDIT_ACTIONS } from '@main/audit'
 
 type MachineWithRelations = PrismaMachine & {
   configuration?: MachineConfiguration | null
@@ -182,7 +183,9 @@ async function transformMachine (prismaMachine: MachineWithRelations, prisma?: P
         name: department.name,
         createdAt: department.createdAt,
         internetSpeed: department.internetSpeed,
-        ipSubnet: department.ipSubnet
+        ipSubnet: department.ipSubnet,
+        privateDnsEnabled: department.privateDnsEnabled ?? true,
+        privateDnsDomain: department.privateDnsDomain || undefined
       } as DepartmentType
       : undefined,
     configuration: configurationField,
@@ -266,8 +269,9 @@ export class MachineQueries {
   @Can('vm:console', { id: (a) => a.id })
   async graphicConnection (
     @Arg('id') id: string,
-    @Ctx() { prisma, req, user }: InfinibayContext
+    @Ctx() context: InfinibayContext
   ): Promise<GraphicConfigurationType | null> {
+    const { prisma, req, user } = context
     const machine = await prisma.machine.findFirst({
       where: { id },
       include: { configuration: true, department: true, template: true, user: true, node: true }
@@ -366,15 +370,36 @@ export class MachineQueries {
         })
         await notifyHostDaemonAttach(machine.id, port, machine.configuration.gpuRenderNode ?? null)
         const infiniGpuPort = Number.parseInt(process.env.INFINIGPU_TCP_PORT ?? '9443', 10) || 9443
+        await context.audit?.record({
+          action: AUDIT_ACTIONS.INFINIGPU_SESSION_STARTED,
+          resourceType: 'machine',
+          resourceId: machine.id,
+          resourceName: machine.name,
+          departmentId: machine.departmentId ?? null,
+          departmentName: machine.department?.name ?? null,
+          summary: `Started InfiniGPU session for VM "${machine.name}"`,
+          metadata: { protocol: 'infinigpu' }
+        }).catch(() => {})
         return {
-          link: `infinigpu://${session.ticket}@${ingressHost}:${infiniGpuPort}/${machine.id}`,
-          password,
+          link: `infinibay://connect?host=${encodeURIComponent(ingressHost)}&port=${infiniGpuPort}&vm=${encodeURIComponent(machine.id)}&ticket=${encodeURIComponent(session.ticket)}&name=${encodeURIComponent((machine.name ?? machine.id).slice(0, 64))}`,
+          password: '',
           protocol: 'infinigpu'
         }
       } catch (err) {
         this.debug.warn(`InfiniGPU session minting failed for VM ${id}, falling back to SPICE: ${(err as Error).message}`)
       }
     }
+
+    await context.audit?.record({
+      action: AUDIT_ACTIONS.INFINIGPU_CONSOLE_OPENED,
+      resourceType: 'machine',
+      resourceId: machine.id,
+      resourceName: machine.name,
+      departmentId: machine.departmentId ?? null,
+      departmentName: machine.department?.name ?? null,
+      summary: `Opened ${fallbackProtocol} console for VM "${machine.name}"`,
+      metadata: { protocol: fallbackProtocol }
+    }).catch(() => {})
 
     return {
       link: fallbackLink,
@@ -408,6 +433,16 @@ export class MachineMutations {
       // Don't fail the main operation if event triggering fails
     }
 
+    await context.audit?.record({
+      action: AUDIT_ACTIONS.DESKTOP_CREATED,
+      resourceType: 'machine',
+      resourceId: newMachine.id,
+      resourceName: newMachine.name,
+      departmentId: newMachine.departmentId ?? null,
+      summary: `Created VM "${newMachine.name}"`,
+      metadata: { os: newMachine.os, templateId: newMachine.templateId, cpuCores: newMachine.cpuCores, ramGB: newMachine.ramGB }
+    }).catch(() => {})
+
     // Transform the machine to include all necessary fields
     return transformMachine(newMachine, prisma)
   }
@@ -419,6 +454,10 @@ export class MachineMutations {
     @Ctx() context: InfinibayContext
   ): Promise<Machine> {
     const { prisma, user } = context
+    const beforeMachine = await prisma.machine.findUnique({
+      where: { id: input.id },
+      select: { cpuCores: true, ramGB: true, configuration: { select: { assignedGpuBus: true } } }
+    }).catch(() => null)
     const lifecycleService = new MachineLifecycleService(prisma, user)
     const updatedMachine = await lifecycleService.updateMachineHardware(input)
 
@@ -431,6 +470,29 @@ export class MachineMutations {
       logger.error('Failed to trigger real-time event:', eventError)
       // Don't fail the main operation if event triggering fails
     }
+
+    await context.audit?.record({
+      action: AUDIT_ACTIONS.DESKTOP_UPDATED,
+      resourceType: 'machine',
+      resourceId: updatedMachine.id,
+      resourceName: updatedMachine.name,
+      departmentId: updatedMachine.departmentId ?? null,
+      summary: `Updated hardware for VM "${updatedMachine.name}"`,
+      changes: beforeMachine
+        ? {
+          before: {
+            cpuCores: beforeMachine.cpuCores,
+            ramGB: beforeMachine.ramGB,
+            assignedGpuBus: beforeMachine.configuration?.assignedGpuBus ?? null
+          },
+          after: {
+            cpuCores: updatedMachine.cpuCores,
+            ramGB: updatedMachine.ramGB,
+            assignedGpuBus: (updatedMachine as MachineWithRelations).configuration?.assignedGpuBus ?? null
+          }
+        }
+        : undefined
+    }).catch(() => {})
 
     return transformMachine(updatedMachine, prisma)
   }
@@ -500,6 +562,26 @@ export class MachineMutations {
       logger.error('Failed to trigger real-time event for GPU VRAM update:', eventError)
     }
 
+    await context.audit?.record({
+      action: AUDIT_ACTIONS.INFINIGPU_GPU_ASSIGNED,
+      resourceType: 'machine',
+      resourceId: updatedMachine.id,
+      resourceName: updatedMachine.name,
+      departmentId: updatedMachine.departmentId ?? null,
+      departmentName: updatedMachine.department?.name ?? null,
+      summary: `Updated GPU VRAM policy for VM "${updatedMachine.name}" (${gpuVramMinMb}-${gpuVramMaxMb} MB)`,
+      changes: {
+        before: {
+          gpuVramMinMb: existing.configuration?.gpuVramMinMb ?? null,
+          gpuVramMaxMb: existing.configuration?.gpuVramMaxMb ?? null
+        },
+        after: {
+          gpuVramMinMb,
+          gpuVramMaxMb
+        }
+      }
+    }).catch(() => {})
+
     return transformMachine(updatedMachine, prisma)
   }
 
@@ -510,6 +592,7 @@ export class MachineMutations {
     @Ctx() context: InfinibayContext
   ): Promise<Machine> {
     const { prisma, user } = context
+    const beforeName = await prisma.machine.findUnique({ where: { id: input.id }, select: { name: true } }).catch(() => null)
     const lifecycleService = new MachineLifecycleService(prisma, user)
     const updatedMachine = await lifecycleService.updateMachineName(input)
 
@@ -523,6 +606,16 @@ export class MachineMutations {
       // Don't fail the main operation if event triggering fails
     }
 
+    await context.audit?.record({
+      action: AUDIT_ACTIONS.DESKTOP_UPDATED,
+      resourceType: 'machine',
+      resourceId: updatedMachine.id,
+      resourceName: updatedMachine.name,
+      departmentId: updatedMachine.departmentId ?? null,
+      summary: beforeName ? `Renamed VM "${beforeName.name}" to "${updatedMachine.name}"` : `Renamed VM to "${updatedMachine.name}"`,
+      changes: beforeName ? { before: { name: beforeName.name }, after: { name: updatedMachine.name } } : undefined
+    }).catch(() => {})
+
     return transformMachine(updatedMachine, prisma)
   }
 
@@ -533,6 +626,7 @@ export class MachineMutations {
     @Ctx() context: InfinibayContext
   ): Promise<Machine> {
     const { prisma, user } = context
+    const beforeUser = await prisma.machine.findUnique({ where: { id: input.id }, select: { userId: true } }).catch(() => null)
     const lifecycleService = new MachineLifecycleService(prisma, user)
     const updatedMachine = await lifecycleService.updateMachineUser(input)
 
@@ -545,6 +639,19 @@ export class MachineMutations {
       logger.error('Failed to trigger real-time event:', eventError)
       // Don't fail the main operation if event triggering fails
     }
+
+    await context.audit?.record({
+      action: AUDIT_ACTIONS.DESKTOP_ASSIGNED,
+      resourceType: 'machine',
+      resourceId: updatedMachine.id,
+      resourceName: updatedMachine.name,
+      departmentId: updatedMachine.departmentId ?? null,
+      summary: `Updated user assignment for VM "${updatedMachine.name}"`,
+      changes: {
+        before: { userId: beforeUser?.userId ?? null },
+        after: { userId: updatedMachine.userId ?? null }
+      }
+    }).catch(() => {})
 
     return transformMachine(updatedMachine, prisma)
   }
@@ -608,6 +715,20 @@ export class MachineMutations {
       id, vmId: id, sourceNodeId: begin.sourceNodeId, targetNodeId
     }, triggeredBy).catch((e) => logger.warn(`migrations:started dispatch failed: ${String(e)}`))
 
+    const migratingMachine = await prisma.machine.findUnique({
+      where: { id },
+      select: { name: true, departmentId: true }
+    }).catch(() => null)
+    await context.audit?.record({
+      action: AUDIT_ACTIONS.DESKTOP_MIGRATED,
+      resourceType: 'machine',
+      resourceId: id,
+      resourceName: migratingMachine?.name ?? null,
+      departmentId: migratingMachine?.departmentId ?? null,
+      summary: `Started migration of VM "${migratingMachine?.name ?? id}" to node ${targetNodeId}`,
+      metadata: { sourceNodeId: begin.sourceNodeId, targetNodeId }
+    }).catch(() => {})
+
     // Coarse operator-visible progress log (every ~10%), so a migration's real byte
     // movement is legible in the backend logs — not just the coarse phase transitions.
     let lastLoggedDecile = -1
@@ -663,27 +784,27 @@ export class MachineMutations {
   @Can('vm:power', { id: (a) => a.id, scopeVia: 'vm' })
   async powerOn (
     @Arg('id') id: string,
-    @Ctx() { prisma, user }: InfinibayContext
+    @Ctx() context: InfinibayContext
   ): Promise<SuccessType> {
-    return this.changeMachineState(id, prisma, user, 'powerOn', 'running')
+    return this.changeMachineState(id, context.prisma, context.user, 'powerOn', 'running', context)
   }
 
   @Mutation(() => SuccessType)
   @Can('vm:power', { id: (a) => a.id, scopeVia: 'vm' })
   async powerOff (
     @Arg('id') id: string,
-    @Ctx() { prisma, user }: InfinibayContext
+    @Ctx() context: InfinibayContext
   ): Promise<SuccessType> {
-    return this.changeMachineState(id, prisma, user, 'shutdown', 'off')
+    return this.changeMachineState(id, context.prisma, context.user, 'shutdown', 'off', context)
   }
 
   @Mutation(() => SuccessType)
   @Can('vm:power', { id: (a) => a.id, scopeVia: 'vm' })
   async suspend (
     @Arg('id') id: string,
-    @Ctx() { prisma, user }: InfinibayContext
+    @Ctx() context: InfinibayContext
   ): Promise<SuccessType> {
-    return this.changeMachineState(id, prisma, user, 'suspend', 'suspended')
+    return this.changeMachineState(id, context.prisma, context.user, 'suspend', 'suspended', context)
   }
 
   /**
@@ -710,7 +831,7 @@ export class MachineMutations {
     // restart the guest, which would interrupt the capture's seal-boot on the same disk.
     const target = await context.prisma.machine.findUnique({
       where: { id: input.machineId },
-      select: { goldenImageBuildId: true }
+      select: { goldenImageBuildId: true, name: true, departmentId: true }
     })
     if (target?.goldenImageBuildId != null) {
       throw new UserInputError(GOLDEN_IMAGE_BUILD_BUSY_MESSAGE)
@@ -727,6 +848,17 @@ export class MachineMutations {
       restartAfter: input.restartAfter ?? false,
       triggeredBy: context.user?.id
     })
+    await context.audit?.record({
+      action: AUDIT_ACTIONS.DESKTOP_DOMAIN_JOINED,
+      status: result.success ? 'SUCCESS' : 'FAILURE',
+      errorMessage: result.success ? null : result.message,
+      resourceType: 'machine',
+      resourceId: input.machineId,
+      resourceName: target?.name ?? null,
+      departmentId: target?.departmentId ?? null,
+      summary: `Joined VM "${target?.name ?? input.machineId}" to domain`,
+      metadata: { identityProviderId: input.identityProviderId, ou: input.ou, computerName: input.computerName }
+    }).catch(() => {})
     return result
   }
 
@@ -745,6 +877,10 @@ export class MachineMutations {
     @Ctx() context: InfinibayContext
   ): Promise<SuccessType> {
     const { prisma, user } = context
+    const snapshotBeforeDelete = await prisma.machine.findUnique({
+      where: { id },
+      select: { name: true, departmentId: true, department: { select: { name: true } } }
+    }).catch(() => null)
     const lifecycleService = new MachineLifecycleService(prisma, user)
     const result = await lifecycleService.destroyMachine(id, {
       background: true,
@@ -780,6 +916,16 @@ export class MachineMutations {
       } catch (eventError) {
         logger.error('Failed to trigger real-time deleting event:', eventError)
       }
+      await context.audit?.record({
+        action: AUDIT_ACTIONS.DESKTOP_DELETED,
+        resourceType: 'machine',
+        resourceId: id,
+        resourceName: snapshotBeforeDelete?.name ?? null,
+        departmentId: snapshotBeforeDelete?.departmentId ?? null,
+        departmentName: snapshotBeforeDelete?.department?.name ?? null,
+        summary: `Deleted VM "${snapshotBeforeDelete?.name ?? id}"`,
+        mode: 'sync'
+      }).catch(() => {})
     }
 
     return result
@@ -861,7 +1007,8 @@ export class MachineMutations {
     prisma: PrismaClient,
     user: SafeUser | null,
     action: 'powerOn' | 'destroy' | 'shutdown' | 'suspend',
-    newStatus: 'running' | 'off' | 'suspended'
+    newStatus: 'running' | 'off' | 'suspended',
+    context?: InfinibayContext
   ): Promise<SuccessType> {
     const operationStartTime = Date.now()
 
@@ -1042,6 +1189,22 @@ export class MachineMutations {
         - New Status: ${newStatus}
         - Total Elapsed Time: ${totalElapsedMs}ms`)
 
+      const auditAction = action === 'powerOn'
+        ? AUDIT_ACTIONS.DESKTOP_POWER_ON
+        : action === 'shutdown'
+          ? AUDIT_ACTIONS.DESKTOP_POWER_OFF
+          : action === 'destroy'
+            ? AUDIT_ACTIONS.DESKTOP_FORCE_OFF
+            : AUDIT_ACTIONS.DESKTOP_SUSPENDED
+      await context?.audit?.record({
+        action: auditAction,
+        resourceType: 'machine',
+        resourceId: id,
+        resourceName: machine.name,
+        departmentId: machine.departmentId ?? null,
+        summary: `Changed VM "${machine.name}" state to ${newStatus} (${action})`
+      }).catch(() => {})
+
       return { success: true, message: `Machine ${newStatus}` }
     } catch (error) {
       // Log the error and return a failure response
@@ -1145,6 +1308,20 @@ export class MachineMutations {
       // Don't fail the main operation if event triggering fails
     }
 
+    await context.audit?.record({
+      action: AUDIT_ACTIONS.DESKTOP_MOVED,
+      resourceType: 'machine',
+      resourceId: updatedMachine.id,
+      resourceName: updatedMachine.name,
+      departmentId: updatedMachine.departmentId ?? null,
+      departmentName: department.name,
+      summary: `Moved VM "${updatedMachine.name}" to department "${department.name}"`,
+      changes: {
+        before: { departmentId: machine.departmentId ?? null },
+        after: { departmentId: updatedMachine.departmentId ?? null }
+      }
+    }).catch(() => {})
+
     return transformMachine(updatedMachine, prisma)
   }
 
@@ -1152,8 +1329,9 @@ export class MachineMutations {
   @Can('vm:power', { id: (a) => a.id, scopeVia: 'vm' })
   async restartMachine (
     @Arg('id') id: string,
-    @Ctx() { prisma, user }: InfinibayContext
+    @Ctx() context: InfinibayContext
   ): Promise<SuccessType> {
+    const { prisma, user } = context
     // Retrieve the machine from the database
     const machine = await prisma.machine.findFirst({ where: { id } })
     if (!machine) {
@@ -1188,6 +1366,17 @@ export class MachineMutations {
         }
       }
 
+      await context.audit?.record({
+        action: AUDIT_ACTIONS.DESKTOP_REBOOTED,
+        status: result.success ? 'SUCCESS' : 'FAILURE',
+        errorMessage: result.success ? null : (result.error ?? null),
+        resourceType: 'machine',
+        resourceId: id,
+        resourceName: machine.name,
+        departmentId: machine.departmentId ?? null,
+        summary: `Restarted VM "${machine.name}"`
+      }).catch(() => {})
+
       return {
         success: result.success,
         message: result.message || result.error || 'Machine restart initiated'
@@ -1201,8 +1390,9 @@ export class MachineMutations {
   @Can('vm:power', { id: (a) => a.id, scopeVia: 'vm' })
   async forcePowerOff (
     @Arg('id') id: string,
-    @Ctx() { prisma, user }: InfinibayContext
+    @Ctx() context: InfinibayContext
   ): Promise<SuccessType> {
+    const { prisma, user } = context
     // Retrieve the machine from the database
     const machine = await prisma.machine.findFirst({ where: { id } })
     if (!machine) {
@@ -1231,6 +1421,17 @@ export class MachineMutations {
         }
       }
 
+      await context.audit?.record({
+        action: AUDIT_ACTIONS.DESKTOP_FORCE_OFF,
+        status: result.success ? 'SUCCESS' : 'FAILURE',
+        errorMessage: result.success ? null : (result.error ?? null),
+        resourceType: 'machine',
+        resourceId: id,
+        resourceName: machine.name,
+        departmentId: machine.departmentId ?? null,
+        summary: `Forcefully powered off VM "${machine.name}"`
+      }).catch(() => {})
+
       return {
         success: result.success,
         message: result.message || result.error || 'Machine forcefully powered off'
@@ -1244,8 +1445,9 @@ export class MachineMutations {
   @Can('vm:power', { id: (a) => a.id, scopeVia: 'vm' })
   async resetMachine (
     @Arg('id') id: string,
-    @Ctx() { prisma, user }: InfinibayContext
+    @Ctx() context: InfinibayContext
   ): Promise<SuccessType> {
+    const { prisma, user } = context
     // Retrieve the machine from the database
     const machine = await prisma.machine.findFirst({ where: { id } })
     if (!machine) {
@@ -1273,6 +1475,18 @@ export class MachineMutations {
           logger.error('Failed to emit WebSocket event:', eventError)
         }
       }
+
+      await context.audit?.record({
+        action: AUDIT_ACTIONS.DESKTOP_REBOOTED,
+        status: result.success ? 'SUCCESS' : 'FAILURE',
+        errorMessage: result.success ? null : (result.error ?? null),
+        resourceType: 'machine',
+        resourceId: id,
+        resourceName: machine.name,
+        departmentId: machine.departmentId ?? null,
+        summary: `Hardware-reset VM "${machine.name}"`,
+        metadata: { reset: true }
+      }).catch(() => {})
 
       return {
         success: result.success,

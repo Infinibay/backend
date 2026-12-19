@@ -23,6 +23,11 @@ import { FirewallPolicyService } from '../firewall/FirewallPolicyService'
 import { FirewallRuleService } from '../firewall/FirewallRuleService'
 import { FirewallOrchestrationService } from '../firewall/FirewallOrchestrationService'
 import {
+  resolveDepartmentDnsDomain,
+  resolveUniqueDnsHostname,
+  sanitizeDnsLabel
+} from './dnsHostname'
+import {
   RESERVED_SUBNETS,
   SubnetConfig,
   calculateNetworkAddresses,
@@ -1363,34 +1368,54 @@ net.bridge.bridge-nf-call-arptables=0
       privateDnsDomain?: string | null
       dhcpReservations?: Array<{ macAddress: string, ipAddress: string, hostname?: string | null }>
       dnsHosts?: Array<{ hostname: string, ipAddress: string }>
+      domainFilters?: Array<{ domain: string, action: 'BLOCK' | 'REDIRECT', redirectTo?: string | null }>
     } | undefined
 
     try {
       const dept = await this.prisma.department.findFirst({
         where: { bridgeName: config.bridgeName },
         include: {
-          dhcpReservations: true,
-          machines: { select: { name: true, localIP: true } }
+          dhcpReservations: { orderBy: [{ createdAt: 'asc' }, { id: 'asc' }] },
+          machines: {
+            select: { id: true, name: true, dnsHostname: true, localIP: true },
+            orderBy: [{ createdAt: 'asc' }, { id: 'asc' }]
+          },
+          networkFilters: {
+            where: { enabled: true, targetType: 'DOMAIN' },
+            orderBy: [{ createdAt: 'asc' }, { id: 'asc' }]
+          }
         }
       })
       if (dept) {
-        const slug = dept.name.toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '') || 'dept'
+        const usedLabels = new Set<string>()
         const dnsHosts: Array<{ hostname: string, ipAddress: string }> = []
         for (const m of dept.machines) {
-          if (m.localIP) {
-            dnsHosts.push({ hostname: m.name.toLowerCase().replace(/[^a-z0-9-]+/g, '-'), ipAddress: m.localIP })
-          }
+          if (!m.localIP) continue
+          const persisted = sanitizeDnsLabel(m.dnsHostname)
+          const label = persisted && !usedLabels.has(persisted)
+            ? persisted
+            : resolveUniqueDnsHostname(usedLabels, m.name)
+          usedLabels.add(label)
+          dnsHosts.push({ hostname: label, ipAddress: m.localIP })
         }
         for (const r of dept.dhcpReservations) {
-          if (r.hostname) {
-            dnsHosts.push({ hostname: r.hostname, ipAddress: r.ipAddress })
+          if (!r.hostname) continue
+          const label = sanitizeDnsLabel(r.hostname)
+          if (label && !usedLabels.has(label)) {
+            usedLabels.add(label)
+            dnsHosts.push({ hostname: label, ipAddress: r.ipAddress })
           }
         }
         extraDnsmasq = {
           privateDnsEnabled: dept.privateDnsEnabled,
-          privateDnsDomain: dept.privateDnsDomain || `${slug}.local`,
+          privateDnsDomain: resolveDepartmentDnsDomain(dept),
           dhcpReservations: dept.dhcpReservations,
-          dnsHosts
+          dnsHosts,
+          domainFilters: dept.networkFilters.map(f => ({
+            domain: f.target,
+            action: f.action === 'REDIRECT' ? 'REDIRECT' : 'BLOCK',
+            redirectTo: f.redirectTo
+          }))
         }
       }
     } catch (lookupErr) {

@@ -133,9 +133,14 @@ export class PrismaTestClient {
     }
 
     const quoted = tables.map(t => `"${t}"`).join(', ')
-    await this._client.$executeRawUnsafe(
-      `TRUNCATE TABLE ${quoted} RESTART IDENTITY CASCADE;`,
-    )
+    await this._client.$transaction(async (tx) => {
+      await tx.$executeRawUnsafe(
+        "SELECT set_config('infinibay.audit_purge_allowed', 'true', true);"
+      )
+      await tx.$executeRawUnsafe(
+        `TRUNCATE TABLE ${quoted} RESTART IDENTITY CASCADE;`
+      )
+    })
 
     return { tables, durationMs: Date.now() - start }
   }

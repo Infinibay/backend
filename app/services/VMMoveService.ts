@@ -14,6 +14,7 @@ import { TapDeviceManager } from '@infinibay/infinization'
 import logger from '@main/logger'
 import { getInfinization } from './InfinizationService'
 import { FirewallOrchestrationService } from './firewall/FirewallOrchestrationService'
+import { allocateMachineDnsHostname } from './network/dnsHostname'
 import { MOVING_STATUS, DELETING_STATUS, ARCHIVED_STATUS, REBUILDING_STATUS } from '../constants/machine-status'
 
 const debug = logger.child({ module: 'infinibay:service:vm-move' })
@@ -31,6 +32,7 @@ interface MoveState {
   vmId: string
   wasRunning: boolean
   oldDepartmentId: string
+  oldDnsHostname: string | null
   newDepartmentId: string
   tapDevice: string | null
   oldBridge: string | null
@@ -69,6 +71,7 @@ export class VMMoveService {
       vmId,
       wasRunning: false,
       oldDepartmentId: '',
+      oldDnsHostname: null,
       newDepartmentId,
       tapDevice: null,
       oldBridge: null,
@@ -100,6 +103,7 @@ export class VMMoveService {
       }
 
       state.oldDepartmentId = vm.departmentId
+      state.oldDnsHostname = vm.dnsHostname ?? null
       state.tapDevice = vm.configuration?.tapDeviceName ?? null
 
       // 2. Validate target department exists and has network configured
@@ -156,9 +160,15 @@ export class VMMoveService {
       // Flags are set only AFTER the transaction resolves, so a rolled-back
       // transaction doesn't trigger redundant DB undo for writes that never landed.
       await this.prisma.$transaction(async (tx) => {
+        const newDnsHostname = await allocateMachineDnsHostname(
+          tx,
+          newDepartmentId,
+          vm.dnsHostname || vm.name,
+          vmId
+        )
         await tx.machine.update({
           where: { id: vmId },
-          data: { departmentId: newDepartmentId }
+          data: { departmentId: newDepartmentId, dnsHostname: newDnsHostname }
         })
         if (vm.configuration) {
           await tx.machineConfiguration.update({
@@ -277,7 +287,10 @@ export class VMMoveService {
       try {
         await this.prisma.machine.update({
           where: { id: state.vmId },
-          data: { departmentId: state.oldDepartmentId }
+          data: {
+            departmentId: state.oldDepartmentId,
+            dnsHostname: state.oldDnsHostname
+          }
         })
         debug.info('Rolled back machine.departmentId')
       } catch (e) {
