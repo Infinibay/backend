@@ -253,20 +253,44 @@ export async function appendInstallLog (input: AppendInstallLogInput): Promise<v
     // Auto-transition MachineConfiguration.setupComplete = true when the guest OS
     // installer reports successful completion / reboot (e.g. Ubuntu Subiquity, Fedora
     // Kickstart %post, or Windows unattended completion) so the UI switches from
-    // "Provisioning / Installing…" to "Running" immediately.
+    // "Starting / Installing…" to "Running" immediately.
+    const normalizedPhase = phase.toLowerCase()
     const isTerminalInstallSuccess =
       level !== 'error' &&
       (
-        (phase.toLowerCase().includes('subiquity/shutdown/shutdown') && message.includes('SUCCESS')) ||
-        phase.toLowerCase() === 'install_complete' ||
-        phase.toLowerCase() === 'post_install_complete' ||
-        (source === 'guest' && /\binstall(?:ation)?\s+complete(?:d)?\b/i.test(message))
+        (normalizedPhase.includes('subiquity/shutdown/shutdown') && message.includes('SUCCESS')) ||
+        normalizedPhase === 'install_complete' ||
+        normalizedPhase === 'post_install_complete' ||
+        normalizedPhase === 'complete' ||
+        ((source === 'guest' || source === 'windows' || source === 'ubuntu' || source === 'fedora') &&
+          /\b(?:install(?:ation)?|setup)\s+complete(?:d)?\b/i.test(message))
       )
     if (isTerminalInstallSuccess) {
-      await prisma.machineConfiguration.updateMany({
+      const updated = await prisma.machineConfiguration.updateMany({
         where: { machineId: input.machineId, setupComplete: { not: true } },
         data: { setupComplete: true }
-      }).catch(() => {})
+      }).catch(() => ({ count: 0 }))
+
+      if (updated.count > 0) {
+        // Eject installation ISOs cleanly (non-blocking) once the OS finishes installing.
+        import('../InfinizationService')
+          .then(({ ejectAllCdroms }) => ejectAllCdroms(input.machineId))
+          .catch((err) => {
+            logger.debug(`[installLogs] Could not eject CD-ROMs for ${input.machineId}: ${err instanceof Error ? err.message : String(err)}`)
+          })
+
+        // Broadcast VM update over WebSocket so the UI flips Starting -> Running immediately.
+        import('../EventManager')
+          .then(({ getEventManager }) =>
+            getEventManager().dispatchEvent('vms', 'update', {
+              id: input.machineId,
+              setupComplete: true
+            })
+          )
+          .catch((err) => {
+            logger.debug(`[installLogs] Could not emit VM update for ${input.machineId}: ${err instanceof Error ? err.message : String(err)}`)
+          })
+      }
     }
   } catch (error) {
     logger.debug(

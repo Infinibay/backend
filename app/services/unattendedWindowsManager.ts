@@ -220,6 +220,18 @@ export class UnattendedWindowsManager extends UnattendedManagerBase {
   private languageConfig: LanguageConfig
   private enableCommandLogging: boolean = true
   private _installLogUrl?: string
+  /**
+   * PowerShell scripts staged under `sources/$OEM$/$$/Setup/Scripts/` inside the
+   * extracted Windows ISO so Windows Setup copies them to `C:\Windows\Setup\Scripts\`.
+   * Keeping scripts in files avoids Windows SMI's strict 259-char (`specialize` Path)
+   * and 1024-char (`FirstLogonCommands` CommandLine) limits and eliminates XML escaping.
+   */
+  private oemScripts: Map<string, string> = new Map()
+
+  private registerOemScript (filename: string, content: string): string {
+    this.oemScripts.set(filename, content)
+    return `powershell -ExecutionPolicy Bypass -File C:\\Windows\\Setup\\Scripts\\${filename}`
+  }
 
   private getInstallLogUrl (): string | undefined {
     if (!this.vmId) return undefined
@@ -250,22 +262,23 @@ export class UnattendedWindowsManager extends UnattendedManagerBase {
     const safeMessage = message.replace(/'/g, "''")
 
     const scriptLines = [
-      'function Send-InstallLog {',
-      '  param([string]$Url, [string]$Phase, [string]$Level, [string]$Message)',
-      '  try {',
-      '    $body = @{ phase = $Phase; level = $Level; source = \'windows\'; message = $Message } | ConvertTo-Json -Compress',
-      '    Invoke-RestMethod -Uri $Url -Method Post -ContentType \'application/json\' -Body $body -TimeoutSec 5 -ErrorAction SilentlyContinue | Out-Null',
-      '  } catch {}',
-      '}',
-      `Send-InstallLog -Url '${safeUrl}' -Phase '${safePhase}' -Level '${safeLevel}' -Message '${safeMessage}'`
+      'try {',
+      `  $body = @{ phase = '${safePhase}'; level = '${safeLevel}'; source = 'windows'; message = '${safeMessage}' } | ConvertTo-Json -Compress`,
+      `  Invoke-RestMethod -UseBasicParsing -Uri '${safeUrl}' -Method Post -ContentType 'application/json' -Body $body -TimeoutSec 5 -ErrorAction SilentlyContinue | Out-Null`,
+      '} catch {}'
     ]
+    const safePhaseFile = phase.replace(/[^a-z0-9_-]/gi, '_')
+    const commandLine = this.registerOemScript(
+      `report-${safePhaseFile}-${order}.ps1`,
+      scriptLines.join('\r\n') + '\r\n'
+    )
 
     return {
       $: { 'wcm:action': 'add' },
       Order: order,
       Description: description,
       RequiresUserInput: false,
-      CommandLine: this.buildPowerShellScript(scriptLines)
+      CommandLine: commandLine
     }
   }
 
@@ -616,7 +629,7 @@ export class UnattendedWindowsManager extends UnattendedManagerBase {
         $: { 'wcm:action': 'add' },
         Order: 3,
         RequiresUserInput: false,
-        CommandLine: 'cmd /C wmic useraccount where name="' + escapeForCmd(this.username) + '" set PasswordExpires=false',
+        CommandLine: `powershell -ExecutionPolicy Bypass -Command "Set-LocalUser -Name '${this.username.replace(/'/g, "''")}' -PasswordNeverExpires $true -EA SilentlyContinue"`,
         Description: 'Password Never Expires'
       },
       {
@@ -624,14 +637,34 @@ export class UnattendedWindowsManager extends UnattendedManagerBase {
         Order: 4,
         Description: 'Install Virtio Drivers',
         RequiresUserInput: false,
-        CommandLine: 'msiexec /i E:\\virtio-win-gt-x64.msi /quiet /norestart'
+        CommandLine: this.registerOemScript('install-virtio-drivers.ps1', [
+          '$ErrorActionPreference = "Continue"',
+          'foreach ($d in @("D","E","F","G")) {',
+          '  $msi = "$d`:\\virtio-win-gt-x64.msi"',
+          '  if (Test-Path $msi) {',
+          '    Start-Process msiexec.exe -ArgumentList "/i", $msi, "/quiet", "/norestart" -Wait',
+          '    $viosockInf = "$d`:\\viosock\\w11\\amd64\\viosock.inf"',
+          '    if (Test-Path $viosockInf) { & pnputil.exe /add-driver $viosockInf /install | Out-Null }',
+          '    break',
+          '  }',
+          '}'
+        ].join('\r\n') + '\r\n')
       },
       {
         $: { 'wcm:action': 'add' },
         Order: 5,
         Description: 'Install Virtio Guest Tools',
         RequiresUserInput: false,
-        CommandLine: 'E:\\virtio-win-guest-tools.exe /quiet /norestart'
+        CommandLine: this.registerOemScript('install-virtio-guest-tools.ps1', [
+          '$ErrorActionPreference = "Continue"',
+          'foreach ($d in @("D","E","F","G")) {',
+          '  $qga = "$d`:\\guest-agent\\qemu-ga-x86_64.msi"',
+          '  if (Test-Path $qga) { Start-Process msiexec.exe -ArgumentList "/i", $qga, "/quiet", "/norestart" -Wait }',
+          '  $tools = "$d`:\\virtio-win-guest-tools.exe"',
+          '  if (Test-Path $tools) { Start-Process $tools -ArgumentList "/install", "/quiet", "/norestart" -Wait; break }',
+          '}',
+          'Start-Service -Name "QEMU-GA" -ErrorAction SilentlyContinue'
+        ].join('\r\n') + '\r\n')
       },
       {
         $: { 'wcm:action': 'add' },
@@ -673,10 +706,12 @@ export class UnattendedWindowsManager extends UnattendedManagerBase {
         Order: 11,
         Description: 'Create Public Desktop Shared and Client-Uploads folders',
         RequiresUserInput: false,
-        CommandLine: this.buildPowerShellScript([
+        CommandLine: this.registerOemScript('create-public-folders.ps1', [
           "New-Item -ItemType Directory -Force -Path 'C:\\Users\\Public\\Desktop\\Shared' | Out-Null",
-          "New-Item -ItemType Directory -Force -Path 'C:\\Users\\Public\\Desktop\\Client-Uploads' | Out-Null"
-        ])
+          "New-Item -ItemType Directory -Force -Path 'C:\\Users\\Public\\Desktop\\Client-Uploads' | Out-Null",
+          'powercfg /change standby-timeout-ac 0',
+          'powercfg /change monitor-timeout-ac 0'
+        ].join('\r\n') + '\r\n')
       }
     ]
 
@@ -719,7 +754,7 @@ export class UnattendedWindowsManager extends UnattendedManagerBase {
     const completeReport = this.createInstallLogCommand(
       nextOrder,
       'Report Windows unattended setup complete',
-      'complete',
+      'install_complete',
       'Windows unattended FirstLogon setup completed; restarting system'
     )
     if (completeReport) {
@@ -759,7 +794,7 @@ export class UnattendedWindowsManager extends UnattendedManagerBase {
     // literals + string concatenation avoid nesting double-quotes inside the outer
     // `-Command "..."` and the `$gw:` drive-qualifier ambiguity.
     const downloadViaGateway = (path: string, outFile: string): string =>
-      `powershell -Command "$gw=(Get-NetRoute -DestinationPrefix '0.0.0.0/0' -EA SilentlyContinue | Sort-Object RouteMetric | Select-Object -First 1 -ExpandProperty NextHop); if([string]::IsNullOrWhiteSpace($gw)){$gw='${fallbackHost}'}; Invoke-WebRequest -Uri ('http://' + $gw + ':${backendPort}/infiniservice/windows/${path}') -OutFile ${outFile}"`
+      `powershell -Command "$gw=(Get-NetRoute -DestinationPrefix '0.0.0.0/0' -EA SilentlyContinue | Sort-Object RouteMetric | Select-Object -First 1 -ExpandProperty NextHop); if([string]::IsNullOrWhiteSpace($gw)){$gw='${fallbackHost}'}; Invoke-WebRequest -UseBasicParsing -Uri ('http://' + $gw + ':${backendPort}/infiniservice/windows/${path}') -OutFile ${outFile}"`
 
     // Per-VM HMAC secret (hex). install-windows.ps1 reads it from the env var
     // and stores it in the service-private registry environment (ACL'd). We set
@@ -1105,7 +1140,8 @@ export class UnattendedWindowsManager extends UnattendedManagerBase {
               'NetKVM',
               'vioserial',
               'Balloon',
-              'viogpudo'
+              'viogpudo',
+              'viosock'
             ].map((driverDir, idx) => ({
               $: {
                 'wcm:action': 'add',
@@ -1347,6 +1383,7 @@ export class UnattendedWindowsManager extends UnattendedManagerBase {
    * @returns {Promise<string>} The generated configuration string.
    */
   async generateConfig (): Promise<string> {
+    this.oemScripts.clear()
     const builder = new Builder()
     const settings: UnattendSettingsPass[] = []
 
@@ -1378,6 +1415,24 @@ export class UnattendedWindowsManager extends UnattendedManagerBase {
    * @throws {Error} If the extraction directory does not exist.
    * @returns {Promise<void>} A Promise that resolves when the ISO image is created and the extracted directory is removed.
    */
+  protected override async addAutonistallConfigFile (
+    content: string,
+    extractDir: string,
+    fileName: string
+  ): Promise<void> {
+    await super.addAutonistallConfigFile(content, extractDir, fileName)
+    if (this.oemScripts.size > 0) {
+      // Windows Setup automatically copies `sources/$OEM$/$$/Setup/Scripts/*`
+      // from the install ISO to `C:\Windows\Setup\Scripts\` during WinPE.
+      const scriptsDir = path.join(extractDir, 'sources', '$OEM$', '$$', 'Setup', 'Scripts')
+      await fs.promises.mkdir(scriptsDir, { recursive: true })
+      for (const [scriptName, scriptBody] of this.oemScripts.entries()) {
+        await fs.promises.writeFile(path.join(scriptsDir, scriptName), scriptBody, 'utf8')
+      }
+      this.debug.debug(`Staged ${this.oemScripts.size} OEM setup script(s) into ${scriptsDir}`)
+    }
+  }
+
   async createISO (newIsoPath: string, extractDir: string) {
     // Ensure the extractDir exists and has content
     if (!fs.existsSync(extractDir)) {
@@ -1394,6 +1449,9 @@ export class UnattendedWindowsManager extends UnattendedManagerBase {
       'xorriso',
       '-as', 'mkisofs',
       '-iso-level', '4',
+      '-J',
+      '-joliet-long',
+      '-relaxed-filenames',
       '-l',
       '-R',
       '-D',
