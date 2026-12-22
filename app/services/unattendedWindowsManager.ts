@@ -645,6 +645,9 @@ export class UnattendedWindowsManager extends UnattendedManagerBase {
           '    Start-Process msiexec.exe -ArgumentList "/i", $msi, "/quiet", "/norestart" -Wait',
           '    $viosockInf = "$d`:\\viosock\\w11\\amd64\\viosock.inf"',
           '    if (Test-Path $viosockInf) { & pnputil.exe /add-driver $viosockInf /install | Out-Null }',
+          '    $ivshmemInf = "$d`:\\ivshmem\\w11\\amd64\\ivshmem.inf"',
+          '    if (-not (Test-Path $ivshmemInf)) { $ivshmemInf = "$d`:\\ivshmem\\w10\\amd64\\ivshmem.inf" }',
+          '    if (Test-Path $ivshmemInf) { & pnputil.exe /add-driver $ivshmemInf /install | Out-Null }',
           '    break',
           '  }',
           '}'
@@ -1141,7 +1144,8 @@ export class UnattendedWindowsManager extends UnattendedManagerBase {
               'vioserial',
               'Balloon',
               'viogpudo',
-              'viosock'
+              'viosock',
+              'ivshmem'
             ].map((driverDir, idx) => ({
               $: {
                 'wcm:action': 'add',
