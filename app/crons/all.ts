@@ -12,61 +12,97 @@ import CleanupStuckScripts from './CleanupStuckScripts'
 import AuditRetentionJob from './AuditRetention'
 import prisma from '../utils/database'
 import { getEventManager } from '../services/EventManager'
+import {
+  getLeaderElectionService,
+  type LeaderElectionService,
+  type LeaderTask
+} from '../services/ha/LeaderElectionService'
+import { getNodeFailoverService } from '../services/ha/NodeFailoverService'
 
 export interface CronHandles {
-  stop: () => void
+  stop: () => Promise<void>
 }
 
-export async function startCrons (): Promise<CronHandles> {
-  UpdateVmStatusJob.start()
-  UpdateGraphicsInformationJob.start()
-  PoolRefillJob.start()
-  DetectStuckInstallsJob.start()
-  DepartmentAutoSleepJob.start()
+/**
+ * Convenience hook for HA services (e.g. NodeFailoverService) to register a
+ * leader-gated periodic task on the shared LeaderElectionService.
+ */
+export function registerLeaderCronTask (
+  name: string,
+  task: LeaderTask,
+  leaderElection?: LeaderElectionService
+): () => void {
+  const election = leaderElection ?? getLeaderElectionService()
+  return election.registerLeaderTask(name, task)
+}
 
-  // Start health monitoring cron jobs
+export async function startCrons (leaderElection?: LeaderElectionService): Promise<CronHandles> {
+  const election = leaderElection ?? getLeaderElectionService()
+
+  // Prepare health monitoring & maintenance cron job instances once; their
+  // start/stop lifecycle is gated by LeaderElectionService so that in HA mode
+  // only the elected control-plane leader executes cluster crons.
   const eventManager = getEventManager()
   const processHealthQueueJob = createProcessHealthQueueJob(prisma, eventManager)
   const scheduleOverallScansJob = createScheduleOverallScansJob(prisma, eventManager)
   const metricsWatchdogJob = createMetricsWatchdogJob(prisma)
   const cleanupOrphanedHealthTasksJob = createCleanupOrphanedHealthTasksJob(prisma)
-
-  processHealthQueueJob.start()
-  scheduleOverallScansJob.start()
-  metricsWatchdogJob.start()
-  cleanupOrphanedHealthTasksJob.start()
-
-  // Start maintenance queue processing
   const maintenanceQueue = new ProcessMaintenanceQueue(prisma)
-  maintenanceQueue.start()
-
-  // Start stuck scripts cleanup (runs every 5 minutes)
   const cleanupStuckScripts = new CleanupStuckScripts(prisma)
-  cleanupStuckScripts.start()
-
-  // Start audit log retention & archiving (runs daily at 03:15 UTC)
   const auditRetention = new AuditRetentionJob(prisma)
-  auditRetention.start()
+
+  const startAllJobs = (): void => {
+    UpdateVmStatusJob.start()
+    UpdateGraphicsInformationJob.start()
+    PoolRefillJob.start()
+    DetectStuckInstallsJob.start()
+    DepartmentAutoSleepJob.start()
+    processHealthQueueJob.start()
+    scheduleOverallScansJob.start()
+    metricsWatchdogJob.start()
+    cleanupOrphanedHealthTasksJob.start()
+    maintenanceQueue.start()
+    cleanupStuckScripts.start()
+    auditRetention.start()
+  }
+
+  const stopAllJobs = (): void => {
+    UpdateVmStatusJob.stop()
+    UpdateGraphicsInformationJob.stop()
+    PoolRefillJob.stop()
+    DetectStuckInstallsJob.stop()
+    DepartmentAutoSleepJob.stop()
+    processHealthQueueJob.stop()
+    scheduleOverallScansJob.stop()
+    metricsWatchdogJob.stop()
+    cleanupOrphanedHealthTasksJob.stop()
+    maintenanceQueue.stop()
+    cleanupStuckScripts.stop()
+    auditRetention.stop()
+  }
 
   // NOTE: Script schedules do NOT use a cron job.
   // Periodic rescheduling is handled in-place by VirtioSocketWatcherService.handleScriptCompletion()
   // which updates the same execution record with new scheduledFor = lastExecutedAt + repeatIntervalMinutes.
   // This avoids creating duplicate execution records and maintains a single source of truth.
 
+  const unregister = election.registerLeaderTask('cluster-crons', {
+    start: startAllJobs,
+    stop: stopAllJobs
+  })
+
+  // Wire the 10-second leader-gated NodeFailoverService loop before starting leader election.
+  const failoverService = getNodeFailoverService(prisma)
+  failoverService.start()
+
+  await election.start()
+
   return {
-    stop: () => {
-      UpdateVmStatusJob.stop()
-      UpdateGraphicsInformationJob.stop()
-      PoolRefillJob.stop()
-      DetectStuckInstallsJob.stop()
-      DepartmentAutoSleepJob.stop()
-      processHealthQueueJob.stop()
-      scheduleOverallScansJob.stop()
-      metricsWatchdogJob.stop()
-      cleanupOrphanedHealthTasksJob.stop()
-      maintenanceQueue.stop()
-      cleanupStuckScripts.stop()
-      auditRetention.stop()
+    stop: async () => {
+      unregister()
+      failoverService.stop()
+      stopAllJobs()
+      await election.stop()
     }
   }
 }

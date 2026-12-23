@@ -529,7 +529,7 @@ export class ConnectionManager {
           this.debug.debug(`Error context: attempts=${connection.reconnectAttempts}, quality=${connection.connectionQuality}, stability=${connection.connectionStabilityScore}`)
           // Only show diagnostic help on first error
           if (connection.reconnectAttempts === 0) {
-            this.debug.info(`💡 To diagnose: virsh qemu-agent-command ${vmId} '{"execute":"guest-exec","arguments":{"path":"systemctl","arg":["status","infiniservice"]}}'`)
+            this.debug.info(`💡 To diagnose: virsh qemu-agent-command ${vmId} '{"execute":"guest-exec","arguments":{"path":"systemctl","arg":["status","infinibay-agent"]}}' (or legacy "infiniservice")`)
           }
         } else if (errorType === 'ECONNREFUSED') {
           this.debug.warn(`Connection refused for VM ${vmId}. InfiniService may not be listening on the socket.`)

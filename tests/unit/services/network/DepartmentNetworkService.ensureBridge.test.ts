@@ -16,7 +16,7 @@ const mockCreate = jest.fn()
 const mockAssignIP = jest.fn()
 const mockHasMasquerade = jest.fn()
 const mockAddMasquerade = jest.fn()
-jest.mock('@infinibay/infinization', () => {
+jest.mock('@infinibay/core', () => {
   class KeyedMutex {
     chains = new Map<string, Promise<unknown>>()
     async runExclusive<T> (key: string, fn: () => Promise<T>): Promise<T> {

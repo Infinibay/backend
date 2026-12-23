@@ -1,6 +1,10 @@
 import { PrismaClient, Prisma } from '@prisma/client'
 import { emitNodesChanged } from '../NodesEventManager'
 import { upsertNodeUnderlay, type NodeUnderlayReport } from './NodeEnrollmentService'
+import { NODE_STALE_AFTER_MS } from './NodeCapacity'
+
+export const VALID_HA_FENCING_MODES = new Set(['manual', 'self_fence', 'watchdog', 'ipmi'] as const)
+export type HaFencingMode = 'manual' | 'self_fence' | 'watchdog' | 'ipmi'
 
 /**
  * Hardware summary an agent reports with each heartbeat. Mirrors the shape
@@ -28,6 +32,8 @@ export interface NodeHeartbeatPayload {
   /** Department-overlay endpoint (07-networking.md §1). Re-reported each lease
    *  renewal so the master picks up a data-NIC change and re-fans the peer set. */
   underlay?: NodeUnderlayReport
+  /** Reported HA fencing capability from the compute agent (Spec 01 §4.1C). */
+  haFencingMode?: string | null
 }
 
 /**
@@ -66,13 +72,25 @@ export class NodeHeartbeatService {
     // 'compute'.
     const role = 'compute'
     const now = new Date()
+    const leaseExpiresAt = new Date(now.getTime() + NODE_STALE_AFTER_MS)
+    const reportedFencingMode =
+      typeof payload.haFencingMode === 'string' && VALID_HA_FENCING_MODES.has(payload.haFencingMode as HaFencingMode)
+        ? (payload.haFencingMode as HaFencingMode)
+        : undefined
 
     const existing = await this.prisma.node.findFirst({
       where: { name: payload.name },
-      select: { id: true }
+      select: { id: true, haFencingMode: true, bmcEndpoint: true }
     })
 
     if (existing) {
+      // Preserve admin-configured IPMI/Redfish fencing even when the agent reports
+      // its local userspace/watchdog fencing mode.
+      const nextFencingMode =
+        existing.haFencingMode === 'ipmi' && existing.bmcEndpoint
+          ? 'ipmi'
+          : (reportedFencingMode ?? existing.haFencingMode)
+
       await this.prisma.node.update({
         where: { id: existing.id },
         data: {
@@ -84,7 +102,10 @@ export class NodeHeartbeatService {
           cores: hw.cores,
           currentRaid: hw.currentRaid,
           cpuFlags: hw.cpuFlags,
-          lastHeartbeat: now
+          lastHeartbeat: now,
+          leaseExpiresAt,
+          fencedAt: null,
+          haFencingMode: nextFencingMode
         }
       })
       await upsertNodeUnderlay(this.prisma, existing.id, payload.underlay)
@@ -106,7 +127,9 @@ export class NodeHeartbeatService {
         currentRaid: hw.currentRaid,
         cpuFlags: hw.cpuFlags,
         maintenanceMode: false,
-        lastHeartbeat: now
+        lastHeartbeat: now,
+        leaseExpiresAt,
+        haFencingMode: reportedFencingMode ?? 'manual'
       }
     })
     await upsertNodeUnderlay(this.prisma, node.id, payload.underlay)

@@ -1,60 +1,54 @@
-# Infinibay Backend
+# Infinibay Backend (`@infinibay/backend`)
 
-GraphQL API backend for Infinibay, a virtualization management platform designed for simplicity.
+GraphQL API and orchestration backend for [Infinibay](https://github.com/infinibay/infinibay), a self-hosted virtual desktop (VDI) platform designed for simplicity.
 
 ## Overview
 
-This repository contains the backend API server for Infinibay. It provides a GraphQL interface for managing virtual machines, networks, storage, and user authentication through libvirt.
+This repository contains the backend API server for **Infinibay**. It provides a GraphQL and HTTP interface for managing virtual machines, networks, storage, high availability, user authentication, and guest telemetry through **Infinibay Core** (`@infinibay/core`) and **Infinibay Agent**.
 
-**Important:** This is a component of the Infinibay system and is not intended to be installed standalone. The backend runs as part of a containerized infrastructure orchestrated by LXD.
+**Important:** This is a component of the Infinibay platform and is deployed as part of the containerized Docker Compose stack in [github.com/infinibay/infinibay](https://github.com/infinibay/infinibay).
 
 ## Tech Stack
 
-- **Runtime:** Node.js 18+
-- **API:** Apollo Server 4 (GraphQL)
+- **Runtime:** Node.js 22+
+- **API:** Apollo Server 5 (GraphQL) + Express 5
 - **Database:** PostgreSQL (via Prisma 6)
-- **Virtualization:** Native libvirt bindings (Rust/NAPI-RS via `@infinibay/libvirt-node`)
-- **Real-time:** Socket.io for WebSocket events
+- **Virtualization Engine:** **Infinibay Core** (`@infinibay/core` — native QEMU/KVM + QMP orchestration)
+- **Guest Agent:** **Infinibay Agent** (over VirtIO serial `org.infinibay.agent`)
+- **GPU Streaming:** **InfiniGPU** (`infinigpu-host` + Infinibay Client)
+- **Real-time:** Socket.io & `graphql-ws`
 
-## Installation
+## Installation & Deployment
 
-Infinibay backend is deployed automatically as part of the complete system. Choose your installation method:
+Infinibay Backend is deployed automatically as part of the complete Infinibay stack via Docker Compose:
 
-### Production Installation (Recommended)
-Use the automated installer for Ubuntu 22.04+ systems:
 ```bash
-git clone https://github.com/Infinibay/installer
-cd installer
-./setup.sh
+git clone https://github.com/infinibay/infinibay
+cd infinibay
+./infinibay-init.sh --prod
 ```
 
-See the [installer repository](https://github.com/Infinibay/installer) for full documentation.
+For local development with hot reload:
 
-### LXD-based Deployment (Alternative)
-For simplified deployment using LXD containers:
 ```bash
-git clone https://github.com/Infinibay/lxd
-cd lxd
-sudo ./setup.sh
-./run.sh
+./dev.sh start
 ```
 
-See the [lxd repository](https://github.com/Infinibay/lxd) for LXD-based deployment and usage.
+See the [Infinibay repository](https://github.com/infinibay/infinibay) for full production, HA, and GPU deployment documentation.
 
 ## Development
 
-For developers contributing to the backend:
-
 ### Prerequisites
-- Node.js 18+
-- PostgreSQL 14+
-- libvirt with qemu/kvm
+- Node.js 22+
+- PostgreSQL 16+
+- QEMU/KVM + nftables (on Linux hosts)
+- Sibling `../core` (`@infinibay/core`) built via `npm run build`
 
 ### Local Setup
 ```bash
 npm install
 cp .env.example .env
-# Edit .env with your database credentials
+# Edit .env with your database credentials and INFINIBAY_* settings
 
 # Run migrations
 npm run db:migrate
@@ -67,17 +61,12 @@ npm run dev
 ```
 
 ### Key Commands
-- `npm run dev` - Start development server with hot reload
-- `npm run db:migrate` - Run Prisma migrations
-- `npm run db:seed` - Seed database with initial data
-- `npm test` - Run test suite
-- `npm run cleanup:nwfilters` - Clean orphaned network filters
-
-## Production Operations
-
-For multi-node rollout, migrations, node maintenance, cold VM migration, Active Directory/LDAP and enterprise permissions, see [docs/production-operations.md](../docs/production-operations.md).
-
-See [backend/CLAUDE.md](./CLAUDE.md) for architecture details and development patterns.
+- `npm run dev` — Start development server with hot reload
+- `npm run build` — Compile TypeScript (`tsc && tsc-alias`)
+- `npm run db:migrate` — Run Prisma migrations
+- `npm run db:seed` — Seed database with initial data
+- `npm test` — Run Jest test suite
+- `npm run preflight` — Run production preflight checks
 
 ## GraphQL API
 
@@ -89,11 +78,13 @@ The API is available at `http://localhost:4000/graphql` when running.
 
 ## License
 
-[Your License]
+AGPL-3.0-or-later — see [LICENSE](./LICENSE).
 
 ## Links
 
-- [Infinibay Website](https://infinibay.com)
-- [Installer Repository](https://github.com/Infinibay/installer)
-- [LXD Development Repository](https://github.com/Infinibay/lxd)
-- [Frontend Repository](https://github.com/Infinibay/frontend)
+- [Infinibay Website](https://infinibay.net)
+- [Infinibay Platform (Docker Compose & Docs)](https://github.com/infinibay/infinibay)
+- [Infinibay Core](https://github.com/infinibay/core)
+- [Infinibay Agent](https://github.com/infinibay/agent)
+- [InfiniGPU & Infinibay Client](https://github.com/infinibay/infinigpu)
+- [Infinibay Web (Frontend)](https://github.com/infinibay/frontend)

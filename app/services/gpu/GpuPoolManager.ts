@@ -236,7 +236,13 @@ export class GpuPoolManager {
     try {
       const controller = new AbortController()
       const timer = setTimeout(() => controller.abort(), 1500)
+      const secret = process.env.INFINIGPU_SESSION_SECRET || process.env.TOKENKEY || ''
+      const headers: Record<string, string> = {}
+      if (secret) {
+        headers['X-InfiniGPU-Secret'] = secret
+      }
       const res = await fetch(`${baseUrl.replace(/\/+$/, '')}/telemetry`, {
+        headers,
         signal: controller.signal
       })
       clearTimeout(timer)

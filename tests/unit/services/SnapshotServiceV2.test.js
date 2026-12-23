@@ -25,7 +25,7 @@ const mockSnapshotManager = {
     snapshotExists: jest.fn()
 };
 // Mock infinization
-jest.mock('@infinibay/infinization', () => ({
+jest.mock('@infinibay/core', () => ({
     SnapshotManager: jest.fn().mockImplementation(() => mockSnapshotManager),
     StorageError: class StorageError extends Error {
         constructor(message) {

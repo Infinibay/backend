@@ -1,5 +1,5 @@
 import { PrismaClient } from '@prisma/client'
-import { TapDeviceManager, generateVMChainName } from '@infinibay/infinization'
+import { TapDeviceManager, generateVMChainName } from '@infinibay/core'
 
 import logger from '@main/logger'
 import { sanitizeErrorForUser } from '@utils/sanitizeError'

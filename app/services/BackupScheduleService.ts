@@ -15,7 +15,7 @@
 
 import path from 'path'
 
-import { BackupType, BackupCompression, DEFAULT_BACKUP_DIR } from '@infinibay/infinization'
+import { BackupType, BackupCompression, DEFAULT_BACKUP_DIR } from '@infinibay/core'
 import type { PrismaClient, BackupSchedule as PrismaSchedule, Prisma } from '@prisma/client'
 
 import logger from '@main/logger'

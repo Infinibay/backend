@@ -475,7 +475,7 @@ export class VirtioSocketWatcherService extends EventEmitter {
   private async sendSignedToNode(vmId: string, message: OutboundMessage): Promise<void> {
     const envelope = signForVm(vmId, message)
     if (!envelope) {
-      throw new Error('INFINISERVICE_HMAC_MASTER_SECRET is not set — cannot sign agent commands for node-hosted VMs')
+      throw new Error('INFINIBAY_AGENT_HMAC_SECRET is not set — cannot sign agent commands for node-hosted VMs')
     }
     const rc = this.remoteConnections.get(vmId)
     if (!rc) throw new Error(`No remote connection for VM ${vmId}`)
@@ -557,7 +557,7 @@ export class VirtioSocketWatcherService extends EventEmitter {
       if (!this.warnedNoAgentSecret) {
         this.warnedNoAgentSecret = true
         this.debug.error(
-          'INFINISERVICE_HMAC_MASTER_SECRET is not set: cannot sign agent messages. ' +
+          'INFINIBAY_AGENT_HMAC_SECRET is not set: cannot sign agent messages. ' +
           'All host→agent commands are being withheld (the agent rejects unsigned messages). ' +
           'Configure the master secret to enable command delivery.'
         )

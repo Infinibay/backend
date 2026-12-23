@@ -1,25 +1,26 @@
 import fs from 'fs'
+import os from 'os'
+import net from 'net'
 import path from 'path'
+import crypto from 'crypto'
 import forge from 'node-forge'
 import logger from '@main/logger'
 import { certFingerprint, certExpiresWithinDays, csrPublicKeyFingerprint } from './clusterCrypto'
 import type { ClusterIdentity } from './clusterMtls'
 
 /**
- * Multi-node Phase 2 (onboarding): the cluster's private Certificate Authority.
+ * Multi-node Phase 2 (onboarding) + HA Control Plane Virtual Identity (Spec 01 §4.1A):
+ * the cluster's private Certificate Authority.
  *
- * The master is the sole CA. On first use it generates a long-lived self-signed
- * CA keypair (persisted with the same load-or-create discipline as the host HMAC
- * master secret — the key never leaves the master host). When an admin APPROVES a
- * node's join (after the SAS double-verification), the master signs the node's
- * CSR into a short-lived client certificate whose identity (CN) is the
- * master-decided node name — NOT the self-asserted CN in the CSR. That cert is
- * what the node presents for mTLS on every cluster RPC, replacing the shared
- * bootstrap token and closing the nodeName-spoofing gap.
+ * In HA mode (`INFINIBAY_CLUSTER_MODE=ha`) or when `INFINIBAY_CONTROL_PLANE_CN` is set,
+ * the control-plane leaf certificate uses a virtual cluster CN (default
+ * `infinibay-control-plane`) and includes Subject Alternative Names (SANs) for the
+ * floating VIP (`INFINIBAY_VIP`) and any configured extra SANs. This lets standby
+ * control-plane nodes serve a valid mTLS certificate on VIP takeover without
+ * re-enrolling compute agents.
  *
- * The CA cert fingerprint is pinned out-of-band by joining nodes (it is mixed
- * into the SAS code), so a MITM that swaps the CA is detected by the human
- * comparing the short code on the node terminal and in the master UI.
+ * All key/cert writes use atomic temp-file + chmod + rename so `caDir` can safely
+ * reside on a shared NFSv4 mount with strict `0600` private key permissions.
  */
 
 export interface IssuedCert {
@@ -31,6 +32,19 @@ export interface IssuedCert {
   notAfter: string
 }
 
+export interface MasterIdentityOptions {
+  /** Floating VIP IP or FQDN to embed as a SAN (defaults to process.env.INFINIBAY_VIP). */
+  vip?: string
+  /** Additional DNS/IP SANs to embed (defaults to process.env.INFINIBAY_CONTROL_PLANE_SANS). */
+  extraSans?: string[]
+}
+
+interface ForgeAltName {
+  type: 2 | 7
+  value?: string
+  ip?: string
+}
+
 const CA_KEY_FILE = 'cluster-ca-key.pem'
 const CA_CERT_FILE = 'cluster-ca-cert.pem'
 // The master's own leaf identity (used as BOTH the cluster mTLS server cert and
@@ -39,6 +53,8 @@ const CA_CERT_FILE = 'cluster-ca-cert.pem'
 const MASTER_KEY_FILE = 'cluster-master-key.pem'
 const MASTER_CERT_FILE = 'cluster-master-cert.pem'
 
+export const DEFAULT_VIRTUAL_CONTROL_PLANE_CN = 'infinibay-control-plane'
+
 // Validity windows. The CA is long-lived (cluster lifetime); node + master leaves
 // are shorter-lived and re-minted as they approach expiry.
 const CA_VALIDITY_YEARS = 10
@@ -46,6 +62,100 @@ const NODE_CERT_VALIDITY_DAYS = 365
 // Re-mint the master's own leaf this many days before it expires, so a
 // long-running cluster never hits a fixed-date outage on the OPS channel.
 const MASTER_CERT_RENEW_BEFORE_DAYS = 30
+
+/**
+ * Resolve the Common Name for the control plane's mTLS server/client leaf certificate.
+ * - Explicit `INFINIBAY_CONTROL_PLANE_CN` always wins.
+ * - In HA mode (`INFINIBAY_CLUSTER_MODE=ha`), defaults to `infinibay-control-plane`
+ *   so any standby node taking over the VIP presents the exact same CN.
+ * - In single-node mode, preserves backwards compatibility with `INFINIBAY_NODE_NAME || os.hostname()`.
+ */
+export function resolveControlPlaneCn (overrideCn?: string): string {
+  const explicit = overrideCn?.trim()
+  if (explicit) return explicit
+  const envCn = process.env.INFINIBAY_CONTROL_PLANE_CN?.trim()
+  if (envCn) return envCn
+  if ((process.env.INFINIBAY_CLUSTER_MODE ?? '').toLowerCase() === 'ha') {
+    return DEFAULT_VIRTUAL_CONTROL_PLANE_CN
+  }
+  return process.env.INFINIBAY_NODE_NAME || os.hostname()
+}
+
+function parseCsvSans (raw?: string): string[] {
+  if (!raw) return []
+  return raw.split(',').map(s => s.trim()).filter(Boolean)
+}
+
+function buildAltNames (commonName: string, vip?: string, extraSans: string[] = []): ForgeAltName[] {
+  const entries = [commonName, ...(vip ? [vip] : []), ...extraSans]
+    .map(v => v.trim())
+    .filter(Boolean)
+
+  const seen = new Set<string>()
+  const result: ForgeAltName[] = []
+
+  for (const entry of entries) {
+    const isIp = net.isIP(entry) !== 0
+    const dedupeKey = `${isIp ? 'ip' : 'dns'}:${entry.toLowerCase()}`
+    if (seen.has(dedupeKey)) continue
+    seen.add(dedupeKey)
+    if (isIp) {
+      result.push({ type: 7, ip: entry })
+    } else {
+      result.push({ type: 2, value: entry })
+    }
+  }
+  return result
+}
+
+function certMatchesIdentity (certPem: string, keyPem: string, expectedCn: string, expectedAltNames: ForgeAltName[]): boolean {
+  try {
+    // Ensure key and cert actually match (guards against torn writes on shared mounts).
+    if (!new crypto.X509Certificate(certPem).checkPrivateKey(crypto.createPrivateKey(keyPem))) {
+      return false
+    }
+    const cert = forge.pki.certificateFromPem(certPem)
+    const cnAttr = cert.subject.getField('CN')
+    if (!cnAttr || cnAttr.value !== expectedCn) {
+      return false
+    }
+    if (expectedAltNames.length === 0) {
+      return true
+    }
+    const sanExt = cert.getExtension('subjectAltName') as { altNames?: Array<{ type: number, value?: string, ip?: string }> } | null
+    const actual = sanExt?.altNames ?? []
+    for (const wanted of expectedAltNames) {
+      const found = actual.some(a => {
+        if (wanted.type === 7) return a.type === 7 && (a.ip === wanted.ip || a.value === wanted.ip)
+        return a.type === 2 && (a.value ?? '').toLowerCase() === (wanted.value ?? '').toLowerCase()
+      })
+      if (!found) return false
+    }
+    return true
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Atomic file write with explicit permission enforcement (`0600` for private keys,
+ * `0644` for public certs). Safe on shared NFSv4 mounts because readers see either
+ * the previous complete file or the new complete file, never a half-written PEM.
+ */
+function writeFileAtomic (targetPath: string, content: string, mode: number): void {
+  const dir = path.dirname(targetPath)
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 })
+  const tmpName = `.${path.basename(targetPath)}.tmp-${process.pid}-${crypto.randomBytes(6).toString('hex')}`
+  const tmpPath = path.join(dir, tmpName)
+  try {
+    fs.writeFileSync(tmpPath, content, { mode })
+    fs.chmodSync(tmpPath, mode)
+    fs.renameSync(tmpPath, targetPath)
+  } catch (err) {
+    try { fs.unlinkSync(tmpPath) } catch { /* ignore */ }
+    throw err
+  }
+}
 
 export class ClusterCA {
   private readonly caDir: string
@@ -61,7 +171,8 @@ export class ClusterCA {
 
   /**
    * Load the CA from disk, or generate + persist it on first use. Idempotent:
-   * once loaded it is cached in-process. The private key file is written 0600.
+   * once loaded it is cached in-process. The private key file is written atomically
+   * with mode `0600` so shared-mount HA deployments remain race-free and secure.
    */
   loadOrCreate (): void {
     if (this.caCert && this.caKey) return
@@ -92,8 +203,16 @@ export class ClusterCA {
     cert.sign(keys.privateKey, forge.md.sha256.create())
 
     fs.mkdirSync(this.caDir, { recursive: true, mode: 0o700 })
-    fs.writeFileSync(this.keyPath(), forge.pki.privateKeyToPem(keys.privateKey), { mode: 0o600 })
-    fs.writeFileSync(this.certPath(), forge.pki.certificateToPem(cert), { mode: 0o644 })
+    // Re-check immediately before atomic commit in case a peer control-plane node
+    // on the same shared mount finished initializing the CA while we generated RSA keys.
+    if (fs.existsSync(this.keyPath()) && fs.existsSync(this.certPath())) {
+      this.caKey = forge.pki.privateKeyFromPem(fs.readFileSync(this.keyPath(), 'utf8')) as forge.pki.rsa.PrivateKey
+      this.caCert = forge.pki.certificateFromPem(fs.readFileSync(this.certPath(), 'utf8'))
+      return
+    }
+
+    writeFileAtomic(this.keyPath(), forge.pki.privateKeyToPem(keys.privateKey), 0o600)
+    writeFileAtomic(this.certPath(), forge.pki.certificateToPem(cert), 0o644)
 
     this.caKey = keys.privateKey
     this.caCert = cert
@@ -138,37 +257,49 @@ export class ClusterCA {
   }
 
   /**
-   * The master's own mTLS identity (key + leaf cert + CA), load-or-created under
-   * the CA dir. Used as the cluster mTLS server certificate AND as the client
+   * The control plane's own mTLS identity (key + leaf cert + CA), load-or-created
+   * under the CA dir. Used as the cluster mTLS server certificate AND as the client
    * certificate for master→agent verb calls (the leaf carries serverAuth +
-   * clientAuth). CN is the master node name so an agent can pin it.
+   * clientAuth).
+   *
+   * In HA mode, pass `resolveControlPlaneCn()` (e.g. `infinibay-control-plane`) and
+   * `INFINIBAY_VIP` so the leaf includes the virtual CN and VIP IP SAN. If the
+   * persisted leaf's CN or SANs no longer match (e.g. after upgrading to HA or
+   * changing the VIP), it is automatically re-minted atomically.
    */
-  getMasterIdentity (masterName: string): ClusterIdentity {
+  getMasterIdentity (masterName?: string, opts: MasterIdentityOptions = {}): ClusterIdentity {
     this.loadOrCreate()
+    const cn = resolveControlPlaneCn(masterName)
+    const vip = (opts.vip ?? process.env.INFINIBAY_VIP ?? '').trim() || undefined
+    const extraSans = opts.extraSans ?? parseCsvSans(process.env.INFINIBAY_CONTROL_PLANE_SANS)
+    const altNames = buildAltNames(cn, vip, extraSans)
+
     const keyPath = path.join(this.caDir, MASTER_KEY_FILE)
     const certPath = path.join(this.caDir, MASTER_CERT_FILE)
     const ca = this.getCaCertPem()
 
-    // Reuse the persisted leaf UNLESS it is missing or within the renewal window —
-    // returning a stale/expired leaf would break the OPS channel cluster-wide at a
-    // fixed date (the same leaf is the mTLS server cert AND the master→agent client
-    // cert), so re-mint proactively.
+    // Reuse the persisted leaf UNLESS it is missing, near expiry, mismatched key/cert,
+    // or missing the required CN / VIP SANs.
     if (fs.existsSync(keyPath) && fs.existsSync(certPath)) {
+      const keyPem = fs.readFileSync(keyPath, 'utf8')
       const certPem = fs.readFileSync(certPath, 'utf8')
-      if (!ClusterCA.expiresWithinDays(certPem, MASTER_CERT_RENEW_BEFORE_DAYS)) {
-        return { key: fs.readFileSync(keyPath, 'utf8'), cert: certPem, ca }
+      const notExpiring = !ClusterCA.expiresWithinDays(certPem, MASTER_CERT_RENEW_BEFORE_DAYS)
+      if (notExpiring && certMatchesIdentity(certPem, keyPem, cn, altNames)) {
+        return { key: keyPem, cert: certPem, ca }
       }
-      logger.info('🔐 Cluster master identity is at/near expiry — re-minting')
+      logger.info(`🔐 Cluster master identity requires re-mint (CN=${cn}${vip ? `, VIP=${vip}` : ''})`)
     }
 
     const keys = forge.pki.rsa.generateKeyPair(2048)
-    const cert = this.signLeaf(keys.publicKey, masterName)
+    const cert = this.signLeaf(keys.publicKey, cn, altNames)
     const keyPem = forge.pki.privateKeyToPem(keys.privateKey)
     const certPem = forge.pki.certificateToPem(cert)
-    fs.mkdirSync(this.caDir, { recursive: true, mode: 0o700 })
-    fs.writeFileSync(keyPath, keyPem, { mode: 0o600 })
-    fs.writeFileSync(certPath, certPem, { mode: 0o644 })
-    logger.info(`🔐 Cluster master identity minted (CN=${masterName}, valid ${NODE_CERT_VALIDITY_DAYS}d)`)
+
+    writeFileAtomic(keyPath, keyPem, 0o600)
+    writeFileAtomic(certPath, certPem, 0o644)
+
+    const sanSummary = altNames.map(a => a.ip ?? a.value).join(', ')
+    logger.info(`🔐 Cluster master identity minted (CN=${cn}, SANs=[${sanSummary}], valid ${NODE_CERT_VALIDITY_DAYS}d)`)
     return { key: keyPem, cert: certPem, ca }
   }
 
@@ -180,9 +311,13 @@ export class ClusterCA {
   /**
    * Mint a CA-signed leaf certificate (cA:false, digitalSignature/keyEncipherment,
    * extKeyUsage clientAuth+serverAuth) for `commonName`, valid NODE_CERT_VALIDITY_DAYS.
-   * Shared by node-cert issuance and the master's own identity.
+   * Optionally embeds Subject Alternative Names (DNS / IP SANs, e.g. cluster VIP).
    */
-  private signLeaf (publicKey: forge.pki.PublicKey, commonName: string): forge.pki.Certificate {
+  private signLeaf (
+    publicKey: forge.pki.PublicKey,
+    commonName: string,
+    altNames?: ForgeAltName[]
+  ): forge.pki.Certificate {
     const cert = forge.pki.createCertificate()
     cert.publicKey = publicKey
     cert.serialNumber = '00' + forge.util.bytesToHex(forge.random.getBytesSync(16))
@@ -191,11 +326,16 @@ export class ClusterCA {
     cert.validity.notAfter.setDate(cert.validity.notBefore.getDate() + NODE_CERT_VALIDITY_DAYS)
     cert.setSubject([{ name: 'commonName', value: commonName }])
     cert.setIssuer(this.caCert!.subject.attributes)
-    cert.setExtensions([
+
+    const extensions: Array<Record<string, unknown>> = [
       { name: 'basicConstraints', cA: false, critical: true },
       { name: 'keyUsage', digitalSignature: true, keyEncipherment: true, critical: true },
       { name: 'extKeyUsage', clientAuth: true, serverAuth: true }
-    ])
+    ]
+    if (altNames && altNames.length > 0) {
+      extensions.push({ name: 'subjectAltName', altNames })
+    }
+    cert.setExtensions(extensions)
     cert.sign(this.caKey!, forge.md.sha256.create())
     return cert
   }

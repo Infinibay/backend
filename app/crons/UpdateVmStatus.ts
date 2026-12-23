@@ -6,8 +6,8 @@
  */
 import logger from '@main/logger'
 import { CronJob } from 'cron'
-import { StateSync, isValidQMPStatus } from '@infinibay/infinization'
-import type { DatabaseAdapter, DBVMStatus, QMPVMStatus } from '@infinibay/infinization'
+import { StateSync, isValidQMPStatus } from '@infinibay/core'
+import type { DatabaseAdapter, DBVMStatus, QMPVMStatus } from '@infinibay/core'
 import prisma from '../utils/database'
 import { getEventManager } from '../services/EventManager'
 import { getVMHealthQueueManager } from '../services/VMHealthQueueManager'

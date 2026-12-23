@@ -1,7 +1,7 @@
 import 'reflect-metadata'
 import { QemuGuestAgentService } from '@services/QemuGuestAgentService'
 import { getInfinization } from '@services/InfinizationService'
-import { Infinization } from '@infinibay/infinization'
+import { Infinization } from '@infinibay/core'
 
 // Mock dependencies
 jest.mock('@services/InfinizationService', () => ({
@@ -273,20 +273,70 @@ describe('QemuGuestAgentService', () => {
       const result = await service.checkInfiniService(vmId)
 
       expect(result.diagnostics).toContainEqual(
-        expect.stringContaining('1. Check if InfiniService is installed')
+        expect.stringContaining('1. Check if Infinibay Agent is installed')
       )
       expect(result.diagnostics).toContainEqual(
         expect.stringContaining('2. Check if socket file exists in VM')
       )
       expect(result.diagnostics).toContainEqual(
-        expect.stringContaining('3. Check InfiniService logs')
+        expect.stringContaining('3. Check Infinibay Agent logs')
       )
       expect(result.diagnostics).toContainEqual(
         expect.stringContaining('4. Check if virtio-serial device is available')
       )
       expect(result.diagnostics).toContainEqual(
-        expect.stringContaining('5. Install InfiniService if missing')
+        expect.stringContaining('5. Install Infinibay Agent if missing')
       )
+    })
+
+    it('should prefer infinibay-agent when installed and running without falling back', async () => {
+      const execSpy = jest.spyOn(service, 'executeCommand').mockResolvedValueOnce({
+        success: true,
+        output: '● infinibay-agent.service - Infinibay Agent\n   Active: active (running)'
+      })
+
+      const result = await service.checkInfiniService(vmId)
+
+      expect(execSpy).toHaveBeenCalledTimes(1)
+      expect(execSpy).toHaveBeenCalledWith(vmId, 'systemctl', ['status', 'infinibay-agent'])
+      expect(result.installed).toBe(true)
+      expect(result.running).toBe(true)
+      execSpy.mockRestore()
+    })
+
+    it('should detect installed-but-stopped infinibay-agent without overwriting via fallback', async () => {
+      const execSpy = jest.spyOn(service, 'executeCommand').mockResolvedValueOnce({
+        success: false,
+        output: '● infinibay-agent.service - Infinibay Agent\n   Loaded: loaded\n   Active: inactive (dead)'
+      })
+
+      const result = await service.checkInfiniService(vmId)
+
+      expect(execSpy).toHaveBeenCalledTimes(1)
+      expect(result.installed).toBe(true)
+      expect(result.running).toBe(false)
+      execSpy.mockRestore()
+    })
+
+    it('should fall back to legacy infiniservice when infinibay-agent is not found', async () => {
+      const execSpy = jest.spyOn(service, 'executeCommand')
+        .mockResolvedValueOnce({
+          success: false,
+          output: 'Unit infinibay-agent.service could not be found.'
+        })
+        .mockResolvedValueOnce({
+          success: true,
+          output: '● infiniservice.service - Legacy Agent\n   Active: active (running)'
+        })
+
+      const result = await service.checkInfiniService(vmId)
+
+      expect(execSpy).toHaveBeenCalledTimes(2)
+      expect(execSpy).toHaveBeenNthCalledWith(1, vmId, 'systemctl', ['status', 'infinibay-agent'])
+      expect(execSpy).toHaveBeenNthCalledWith(2, vmId, 'systemctl', ['status', 'infiniservice'])
+      expect(result.installed).toBe(true)
+      expect(result.running).toBe(true)
+      execSpy.mockRestore()
     })
 
     it('should handle exceptions during check', async () => {

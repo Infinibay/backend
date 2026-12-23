@@ -33,8 +33,8 @@ import {
   getInstallationTimeout,
   isValidOSType,
   OS_INSTALLATION_TIMEOUTS
-} from '@infinibay/infinization'
-import type { OSType } from '@infinibay/infinization'
+} from '@infinibay/core'
+import type { OSType } from '@infinibay/core'
 import prisma from '../utils/database'
 import { getEventManager } from '../services/EventManager'
 import { getInfinization, getInfinizationConfig } from '../services/InfinizationService'

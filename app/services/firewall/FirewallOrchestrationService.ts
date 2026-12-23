@@ -1,6 +1,6 @@
 import { FirewallRule, PrismaClient } from '@prisma/client'
 
-import { type FirewallApplyResult } from '@infinibay/infinization'
+import { type FirewallApplyResult } from '@infinibay/core'
 import logger from '@main/logger'
 import { sanitizeErrorForUser } from '@utils/sanitizeError'
 import { FirewallRuleService } from './FirewallRuleService'

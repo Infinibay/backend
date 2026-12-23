@@ -14,9 +14,11 @@ let heartbeatTimer: NodeJS.Timeout | null = null
  *
  * Idempotent and best-effort: a failure here must never block server startup.
  */
+const LOCAL_HEARTBEAT_ROLES = new Set(['master', 'all-in-one', 'control-plane'])
+
 export async function startClusterHeartbeat (prisma: PrismaClient): Promise<void> {
   const role = (process.env.INFINIBAY_NODE_ROLE || 'master').toLowerCase()
-  if (role !== 'master') {
+  if (!LOCAL_HEARTBEAT_ROLES.has(role)) {
     logger.info(`Cluster heartbeat: role=${role}; the standalone agent owns heartbeats on non-master nodes`)
     return
   }

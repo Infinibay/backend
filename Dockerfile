@@ -1,19 +1,18 @@
 # Infinibay backend — multi-stage image.
 #
-#   target: dev   Hot-reload development. No source is baked in; the lxd dev
-#                 stack bind-mounts this repo (and the infinization sibling) and
-#                 runs the hot-reload entrypoint. This is what `lxd` builds today.
-#                   build.context = this repo, target = dev   (see ../lxd)
+#   target: dev   Hot-reload development. No source is baked in; the compose dev
+#                 stack bind-mounts this repo (and the core sibling) and
+#                 runs the hot-reload entrypoint.
+#                   build.context = this repo, target = dev
 #
-#   target: prod  Compiled image (mirrors the LXD production run: tsc + tsc-alias
-#                 build → node dist/index.js). Because the backend
-#                 depends on @infinibay/infinization through "file:../infinization",
-#                 the prod target must be built from the MONOREPO ROOT so the
-#                 sibling is in the build context:
+#   target: prod  Compiled image (tsc + tsc-alias build → node dist/index.js).
+#                 Because the backend depends on @infinibay/core through
+#                 "file:../core", the prod target must be built from the
+#                 MONOREPO ROOT so the sibling is in the build context:
 #                   docker build -f backend/Dockerfile --target prod -t infinibay/backend .
 #
-# The compose wiring, entrypoints, env and KVM override live in the lxd repo —
-# this Dockerfile only defines how to BUILD the backend image.
+# The compose wiring, entrypoints, env and KVM override live in the root compose
+# stack — this Dockerfile only defines how to BUILD the backend image.
 
 # ── virglrenderer-builder: upstream 1.3.0 without pre-fork ICD preload ──────
 # Debian's packaged virglrenderer (1.1.0-2) calls vkEnumerateInstanceExtensionProperties()
@@ -72,21 +71,21 @@ COPY --from=virglrenderer-builder /tmp/virgl-out/usr/libexec/virgl_render_server
 RUN ldconfig
 WORKDIR /workspace/backend
 
-# ── dev: environment only; source + infinization are mounted at runtime ──────
+# ── dev: environment only; source + core are mounted at runtime ──────────────
 # nodemon drives the restart loop; ts-node itself is the project's own pinned
 # version (resolved from node_modules via nodemon's PATH shim).
 FROM base AS dev
 RUN npm install -g nodemon@3
-# Real command comes from the lxd compose stack (docker/entrypoint-backend.sh).
-CMD ["bash", "-lc", "echo 'Run via the lxd dev stack (see ../lxd)'; sleep infinity"]
+# Real command comes from the compose stack (docker/entrypoint-backend.sh).
+CMD ["bash", "-lc", "echo 'Run via ./dev.sh start or docker compose up -d'; sleep infinity"]
 
 # ── prod: compiled image. Build from the monorepo root (see header). ─────────
 FROM base AS prod
 # Both paths are relative to the MONOREPO ROOT build context.
-COPY infinization /workspace/infinization
+COPY core /workspace/core
 COPY backend /workspace/backend
-# infinization must be built first (backend imports its compiled dist/index.js).
-WORKDIR /workspace/infinization
+# @infinibay/core must be built first (backend imports its compiled dist/index.js).
+WORKDIR /workspace/core
 RUN npm install --minimum-release-age=0 --no-audit --no-fund && npm run build
 WORKDIR /workspace/backend
 RUN npm install --minimum-release-age=0 --no-audit --no-fund \

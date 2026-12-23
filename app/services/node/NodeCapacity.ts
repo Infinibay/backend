@@ -1,4 +1,42 @@
-export const NODE_STALE_AFTER_MS = 5 * 60 * 1000
+/**
+ * HA / Multi-node liveness & fencing timing constants (Spec 01 §4.1C).
+ *
+ * CRITICAL INVARIANT:
+ *   SELF_FENCE_TIMEOUT_MS (30s) < NODE_STALE_AFTER_MS (35s) < FAILOVER_GRACE_MS (40s)
+ *
+ * A partitioned compute agent MUST kill its local QEMU processes and release
+ * NFSv4.2 QCOW2 locks strictly BEFORE the control-plane leader is allowed to
+ * cold-restart those VMs on another host (10s safety margin for clock drift / GC).
+ */
+export const HEARTBEAT_INTERVAL_MS = 10_000
+export const SELF_FENCE_TIMEOUT_MS = 30_000
+export const NODE_STALE_AFTER_MS = 35_000
+export const FAILOVER_GRACE_MS = 40_000
+
+/**
+ * Runtime invariant assertion: T_self_fence MUST be strictly less than T_failover.
+ * Call when overriding timings via environment variables.
+ */
+export function assertFencingTimingInvariant (
+  selfFenceMs: number = SELF_FENCE_TIMEOUT_MS,
+  failoverGraceMs: number = FAILOVER_GRACE_MS
+): void {
+  if (!Number.isFinite(selfFenceMs) || selfFenceMs <= 0) {
+    throw new Error(`Invalid SELF_FENCE_TIMEOUT_MS (${selfFenceMs}): must be a positive number`)
+  }
+  if (!Number.isFinite(failoverGraceMs) || failoverGraceMs <= 0) {
+    throw new Error(`Invalid FAILOVER_GRACE_MS (${failoverGraceMs}): must be a positive number`)
+  }
+  if (selfFenceMs >= failoverGraceMs) {
+    throw new Error(
+      `Fencing timing invariant violated: SELF_FENCE_TIMEOUT_MS (${selfFenceMs}ms) ` +
+      `must be strictly less than FAILOVER_GRACE_MS (${failoverGraceMs}ms)`
+    )
+  }
+}
+
+// Enforce default constants at module load time.
+assertFencingTimingInvariant(SELF_FENCE_TIMEOUT_MS, FAILOVER_GRACE_MS)
 
 export interface NodeResourceTotals {
   cpuCores: number

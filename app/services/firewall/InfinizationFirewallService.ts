@@ -8,7 +8,7 @@ import {
   type NftablesError,
   VM_CHAIN_PREFIX,
   generateVMChainName
-} from '@infinibay/infinization'
+} from '@infinibay/core'
 import logger from '@main/logger'
 import { getInfinization } from '@services/InfinizationService'
 import { prismaRulesToFirewallInput } from './firewallRuleConversion'

@@ -42,8 +42,8 @@ class FakeLibBackupService extends EventEmitter {
   getBackupMetadata = jest.fn()
 }
 
-jest.mock('@infinibay/infinization', () => {
-  const actual = jest.requireActual('@infinibay/infinization')
+jest.mock('@infinibay/core', () => {
+  const actual = jest.requireActual('@infinibay/core')
   return {
     ...actual,
     BackupService: FakeLibBackupService
@@ -55,7 +55,7 @@ jest.mock('@infinibay/infinization', () => {
 // opened during the guestAgentFactory unit checks.
 const guestAgentConnect = jest.fn().mockResolvedValue(undefined)
 const guestAgentCtor = jest.fn()
-jest.mock('@infinibay/infinization/dist/core/GuestAgentClient', () => ({
+jest.mock('@infinibay/core/dist/core/GuestAgentClient', () => ({
   GuestAgentClient: class {
     socketPath: string
     constructor (socketPath: string) {
@@ -91,7 +91,7 @@ jest.mock('@utils/assertVmStopped', () => ({
 }))
 
 import { BackupService, resetBackupService } from '@services/BackupService'
-import { BackupType, BackupStatus } from '@infinibay/infinization'
+import { BackupType, BackupStatus } from '@infinibay/core'
 
 describe('BackupService — H6 live-disk guard wiring', () => {
   let prisma: DeepMockProxy<PrismaClient>

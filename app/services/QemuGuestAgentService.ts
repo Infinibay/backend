@@ -1,7 +1,7 @@
 import { Logger } from 'winston'
 import logger from '@main/logger'
 import { getInfinization } from './InfinizationService'
-import { Infinization } from '@infinibay/infinization'
+import { Infinization } from '@infinibay/core'
 
 /**
  * Service for interacting with QEMU Guest Agent to debug VM issues
@@ -117,7 +117,8 @@ export class QemuGuestAgentService {
   }
 
   /**
-   * Check if InfiniService is installed and running in a VM
+   * Check if Infinibay Agent (`infinibay-agent`, with fallback to legacy `infiniservice`)
+   * is installed and running in a VM.
    */
   async checkInfiniService (vmId: string): Promise<{
     installed: boolean
@@ -130,29 +131,49 @@ export class QemuGuestAgentService {
     // Generate diagnostic commands
     diagnostics.push('Diagnostic commands to run manually:')
     diagnostics.push('')
-    diagnostics.push('1. Check if InfiniService is installed:')
+    diagnostics.push('1. Check if Infinibay Agent is installed (falls back to legacy infiniservice):')
+    diagnostics.push(`   virsh qemu-agent-command ${vmId} '{"execute":"guest-exec","arguments":{"path":"systemctl","arg":["status","infinibay-agent"]}}'`)
     diagnostics.push(`   virsh qemu-agent-command ${vmId} '{"execute":"guest-exec","arguments":{"path":"systemctl","arg":["status","infiniservice"]}}'`)
     diagnostics.push('')
     diagnostics.push('2. Check if socket file exists in VM:')
-    diagnostics.push(`   virsh qemu-agent-command ${vmId} '{"execute":"guest-exec","arguments":{"path":"ls","arg":["-la","/opt/infinibay/sockets/"]}}'`)
+    diagnostics.push(`   virsh qemu-agent-command ${vmId} '{"execute":"guest-exec","arguments":{"path":"ls","arg":["-la","/var/lib/infinibay/sockets/"]}}'`)
     diagnostics.push('')
-    diagnostics.push('3. Check InfiniService logs:')
-    diagnostics.push(`   virsh qemu-agent-command ${vmId} '{"execute":"guest-exec","arguments":{"path":"journalctl","arg":["-u","infiniservice","-n","50"]}}'`)
+    diagnostics.push('3. Check Infinibay Agent logs:')
+    diagnostics.push(`   virsh qemu-agent-command ${vmId} '{"execute":"guest-exec","arguments":{"path":"journalctl","arg":["-u","infinibay-agent","-n","50"]}}'`)
     diagnostics.push('')
     diagnostics.push('4. Check if virtio-serial device is available:')
     diagnostics.push(`   virsh qemu-agent-command ${vmId} '{"execute":"guest-exec","arguments":{"path":"ls","arg":["-la","/dev/virtio-ports/"]}}'`)
     diagnostics.push('')
-    diagnostics.push('5. Install InfiniService if missing:')
-    diagnostics.push('   a. Copy the InfiniService binary to the VM')
-    diagnostics.push('   b. Create systemd service file at /etc/systemd/system/infiniservice.service')
-    diagnostics.push('   c. Run: systemctl daemon-reload && systemctl enable --now infiniservice')
+    diagnostics.push('5. Install Infinibay Agent if missing (https://github.com/infinibay/agent):')
+    diagnostics.push('   a. Copy the Infinibay Agent binary to the VM')
+    diagnostics.push('   b. Create systemd service file at /etc/systemd/system/infinibay-agent.service (Windows: InfinibayAgent)')
+    diagnostics.push('   c. Run: systemctl daemon-reload && systemctl enable --now infinibay-agent')
 
-    // Try to check service status (placeholder for now)
-    const result = await this.executeCommand(vmId, 'systemctl', ['status', 'infiniservice'])
+    const parseStatus = (res: { success: boolean; output?: string; error?: string }): { installed: boolean; running: boolean } => {
+      if (res.error) {
+        return { installed: false, running: false }
+      }
+      const output = res.output ?? ''
+      const running = res.success && output.includes('active (running)')
+      const installed = res.success || (output.length > 0 && !output.includes('could not be found'))
+      return { installed, running }
+    }
+
+    // Prefer canonical infinibay-agent, fall back to legacy infiniservice for older VMs
+    let result = await this.executeCommand(vmId, 'systemctl', ['status', 'infinibay-agent'])
+    let parsed = parseStatus(result)
+    if (!parsed.installed && !parsed.running) {
+      const legacyResult = await this.executeCommand(vmId, 'systemctl', ['status', 'infiniservice'])
+      const legacyParsed = parseStatus(legacyResult)
+      if (legacyParsed.installed || legacyParsed.running || !result.error) {
+        result = legacyResult
+        parsed = legacyParsed
+      }
+    }
 
     return {
-      installed: false,
-      running: false,
+      installed: parsed.installed,
+      running: parsed.running,
       error: result.error,
       diagnostics
     }

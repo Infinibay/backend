@@ -78,7 +78,7 @@ describe('MachineCleanupService - Comprehensive Tests', () => {
                     qemuPid: null,
                     tapDeviceName: null,
                     guestAgentSocketPath: null,
-                    infiniServiceSocketPath: null,
+                    agentSocketPath: null,
                     tpmSocketPath: null
                 }
             };
@@ -100,7 +100,7 @@ describe('MachineCleanupService - Comprehensive Tests', () => {
                     qemuPid: null,
                     tapDeviceName: null,
                     guestAgentSocketPath: null,
-                    infiniServiceSocketPath: null,
+                    agentSocketPath: null,
                     tpmSocketPath: null
                 }
             };

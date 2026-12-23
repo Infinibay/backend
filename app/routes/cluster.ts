@@ -1,8 +1,8 @@
 import express, { Request, RequestHandler, Response } from 'express'
-import { PrismaAdapter, isPrismaAdapterError, type InfinizationConfig } from '@infinibay/infinization'
+import { PrismaAdapter, isPrismaAdapterError, type InfinizationConfig } from '@infinibay/core'
 import logger from '@main/logger'
 import prisma from '../utils/database'
-import { NodeHeartbeatService } from '../services/node/NodeHeartbeatService'
+import { NodeHeartbeatService, VALID_HA_FENCING_MODES, type HaFencingMode } from '../services/node/NodeHeartbeatService'
 import { DB_FACADE_METHODS } from '../services/node/RpcDatabaseAdapter'
 import { requireClusterToken } from '../services/node/clusterAuth'
 import { requireClientCert, peerCertFingerprint, type ClusterAuthedRequest } from '../services/node/clusterMtls'
@@ -138,7 +138,9 @@ export function createClusterRouter (opts: { mode?: ClusterRouterMode } = {}): e
       try {
         const node = await prisma.node.findFirst({ where: { name: cn }, select: { id: true, status: true, certPem: true } })
         if (!node) { res.status(403).json({ error: `node not registered: ${cn}` }); return }
-        if (node.status !== 'approved' && node.status !== 'online') {
+        // Allow 'offline' nodes to reconnect and re-establish heartbeat after a
+        // reboot or self-fence (still blocking pending, rejected, decommissioned).
+        if (node.status !== 'approved' && node.status !== 'online' && node.status !== 'offline') {
           res.status(403).json({ error: `node ${cn} is not an active cluster member (status=${node.status})` })
           return
         }
@@ -214,6 +216,14 @@ export function createClusterRouter (opts: { mode?: ClusterRouterMode } = {}): e
         res.status(400).json({ error: 'agentVersion must be a string' })
         return
       }
+      let haFencingMode: HaFencingMode | undefined
+      if (body.haFencingMode != null) {
+        if (typeof body.haFencingMode !== 'string' || !VALID_HA_FENCING_MODES.has(body.haFencingMode as HaFencingMode)) {
+          res.status(400).json({ error: 'haFencingMode must be one of manual, self_fence, watchdog, ipmi' })
+          return
+        }
+        haFencingMode = body.haFencingMode as HaFencingMode
+      }
       // Optional department-overlay endpoint (07-networking.md §1). Vet it like the
       // rest of the body; a malformed underlay must not 500 or reach the DB.
       let underlay
@@ -230,7 +240,8 @@ export function createClusterRouter (opts: { mode?: ClusterRouterMode } = {}): e
         address: body.address ?? null,
         agentVersion: body.agentVersion ?? null,
         hardware: { ram: hw.ram, cores: hw.cores, currentRaid: hw.currentRaid, cpuFlags: hw.cpuFlags ?? {} },
-        underlay
+        underlay,
+        haFencingMode
       })
       res.json({ ok: true, nodeId: result.nodeId, created: result.created })
     } catch (error) {

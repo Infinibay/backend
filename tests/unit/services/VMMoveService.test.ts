@@ -2,7 +2,7 @@ import { PrismaClient, Department } from '@prisma/client'
 import { mockDeep, DeepMockProxy } from 'jest-mock-extended'
 import { VMMoveService } from '../../../app/services/VMMoveService'
 import { FirewallOrchestrationService } from '../../../app/services/firewall/FirewallOrchestrationService'
-import { TapDeviceManager } from '@infinibay/infinization'
+import { TapDeviceManager } from '@infinibay/core'
 import { createMockMachine, createMockMachineConfiguration, createMockDepartment } from '../../setup/mock-factories'
 
 // Create a configurable mock for InfinizationService

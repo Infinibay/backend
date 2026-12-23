@@ -338,6 +338,14 @@ type BlueprintGoldenImageSummary {
   version: Int!
 }
 
+input BmcConfigInput {
+  insecureSkipVerify: Boolean
+  password: String
+  systemId: String
+  url: String!
+  username: String
+}
+
 type BrNetfilterDiagnosticsType {
   callArptables: Int!
   callIp6tables: Int!
@@ -388,6 +396,79 @@ type CleanupResultType {
   filterNames: [String!]!
   filtersRemoved: Int!
   success: Boolean!
+}
+
+type ClusterDatabaseStatusType {
+  healthy: Boolean!
+  primaryNode: String
+  replicas: [ClusterDbReplicaStatusType!]!
+}
+
+type ClusterDbReplicaStatusType {
+  lagBytes: Float
+  lagMs: Int
+  name: String!
+  state: String!
+}
+
+type ClusterHaNodeSummaryType {
+  bmcInsecureSkipVerify: Boolean!
+  bmcSystemId: String
+  bmcUrl: String
+  drained: Boolean!
+  fencedAt: DateTimeISO
+  gatewayDepartments: [String!]!
+  gpuCount: Int!
+  haFencingMode: String!
+  hasBmcConfig: Boolean!
+  health: String!
+  id: ID!
+  isGateway: Boolean!
+  labels: JSONObject
+  lastHeartbeat: DateTimeISO
+  leaseExpiresAt: DateTimeISO
+  maintenanceMode: Boolean!
+  name: String!
+  role: String!
+  status: String!
+  strandedMachineCount: Int!
+  strandedMachines: [StrandedMachineSummaryType!]!
+}
+
+type ClusterHaStatusType {
+  clusterMode: String!
+  database: ClusterDatabaseStatusType!
+  isLeader: Boolean!
+  nodes: [ClusterHaNodeSummaryType!]!
+  quorum: ClusterQuorumStatusType!
+  sharedStorage: ClusterSharedStorageStatusType!
+  totalStrandedMachines: Int!
+  vip: ClusterVipStatusType!
+}
+
+type ClusterQuorumStatusType {
+  activeMembers: Int!
+  healthy: Boolean!
+  message: String
+  status: String!
+  totalMembers: Int!
+}
+
+type ClusterSharedStorageStatusType {
+  connected: Boolean!
+  enabled: Boolean!
+  freeBytes: Float
+  mountPath: String
+  nfsVersion: String
+  provider: String!
+  totalBytes: Float
+  warning: String
+}
+
+type ClusterVipStatusType {
+  active: Boolean!
+  address: String
+  ownerNode: String
 }
 
 type CommandExecutionResponseType {
@@ -915,6 +996,13 @@ type DomainJoinResultType {
   success: Boolean!
 }
 
+type DrainVmOutcomeType {
+  machineId: ID!
+  name: String!
+  reason: String
+  targetNodeId: String
+}
+
 type DyummyType {
   value: String!
 }
@@ -1190,6 +1278,24 @@ type GraphicConfigurationType {
   link: String!
   password: String!
   protocol: String!
+}
+
+type HaJoinCommandResultType {
+  command: String!
+  expiresAt: DateTimeISO!
+  role: String!
+  sasHint: String
+  token: String!
+  vip: String!
+}
+
+type HaRecoveryResultType {
+  errors: [String!]!
+  failedCount: Int!
+  nodeId: ID!
+  recoveredCount: Int!
+  recoveredMachineIds: [ID!]!
+  success: Boolean!
 }
 
 """Available health check types that can be executed individually"""
@@ -1833,6 +1939,7 @@ type Mutation {
   clearDepartmentNetworkFilters(category: String, departmentId: String!): DepartmentNetworkConfigType!
   clearUserPermissionOverride(permission: String!, userId: String!): Boolean!
   completeSetup: SetupStatusType!
+  confirmHostDownAndRecoverVms(nodeId: ID!): HaRecoveryResultType!
 
   """
   Check out a desktop from the pool for the current user. Returns Machine.id.
@@ -1901,6 +2008,7 @@ type Mutation {
 
   """Dismiss a single recommendation"""
   dismissRecommendation(id: ID!): DismissRecommendationResult!
+  drainNode(id: ID!, stopRunningVms: Boolean): NodeDrainResultType!
   drainPool(id: ID!): PoolResult!
 
   """Enable a plugin package"""
@@ -1914,6 +2022,7 @@ type Mutation {
 
   """Force power off and restore snapshot (emergency recovery)"""
   forceRestoreSnapshot(input: RestoreSnapshotInput!): SuccessType!
+  generateHaJoinCommand(role: String!, withGpu: Boolean): HaJoinCommandResultType!
 
   """Install a package on a virtual machine (legacy compatibility)"""
   installPackage(machineId: ID!, packageName: String!): CommandResult!
@@ -1979,6 +2088,7 @@ type Mutation {
   scheduleScript(input: ScheduleScriptInput!): ScheduleScriptResponseType!
   setDepartmentMember(input: SetDepartmentMemberInput!): DepartmentMemberType!
   setFeatureFlag(enabled: Boolean!, key: String!): FeatureFlagType!
+  setMachineHaEnabled(enabled: Boolean!, machineId: ID!): Boolean!
   setNetworkBridgeName(input: BridgeNameInput!): Boolean!
   setNetworkIp(input: NetworkIpInput!): Boolean!
   setNetworkIpRange(input: IpRangeInput!): Boolean!
@@ -2043,6 +2153,8 @@ type Mutation {
   updateMachineTemplateCategory(id: String!, input: MachineTemplateCategoryInputType!): MachineTemplateCategoryType!
   updateMachineUser(input: UpdateMachineUserInput!): Machine!
   updateMaintenanceTask(input: UpdateMaintenanceTaskInput!): MaintenanceTaskResponse!
+  updateNodeFencing(bmcConfig: BmcConfigInput, mode: String!, nodeId: ID!): ClusterHaNodeSummaryType!
+  updateNodeLabels(id: ID!, labels: JSONObject!): NodeType!
 
   """Update a package on a virtual machine (legacy compatibility)"""
   updatePackage(machineId: ID!, packageName: String!): CommandResult!
@@ -2132,6 +2244,15 @@ type NodeDensityEstimate {
   vramUsagePct: Int!
 }
 
+type NodeDrainResultType {
+  drained: Boolean!
+  failed: [DrainVmOutcomeType!]!
+  migrated: [DrainVmOutcomeType!]!
+  needsConfirmation: Boolean!
+  runningCount: Int!
+  total: Int!
+}
+
 type NodeInventorySummary {
   onlineNodes: Int!
   staleNodes: Int!
@@ -2145,16 +2266,27 @@ type NodeType {
   address: String
   availableCores: Int!
   availableRamGB: Int!
+  bmcInsecureSkipVerify: Boolean!
+  bmcSystemId: String
   cores: Int!
   cpuFlags: JSONObject!
   createdAt: DateTimeISO!
   currentRaid: String!
   diskCount: Int!
   disks: [DiskType!]!
+  drained: Boolean!
+  fencedAt: DateTimeISO
   fingerprint: String
+  gatewayDepartmentNames: [String!]!
+  gpuCount: Int!
+  haFencingMode: String!
   health: String!
   healthyDiskCount: Int!
   id: ID!
+  isGateway: Boolean!
+  labels: JSONObject
+  lastHeartbeat: DateTimeISO
+  leaseExpiresAt: DateTimeISO
   machineCount: Int!
   maintenanceMode: Boolean!
   name: String!
@@ -2163,6 +2295,7 @@ type NodeType {
   role: String!
   runningMachineCount: Int!
   status: String!
+  strandedMachineCount: Int!
   updatedAt: DateTimeISO!
 }
 
@@ -2476,6 +2609,7 @@ type Query {
 
   """Check Windows Updates status for a VM"""
   checkWindowsUpdates(vmId: ID!): WindowsUpdateInfo!
+  clusterHaStatus: ClusterHaStatusType!
 
   """Get the current snapshot of a virtual machine"""
   currentSnapshot(machineId: String!): Snapshot
@@ -3137,6 +3271,12 @@ type SocketConnectionStats {
   lastMessageTime: String
   reconnectAttempts: Float
   totalConnections: Float
+}
+
+type StrandedMachineSummaryType {
+  id: ID!
+  name: String!
+  nodeId: String
 }
 
 type Subscription {

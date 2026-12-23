@@ -2,7 +2,7 @@ import 'reflect-metadata'
 import { PrismaClient } from '@prisma/client'
 import { mockDeep, DeepMockProxy } from 'jest-mock-extended'
 import { SnapshotServiceV2, SnapshotInfo, SnapshotResult, SnapshotListResult } from '../../../app/services/SnapshotServiceV2'
-import { SnapshotManager, SnapshotInfo as InfinizationSnapshotInfo, StorageError, StorageErrorCode } from '@infinibay/infinization'
+import { SnapshotManager, SnapshotInfo as InfinizationSnapshotInfo, StorageError, StorageErrorCode } from '@infinibay/core'
 
 const mockPrisma: DeepMockProxy<PrismaClient> = mockDeep<PrismaClient>()
 
@@ -15,8 +15,8 @@ const mockSnapshotManager = {
   snapshotExists: jest.fn() as jest.Mock<any>
 }
 
-jest.mock('@infinibay/infinization', () => {
-  const actual = jest.requireActual('@infinibay/infinization') as any
+jest.mock('@infinibay/core', () => {
+  const actual = jest.requireActual('@infinibay/core') as any
   return {
     SnapshotManager: jest.fn(() => mockSnapshotManager),
     StorageError: actual.StorageError,

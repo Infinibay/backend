@@ -1,5 +1,5 @@
-import type { InfinizationDatabase } from '@infinibay/infinization'
-import { PrismaAdapterError, PrismaAdapterErrorCode } from '@infinibay/infinization'
+import type { InfinizationDatabase } from '@infinibay/core'
+import { PrismaAdapterError, PrismaAdapterErrorCode } from '@infinibay/core'
 import { httpsJsonPost, type ClusterIdentity } from './clusterMtls'
 
 /**

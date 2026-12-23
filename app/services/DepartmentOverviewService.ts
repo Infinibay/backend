@@ -1,5 +1,5 @@
 import { PrismaClient } from '@prisma/client'
-import { BackupType, BackupCompression } from '@infinibay/infinization'
+import { BackupType, BackupCompression } from '@infinibay/core'
 import logger from '@main/logger'
 import { UserInputError } from '@utils/errors'
 import { VMOperationsService } from './VMOperationsService'

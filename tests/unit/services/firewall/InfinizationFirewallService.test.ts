@@ -1,13 +1,13 @@
 import { PrismaClient } from '@prisma/client'
 import { mockDeep, DeepMockProxy } from 'jest-mock-extended'
 import { InfinizationFirewallService } from '@services/firewall/InfinizationFirewallService'
-import { type NftablesError, VM_CHAIN_PREFIX } from '@infinibay/infinization'
+import { type NftablesError, VM_CHAIN_PREFIX } from '@infinibay/core'
 import { getInfinization } from '@services/InfinizationService'
 
 // Mock NftablesService. generateVMChainName is stubbed to a reversible form so the
 // listVMChains DB reverse-map (chain name -> vmId) is easy to assert in tests; the
 // real implementation hashes the vmId (non-invertible) — see firewall.types.
-jest.mock('@infinibay/infinization', () => ({
+jest.mock('@infinibay/core', () => ({
   NftablesService: jest.fn(),
   VM_CHAIN_PREFIX: 'vm_',
   generateVMChainName: (id: string) => `vm_${id}`

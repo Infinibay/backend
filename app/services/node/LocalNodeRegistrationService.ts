@@ -166,7 +166,7 @@ export class LocalNodeRegistrationService {
     // this master node so the node-scoped reconcile/reaper actually manages them.
     // Only the master adopts orphans — a compute agent must never claim VMs it was
     // not assigned. Idempotent: once every Machine has a nodeId this is a no-op.
-    if (role === 'master') {
+    if (role === 'master' || role === 'all-in-one' || role === 'control-plane') {
       const adopted = await this.prisma.machine.updateMany({
         where: { nodeId: null },
         data: { nodeId: node.id }

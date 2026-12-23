@@ -40,7 +40,7 @@ jest.mock('@services/network/DepartmentNetworkService', () => ({
   ForceDestroyResult: undefined
 }))
 
-jest.mock('@infinibay/infinization', () => ({
+jest.mock('@infinibay/core', () => ({
   TapDeviceManager: jest.fn().mockImplementation(() => ({
     exists: jest.fn()
   })),
@@ -213,7 +213,7 @@ describe('DepartmentCleanupService', () => {
       // Setup mock to find the machine (not empty)
       mockPrisma.machine.findMany.mockResolvedValue([mockMachine] as any)
       mockNftablesService.chainExists.mockResolvedValue(true)
-      require('@infinibay/infinization').TapDeviceManager.mockImplementation(() => ({
+      require('@infinibay/core').TapDeviceManager.mockImplementation(() => ({
         exists: jest.fn().mockResolvedValue(true)
       }))
 

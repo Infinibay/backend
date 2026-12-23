@@ -44,7 +44,7 @@ var __awaiter = (this && this.__awaiter) || function (thisArg, _arguments, P, ge
 Object.defineProperty(exports, "__esModule", { value: true });
 const events_1 = require("events");
 const jest_mock_extended_1 = require("jest-mock-extended");
-const infinization_1 = require("@infinibay/infinization");
+const infinization_1 = require("@infinibay/core");
 const BackupService_1 = require("@services/BackupService");
 jest.mock('@services/EventManager', () => ({
     getEventManager: () => null
@@ -163,7 +163,7 @@ describe('BackupService (backend wrapper)', () => {
             prisma.backup.findUnique.mockResolvedValue({
                 id: 'db-1', backupId: 'bkp-1', vmId: 'vm-1'
             });
-            const { BackupError, BackupErrorCode } = yield Promise.resolve().then(() => __importStar(require('@infinibay/infinization')));
+            const { BackupError, BackupErrorCode } = yield Promise.resolve().then(() => __importStar(require('@infinibay/core')));
             infinization.deleteBackup.mockRejectedValue(new BackupError(BackupErrorCode.BACKUP_NOT_FOUND, 'gone'));
             yield service.deleteBackup('db-1');
             expect(prisma.backup.delete).toHaveBeenCalledWith({ where: { id: 'db-1' } });

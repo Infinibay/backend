@@ -14,7 +14,7 @@
  */
 
 import { PrismaClient, Department, RuleSetType } from '@prisma/client'
-import { BridgeManager, DepartmentNatService, TapDeviceManager, KeyedMutex } from '@infinibay/infinization'
+import { BridgeManager, DepartmentNatService, TapDeviceManager, KeyedMutex } from '@infinibay/core'
 import { spawn } from 'child_process'
 import { promises as fs } from 'fs'
 import path from 'path'
@@ -1231,17 +1231,12 @@ ${moduleName}
   /**
    * Configures kernel parameters to allow DHCP traffic through Linux bridges.
    *
-   * The br_netfilter kernel module causes bridge traffic to pass through
-   * iptables/nftables, which can block DHCP broadcasts. By disabling these
-   * filters for bridge traffic, we ensure DHCP works correctly for VMs.
-   *
-   * This method:
-   * 1. Loads the br_netfilter kernel module if not already loaded
-   * 2. Persists the module load for system reboots (/etc/modules-load.d/)
-   * 3. Creates a persistent sysctl configuration file
-   * 4. Applies the settings immediately
-   *
-   * @throws Error if br_netfilter module cannot be loaded (critical for DHCP)
+   * When the br_netfilter kernel module is loaded (e.g. by Docker/Kubernetes
+   * or built into the kernel), bridge traffic passes through iptables/ip6tables/
+   * arptables, which can block VM DHCP broadcasts unless bridge-nf-call-* is 0.
+   * When br_netfilter is NOT loaded, Linux bridges do not pass L2 frames through
+   * iptables at all, so DHCP already works without loading the module (which is
+   * also impossible inside a container without /lib/modules or CAP_SYS_MODULE).
    */
   private async configureBridgeNetfilter (): Promise<void> {
     // Skip if already configured in this process to avoid repeated work
@@ -1250,29 +1245,21 @@ ${moduleName}
       return
     }
 
-    debug.info('Configuring bridge netfilter settings for DHCP')
+    debug.info('Checking bridge netfilter settings for DHCP')
 
-    // Step 1: Check and load br_netfilter module
-    const moduleWasLoaded = await this.isModuleLoaded('br_netfilter')
-    if (!moduleWasLoaded) {
-      const loadSuccess = await this.loadKernelModule('br_netfilter')
-      if (!loadSuccess) {
-        throw new Error('Failed to load br_netfilter kernel module. DHCP will not work correctly.')
-      }
+    // Step 1: Check whether br_netfilter is active (loaded module or built-in sysctl)
+    const sysctlExists = await fs.access('/proc/sys/net/bridge/bridge-nf-call-iptables')
+      .then(() => true)
+      .catch(() => false)
+    const moduleLoaded = sysctlExists || await this.isModuleLoaded('br_netfilter')
+
+    if (!moduleLoaded) {
+      debug.info('br_netfilter is not loaded; bridged traffic is not filtered by iptables — DHCP allowed without sysctl changes')
+      bridgeNetfilterConfigured = true
+      return
     }
 
-    // Step 2: Persist module load for reboots
-    try {
-      await this.persistModuleLoad('br_netfilter')
-      await fs.access(MODULES_LOAD_FILE)
-      debug.info(`Verified module persistence file exists: ${MODULES_LOAD_FILE}`)
-    } catch (error) {
-      const errorMessage = error instanceof Error ? error.message : String(error)
-      debug.warn(`Failed to persist module load (non-critical): ${errorMessage}`)
-      // Continue - module is loaded in memory, persistence is nice-to-have
-    }
-
-    // Step 3: Create sysctl configuration
+    // Step 2: Create sysctl configuration (best-effort; may be read-only in containers)
     const sysctlContent = `# Infinibay bridge netfilter configuration
 # Disable iptables/nftables filtering for bridge traffic to allow DHCP
 # Auto-generated - do not edit manually
@@ -1295,7 +1282,7 @@ net.bridge.bridge-nf-call-arptables=0
       debug.warn(`Failed to write sysctl config: ${errorMessage}`)
     }
 
-    // Step 4: Apply sysctl settings immediately
+    // Step 3: Apply sysctl settings immediately
     try {
       await execAsync('sysctl -w net.bridge.bridge-nf-call-iptables=0')
       await execAsync('sysctl -w net.bridge.bridge-nf-call-ip6tables=0')
@@ -1314,18 +1301,7 @@ net.bridge.bridge-nf-call-arptables=0
       debug.warn(`Failed to apply sysctl settings: ${errorMessage}`)
     }
 
-    // Step 5: Final verification and summary
-    try {
-      const { stdout: lsmodOutput } = await execAsync('lsmod | grep br_netfilter')
-      debug.info(`Module verification: ${lsmodOutput.trim()}`)
-    } catch {
-      debug.warn('br_netfilter not visible in lsmod during final verification')
-    }
-
-    debug.info('Bridge netfilter configuration complete:')
-    debug.info(`  - Module loaded: yes`)
-    debug.info(`  - Persistence file: ${MODULES_LOAD_FILE}`)
-    debug.info(`  - Sysctl file: ${SYSCTL_CONFIG_FILE}`)
+    debug.info('Bridge netfilter configuration complete (br_netfilter active, bridge-nf-call-* disabled)')
 
     // Mark as configured to avoid repeated work in this process
     bridgeNetfilterConfigured = true
@@ -2602,17 +2578,11 @@ net.bridge.bridge-nf-call-arptables=0
       recommendations.push('dnsmasq is not listening on port 67. DHCP will not work. Check for port conflicts.')
     }
 
-    // br_netfilter checks
-    if (!brNetfilter.moduleLoaded) {
-      recommendations.push('br_netfilter module not loaded. DHCP may be blocked. Run: modprobe br_netfilter')
-    }
-
-    if (brNetfilter.callIptables !== 0) {
-      recommendations.push('net.bridge.bridge-nf-call-iptables is not 0. DHCP traffic may be filtered. Run: sysctl -w net.bridge.bridge-nf-call-iptables=0')
-    }
-
-    if (!brNetfilter.persistenceFileExists) {
-      recommendations.push(`Module persistence file missing at ${MODULES_LOAD_FILE}. br_netfilter may not load on reboot.`)
+    // br_netfilter checks (only relevant when br_netfilter is actually loaded)
+    if (brNetfilter.moduleLoaded || brNetfilter.callIptables !== -1) {
+      if (brNetfilter.callIptables !== 0) {
+        recommendations.push('net.bridge.bridge-nf-call-iptables is not 0. DHCP traffic may be filtered. Run: sysctl -w net.bridge.bridge-nf-call-iptables=0')
+      }
     }
 
     // NAT checks

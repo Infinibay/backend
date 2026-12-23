@@ -9,6 +9,7 @@ import { PrismaClient } from '@prisma/client'
 import { checkResourcesForVmStart } from './PreStartResourceCheck'
 import { Logger } from 'winston'
 import logger from '@main/logger'
+import { isCoreSandboxDisabled } from '@main/config/env'
 import { isPowerActionLocked, GOLDEN_IMAGE_BUILD_BUSY_MESSAGE } from '../constants/machine-status'
 import { NodeDispatcher } from './node/NodeDispatcher'
 import { type NodeExecutor } from './node/NodeExecutor'
@@ -236,7 +237,7 @@ export class VMOperationsService {
     // Thread the operator's seccomp-sandbox opt-out (read from the master's env)
     // and department shared storage (virtio-9p) into startConfig.
     const startConfigObj: Record<string, any> = {}
-    if (process.env.INFINIZATION_DISABLE_SANDBOX === '1') {
+    if (isCoreSandboxDisabled()) {
       startConfigObj.disableSandbox = true
     }
     if (placement?.department?.sharedStorageEnabled) {

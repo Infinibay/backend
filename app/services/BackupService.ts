@@ -27,15 +27,16 @@ import {
   DEFAULT_BACKUP_COMPRESSION,
   BackupError,
   GuestAgentClient
-} from '@infinibay/infinization'
+} from '@infinibay/core'
 import type {
   IsVmRunningProbe,
   GuestAgentFactory,
   GuestQuiesce
-} from '@infinibay/infinization'
+} from '@infinibay/core'
 import type { PrismaClient, Backup as PrismaBackup } from '@prisma/client'
 
 import logger from '@main/logger'
+import { getCoreDiskDir } from '@main/config/env'
 import { getEventManager } from '@services/EventManager'
 import { VMOperationsService } from '@services/VMOperationsService'
 import { getConfiguredStorageProvider } from '@services/storage'
@@ -345,7 +346,7 @@ export class BackupService {
 
   /** Master disk dir the staging helper materializes remote disks into (same path as the node's). */
   private get diskBaseDir (): string {
-    return path.resolve(process.env.INFINIZATION_DISK_DIR ?? '/var/lib/infinization/disks')
+    return path.resolve(getCoreDiskDir('/var/lib/infinibay/disks'))
   }
 
   /**
@@ -454,7 +455,7 @@ export class BackupService {
         this.backupRootDir,
         'destinationDir'
       )
-      const diskBaseDir = path.resolve(process.env.INFINIZATION_DISK_DIR ?? '/var/lib/infinization/disks')
+      const diskBaseDir = path.resolve(getCoreDiskDir('/var/lib/infinibay/disks'))
       // Cross-tenant IDOR guard (authz): every VM's qcow2 lives flat in the shared
       // disk base dir, so base-dir confinement alone would let a caller name another
       // VM's disk. Additionally bind each requested diskPath to THIS VM's own
@@ -736,7 +737,7 @@ export class BackupService {
     }
     // Restore OVERWRITES these target paths — validate them (no path-traversal,
     // no leading-dash arg-injection) before any disk is touched.
-    const diskBaseDir = path.resolve(process.env.INFINIZATION_DISK_DIR ?? '/var/lib/infinization/disks')
+    const diskBaseDir = path.resolve(getCoreDiskDir('/var/lib/infinibay/disks'))
     // Cross-tenant IDOR guard (authz): restore OVERWRITES these targets, so bind
     // each requested diskPath to THIS VM's own configured disks — base-dir
     // confinement alone would let a caller clobber another tenant's live disk.

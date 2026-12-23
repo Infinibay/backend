@@ -17,12 +17,13 @@ import {
   SnapshotInfo as InfinizationSnapshotInfo,
   SnapshotCreateOptions,
   StorageError
-} from '@infinibay/infinization'
+} from '@infinibay/core'
 import path from 'path'
 import fs from 'fs'
 
 import { Logger } from 'winston'
 import logger from '@main/logger'
+import { getCoreDiskDir } from '@main/config/env'
 import { getInfinization } from '@services/InfinizationService'
 import { assertVmStopped } from '@utils/assertVmStopped'
 import sanitizeErrorForUser from '@utils/sanitizeError'
@@ -478,7 +479,7 @@ export class SnapshotServiceV2 {
    * Gets the disk path for a VM.
    */
   private getDiskPath (internalName: string): string {
-    const diskDir = process.env.INFINIZATION_DISK_DIR ?? '/var/lib/infinization/disks'
+    const diskDir = getCoreDiskDir('/var/lib/infinibay/disks')
 
     // Try common naming patterns
     const patterns = [

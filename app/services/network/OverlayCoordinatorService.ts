@@ -1,9 +1,9 @@
 import { PrismaClient } from '@prisma/client'
 import logger from '@main/logger'
-import type { OverlayPeer } from '@infinibay/infinization'
+import type { OverlayPeer } from '@infinibay/core'
 import { NodeDispatcher } from '../node/NodeDispatcher'
 import { resolveLocalNodeId } from '../InfinizationService'
-import { KeyedMutex } from '@infinibay/infinization'
+import { KeyedMutex } from '@infinibay/core'
 
 const debug = logger.child({ module: 'overlay-coordinator' })
 

@@ -1,6 +1,6 @@
 import { Express } from 'express'
 import isoUploadRouter from '../routes/isoUpload'
-import infiniserviceRouter from '../routes/infiniservice'
+import agentRouter from '../routes/agent'
 import scriptsRouter from '../routes/scripts'
 import wallpapersRouter from '../routes/wallpapers'
 import clusterRouter from '../routes/cluster'
@@ -16,8 +16,11 @@ export const configureRoutes = (app: Express): void => {
   // Mount the ISO upload router
   app.use('/isoUpload', isoUploadRouter)
 
-  // Mount the InfiniService router for serving binaries and scripts
-  app.use('/infiniservice', infiniserviceRouter)
+  // Mount the Infinibay Agent router for serving binaries and scripts
+  // Keep /api/infiniservice and /infiniservice aliases for backward compatibility with older VMs
+  app.use('/api/agent', agentRouter)
+  app.use('/api/infiniservice', agentRouter)
+  app.use('/infiniservice', agentRouter)
 
   // Mount the scripts router for serving script content during first boot
   app.use('/scripts', scriptsRouter)

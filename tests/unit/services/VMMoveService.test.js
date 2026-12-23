@@ -47,7 +47,7 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
 Object.defineProperty(exports, "__esModule", { value: true });
 const jest_mock_extended_1 = require("jest-mock-extended");
 const VMMoveService_1 = require("../../../app/services/VMMoveService");
-const infinization_1 = require("@infinibay/infinization");
+const infinization_1 = require("@infinibay/core");
 const mock_factories_1 = require("../../setup/mock-factories");
 // Create a configurable mock for InfinizationService
 let mockGetVMStatusResult = { processAlive: true };

@@ -6,7 +6,7 @@ import {
   DB_FACADE_METHODS,
   type DbRpcTransport
 } from '../../../app/services/node/RpcDatabaseAdapter'
-import { isPrismaAdapterError, PrismaAdapterError } from '@infinibay/infinization'
+import { isPrismaAdapterError, PrismaAdapterError } from '@infinibay/core'
 
 describe('RpcDatabaseAdapter (compute-node DB facade client)', () => {
   it('forwards every one of the 16 facade methods as (name, args) and returns the result', async () => {

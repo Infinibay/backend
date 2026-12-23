@@ -15,6 +15,7 @@ import { unlink } from 'fs/promises'
 import path from 'path'
 
 import logger from '@main/logger'
+import { getCoreDiskDir, getCoreSocketDir } from '@main/config/env'
 import { NodeDispatcher, masterIdentity } from '@services/node/NodeDispatcher'
 import { httpsJsonPost } from '@services/node/clusterMtls'
 import { getVirtioSocketWatcherService } from '../VirtioSocketWatcherService'
@@ -343,7 +344,7 @@ export class MachineCleanupServiceV2 {
     // /opt/infinibay/disks), so when INFINIZATION_DISK_DIR was unset every delete
     // silently missed the disk (ENOENT) and LEAKED it while reporting success.
     const baseDir = process.env.INFINIBAY_BASE_DIR ?? '/opt/infinibay'
-    const diskDir = process.env.INFINIZATION_DISK_DIR ?? path.join(baseDir, 'disks')
+    const diskDir = getCoreDiskDir(path.join(baseDir, 'disks'))
     const candidates = new Set<string>([
       ...storedDiskPaths,
       path.join(diskDir, `${internalName}.qcow2`),
@@ -542,7 +543,7 @@ export class MachineCleanupServiceV2 {
       duration: 0
     }
 
-    const socketDir = process.env.INFINIZATION_SOCKET_DIR ?? '/opt/infinibay/sockets'
+    const socketDir = getCoreSocketDir('/opt/infinibay/sockets')
 
     const socketPaths = [
       path.join(socketDir, `${internalName}.qmp`),

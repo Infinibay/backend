@@ -237,7 +237,7 @@ export function createMockMachineConfiguration (
     secureboot: overrides?.secureboot ?? false,
     tpmSocketPath: overrides?.tpmSocketPath || null,
     guestAgentSocketPath: overrides?.guestAgentSocketPath || null,
-    infiniServiceSocketPath: overrides?.infiniServiceSocketPath || null,
+    agentSocketPath: overrides?.agentSocketPath || null,
     virtioDriversIso: overrides?.virtioDriversIso || null,
     enableAudio: overrides?.enableAudio ?? false,
     enableUsbTablet: overrides?.enableUsbTablet ?? true,

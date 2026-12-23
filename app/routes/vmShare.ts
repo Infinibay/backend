@@ -4,6 +4,7 @@ import fs from 'fs'
 import { promises as fsp } from 'fs'
 import path from 'path'
 import logger from '@main/logger'
+import { getAgentHmacSecret } from '@main/config/env'
 import prisma from '@utils/database'
 
 const router = express.Router()
@@ -24,7 +25,7 @@ export interface VmShareFileEntry {
 
 function getVmShareSecret (): string {
   return (
-    process.env.INFINISERVICE_HMAC_MASTER_SECRET ||
+    getAgentHmacSecret() ||
     process.env.TOKENKEY ||
     DEFAULT_TOKEN_SECRET
   )

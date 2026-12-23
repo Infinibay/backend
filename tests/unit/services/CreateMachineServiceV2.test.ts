@@ -164,7 +164,7 @@ function makeConfiguration() {
     secureboot: false,
     tpmSocketPath: null,
     guestAgentSocketPath: null,
-    infiniServiceSocketPath: null,
+    agentSocketPath: null,
     virtioDriversIso: null,
     enableAudio: false,
     enableUsbTablet: true,

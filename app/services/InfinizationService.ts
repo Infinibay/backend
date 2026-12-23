@@ -13,10 +13,11 @@
  */
 
 import logger from '@main/logger'
+import { getCoreDiskDir, getCoreSocketDir, getCorePidDir } from '@main/config/env'
 import fs from 'fs'
 import os from 'os'
 import path from 'path'
-import { Infinization, VMEventData, type InfinizationConfig } from '@infinibay/infinization'
+import { Infinization, VMEventData, type InfinizationConfig } from '@infinibay/core'
 import prisma from '../utils/database'
 import { getEventManager, EventAction } from './EventManager'
 // Read-only import of the canonical disk-op markers (constants owned elsewhere).
@@ -29,9 +30,9 @@ const debug = logger.child({ module: 'infinization-service' })
 
 // Configuration from environment variables
 const INFINIZATION_CONFIG = {
-  diskDir: process.env.INFINIZATION_DISK_DIR || '/var/lib/infinization/disks',
-  qmpSocketDir: process.env.INFINIZATION_SOCKET_DIR || '/opt/infinibay/sockets',
-  pidfileDir: process.env.INFINIZATION_PID_DIR || '/opt/infinibay/pids',
+  diskDir: getCoreDiskDir('/var/lib/infinibay/disks'),
+  qmpSocketDir: getCoreSocketDir('/opt/infinibay/sockets'),
+  pidfileDir: getCorePidDir('/opt/infinibay/pids'),
   healthMonitorInterval: parseInt(process.env.INFINIZATION_HEALTH_INTERVAL || '30000', 10),
   autoStartHealthMonitor: process.env.INFINIZATION_AUTO_HEALTH !== 'false'
 }

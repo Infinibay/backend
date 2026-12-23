@@ -92,7 +92,7 @@ describe('MachineCleanupService - Comprehensive Tests', () => {
           qemuPid: null,
           tapDeviceName: null,
           guestAgentSocketPath: null,
-          infiniServiceSocketPath: null,
+          agentSocketPath: null,
           tpmSocketPath: null,
           diskPaths: [realDisk]
         }
@@ -117,7 +117,7 @@ describe('MachineCleanupService - Comprehensive Tests', () => {
           qemuPid: null,
           tapDeviceName: null,
           guestAgentSocketPath: null,
-          infiniServiceSocketPath: null,
+          agentSocketPath: null,
           tpmSocketPath: null
         }
       }
@@ -146,7 +146,7 @@ describe('MachineCleanupService - Comprehensive Tests', () => {
           qemuPid: null,
           tapDeviceName: null,
           guestAgentSocketPath: null,
-          infiniServiceSocketPath: null,
+          agentSocketPath: null,
           tpmSocketPath: null
         }
       }
@@ -168,7 +168,7 @@ describe('MachineCleanupService - Comprehensive Tests', () => {
         id: mockVMId,
         internalName: `vm-${mockVMId}`,
         status: 'running',
-        configuration: { id: 'config-1', machineId: mockVMId, qmpSocketPath: null, qemuPid: null, tapDeviceName: null, guestAgentSocketPath: null, infiniServiceSocketPath: null, tpmSocketPath: null }
+        configuration: { id: 'config-1', machineId: mockVMId, qmpSocketPath: null, qemuPid: null, tapDeviceName: null, guestAgentSocketPath: null, agentSocketPath: null, tpmSocketPath: null }
       }
 
       prisma.machine.findUnique.mockResolvedValue(mockMachine as any)

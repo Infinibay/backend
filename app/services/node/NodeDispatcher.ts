@@ -8,7 +8,7 @@ import {
   HttpVmRpcTransport
 } from './NodeExecutor'
 import { LocalNodeExecutor } from './LocalNodeExecutor'
-import { ClusterCA } from './ClusterCA'
+import { ClusterCA, resolveControlPlaneCn } from './ClusterCA'
 import { httpsJsonPost, type ClusterIdentity } from './clusterMtls'
 
 /**
@@ -159,11 +159,20 @@ let masterIdentityRefreshAfter = 0
 const MASTER_IDENTITY_TTL_MS = 60 * 60 * 1000 // 1h
 export function masterIdentity (): ClusterIdentity {
   if (!cachedMasterIdentity || Date.now() >= masterIdentityRefreshAfter) {
-    const masterName = process.env.INFINIBAY_NODE_NAME || os.hostname()
-    cachedMasterIdentity = new ClusterCA().getMasterIdentity(masterName)
+    // Use resolveControlPlaneCn() so HA deployments preserve the virtual cluster CN
+    // (e.g. 'infinibay-control-plane') and never overwrite the shared NFS master cert
+    // with a physical node hostname.
+    const controlPlaneCn = resolveControlPlaneCn()
+    cachedMasterIdentity = new ClusterCA().getMasterIdentity(controlPlaneCn)
     masterIdentityRefreshAfter = Date.now() + MASTER_IDENTITY_TTL_MS
   }
   return cachedMasterIdentity
+}
+
+/** Test-only helper to clear the cached master identity between test cases. */
+export function resetMasterIdentityCacheForTests (): void {
+  cachedMasterIdentity = null
+  masterIdentityRefreshAfter = 0
 }
 
 /**

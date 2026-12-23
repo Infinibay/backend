@@ -1,4 +1,4 @@
-import type { ScheduleAdapter, ScheduledJob } from '@infinibay/infinization'
+import type { ScheduleAdapter, ScheduledJob } from '@infinibay/core'
 
 import { CronExpression } from './CronExpression'
 import { Scheduler, ScheduledHandle } from './Scheduler'

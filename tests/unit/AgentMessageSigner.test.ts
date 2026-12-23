@@ -7,21 +7,33 @@ import {
 } from '../../app/services/socket-watcher/AgentMessageSigner'
 
 describe('AgentMessageSigner', () => {
-  const ORIGINAL = process.env.INFINISERVICE_HMAC_MASTER_SECRET
+  const ORIGINAL_CANONICAL = process.env.INFINIBAY_AGENT_HMAC_SECRET
+  const ORIGINAL_LEGACY = process.env.INFINISERVICE_HMAC_MASTER_SECRET
 
   afterEach(() => {
-    if (ORIGINAL === undefined) delete process.env.INFINISERVICE_HMAC_MASTER_SECRET
-    else process.env.INFINISERVICE_HMAC_MASTER_SECRET = ORIGINAL
+    if (ORIGINAL_CANONICAL === undefined) delete process.env.INFINIBAY_AGENT_HMAC_SECRET
+    else process.env.INFINIBAY_AGENT_HMAC_SECRET = ORIGINAL_CANONICAL
+    if (ORIGINAL_LEGACY === undefined) delete process.env.INFINISERVICE_HMAC_MASTER_SECRET
+    else process.env.INFINISERVICE_HMAC_MASTER_SECRET = ORIGINAL_LEGACY
   })
 
   it('is unconfigured (fail-closed) without a master secret', () => {
+    delete process.env.INFINIBAY_AGENT_HMAC_SECRET
     delete process.env.INFINISERVICE_HMAC_MASTER_SECRET
     expect(isAgentSigningConfigured()).toBe(false)
     expect(deriveVmSecret('vm-1')).toBeNull()
     expect(signForVm('vm-1', { type: 'Metrics' })).toBeNull()
   })
 
-  it('derives a stable, per-VM secret = HMAC(master, vmId)', () => {
+  it('prefers canonical INFINIBAY_AGENT_HMAC_SECRET over legacy var', () => {
+    process.env.INFINIBAY_AGENT_HMAC_SECRET = 'canonical-key'
+    process.env.INFINISERVICE_HMAC_MASTER_SECRET = 'legacy-key'
+    const expected = createHmac('sha256', 'canonical-key').update('vm-1', 'utf8').digest('hex')
+    expect(deriveVmSecret('vm-1')).toBe(expected)
+  })
+
+  it('derives a stable, per-VM secret = HMAC(master, vmId) via legacy fallback', () => {
+    delete process.env.INFINIBAY_AGENT_HMAC_SECRET
     process.env.INFINISERVICE_HMAC_MASTER_SECRET = 'master-key'
     const expected = createHmac('sha256', 'master-key').update('vm-1', 'utf8').digest('hex')
     expect(deriveVmSecret('vm-1')).toBe(expected)
@@ -30,7 +42,8 @@ describe('AgentMessageSigner', () => {
   })
 
   it('produces a verifiable signed envelope', () => {
-    process.env.INFINISERVICE_HMAC_MASTER_SECRET = 'master-key'
+    process.env.INFINIBAY_AGENT_HMAC_SECRET = 'master-key'
+    delete process.env.INFINISERVICE_HMAC_MASTER_SECRET
     const env = signForVm('vm-1', { type: 'Metrics' })!
     expect(env).not.toBeNull()
     expect(env.type).toBe('signed')

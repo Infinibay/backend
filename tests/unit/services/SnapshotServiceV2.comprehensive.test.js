@@ -12,7 +12,7 @@ Object.defineProperty(exports, "__esModule", { value: true });
 require("reflect-metadata");
 const jest_mock_extended_1 = require("jest-mock-extended");
 const SnapshotServiceV2_1 = require("../../../app/services/SnapshotServiceV2");
-const infinization_1 = require("@infinibay/infinization");
+const infinization_1 = require("@infinibay/core");
 const mockPrisma = (0, jest_mock_extended_1.mockDeep)();
 // Mock Infinization SnapshotManager
 const mockSnapshotManager = {
@@ -22,8 +22,8 @@ const mockSnapshotManager = {
     deleteSnapshot: jest.fn(),
     snapshotExists: jest.fn()
 };
-jest.mock('@infinibay/infinization', () => {
-    const actual = jest.requireActual('@infinibay/infinization');
+jest.mock('@infinibay/core', () => {
+    const actual = jest.requireActual('@infinibay/core');
     return {
         SnapshotManager: jest.fn(() => mockSnapshotManager),
         StorageError: actual.StorageError,

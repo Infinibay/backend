@@ -9,7 +9,7 @@
  */
 
 import { PrismaClient } from '@prisma/client'
-import { TapDeviceManager } from '@infinibay/infinization'
+import { TapDeviceManager } from '@infinibay/core'
 
 import logger from '@main/logger'
 import { getInfinization } from './InfinizationService'

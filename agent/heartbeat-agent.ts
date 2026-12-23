@@ -35,7 +35,7 @@ import fs from 'fs'
 import path from 'path'
 import https from 'node:https'
 import express from 'express'
-import { Infinization } from '@infinibay/infinization'
+import { Infinization } from '@infinibay/core'
 import { RpcDatabaseAdapter, HttpDbRpcTransport } from '../app/services/node/RpcDatabaseAdapter'
 import { createAgentVerbRouter } from '../app/services/node/AgentVerbServer'
 import { createAgentDiskRouter, LocalDiskStore } from '../app/services/node/AgentDiskServer'
@@ -44,19 +44,31 @@ import { loadClusterIdentity, httpsJsonPost, clusterServerOptions, type ClusterI
 import { generateNodeKeyAndCsr, certFingerprint, certExpiresWithinDays } from '../app/services/node/clusterCrypto'
 import { NodeTelemetryRelay } from './NodeTelemetryRelay'
 import { buildUnderlayReport, loadOverlaySelfIdentity } from '../app/services/node/overlayIdentity'
+import {
+  FAILOVER_GRACE_MS,
+  HEARTBEAT_INTERVAL_MS as DEFAULT_HEARTBEAT_INTERVAL_MS,
+  SELF_FENCE_TIMEOUT_MS as DEFAULT_SELF_FENCE_MS
+} from '../app/services/node/NodeCapacity'
+import { LinuxWatchdog } from './watchdog'
+import { SelfFencingController } from './self-fencing'
+import { getCoreDiskDir, getCoreSocketDir, getCorePidDir } from '../app/config/env'
 
 const MASTER_URL = (process.env.MASTER_URL || 'http://localhost:4000').replace(/\/+$/, '')
 const NAME = process.env.INFINIBAY_NODE_NAME || os.hostname()
 const ROLE = (process.env.INFINIBAY_NODE_ROLE || 'compute').toLowerCase()
 const TOKEN = process.env.INFINIBAY_CLUSTER_TOKEN || ''
 const ADDRESS = process.env.NODE_ADDRESS || null
-const AGENT_PORT = parseInt(process.env.INFINIBAY_AGENT_PORT || '9443', 10)
-const INTERVAL_MS = parseInt(process.env.HEARTBEAT_INTERVAL_MS || '15000', 10)
+// Port 9445 avoids collision with infinigpu-host on 9443 (Spec 01 §2.2 / §4.1B).
+const AGENT_PORT = parseInt(process.env.INFINIBAY_AGENT_PORT || '9445', 10)
+const INTERVAL_MS = parseInt(process.env.HEARTBEAT_INTERVAL_MS || String(DEFAULT_HEARTBEAT_INTERVAL_MS), 10)
+const SELF_FENCE_MS = parseInt(process.env.INFINIBAY_SELF_FENCE_MS || String(DEFAULT_SELF_FENCE_MS), 10)
+const SELF_FENCE_ENABLED = process.env.INFINIBAY_SELF_FENCE_ENABLED !== '0'
+const WATCHDOG_DEVICE = process.env.INFINIBAY_WATCHDOG_DEVICE || ''
 const VERSION = process.env.AGENT_VERSION || '0.0.0-skeleton'
 
-const DISK_DIR = process.env.INFINIZATION_DISK_DIR || '/var/lib/infinization/disks'
-const SOCKET_DIR = process.env.INFINIZATION_SOCKET_DIR || '/opt/infinibay/sockets'
-const PID_DIR = process.env.INFINIZATION_PID_DIR || '/opt/infinibay/pids'
+const DISK_DIR = getCoreDiskDir('/var/lib/infinibay/disks')
+const SOCKET_DIR = getCoreSocketDir('/opt/infinibay/sockets')
+const PID_DIR = getCorePidDir('/opt/infinibay/pids')
 
 // mTLS (Phase 2.1d): if this node has been enrolled (join.ts wrote its key/cert/CA
 // into INFINIBAY_CERT_DIR), present that client certificate on the ops channel and
@@ -69,8 +81,9 @@ const CA_PATH = path.join(CERT_DIR, 'cluster-ca.pem')
 const MASTER_CLUSTER_URL = (process.env.MASTER_CLUSTER_URL || MASTER_URL).replace(/\/+$/, '')
 // The master's certificate CN — pinned on BOTH directions (the agent verifies the
 // master's server cert on agent→master calls, and only the master's CN may call
-// the verb server). Required under mTLS; the agent fails closed if it is unset.
-const MASTER_CN = process.env.INFINIBAY_MASTER_CN || undefined
+// the verb server). Defaults to the virtual Cluster CA CN 'infinibay-control-plane'
+// so failover across control-plane nodes never breaks mTLS pinning (Spec 01 §4.1A).
+const MASTER_CN = process.env.INFINIBAY_MASTER_CN || 'infinibay-control-plane'
 // Mutable so a renewed (rotated) certificate can be hot-swapped in-process without
 // a restart (Phase 2.1e). Read via currentIdentity() everywhere it is used.
 let identity: ClusterIdentity | null = loadClusterIdentity(CERT_DIR)
@@ -138,6 +151,49 @@ async function getTarget (): Promise<NodeExecutor> {
 }
 
 // ---------------------------------------------------------------------------
+// Self-Fencing & Linux Watchdog (Spec 01 §4.1C)
+// ---------------------------------------------------------------------------
+const watchdog = new LinuxWatchdog({
+  devicePath: WATCHDOG_DEVICE,
+  log: (level, msg) => { console[level === 'info' ? 'log' : level](`[agent:watchdog] ${msg}`) }
+})
+
+let heartbeatTimer: NodeJS.Timeout | null = null
+let renewTimer: NodeJS.Timeout | null = null
+
+const selfFencing = new SelfFencingController({
+  pidDir: PID_DIR,
+  timeoutMs: SELF_FENCE_MS,
+  failoverGraceMs: FAILOVER_GRACE_MS,
+  enabled: SELF_FENCE_ENABLED,
+  onFenced: (result) => {
+    console.error(
+      `[agent] FATAL: self-fenced after ${result.elapsedFailureMs}ms without control-plane heartbeat ` +
+      `(killed ${result.killedCount} QEMU process(es)). Halting agent without disarming watchdog.`
+    )
+    if (heartbeatTimer) clearInterval(heartbeatTimer)
+    if (renewTimer) clearInterval(renewTimer)
+    telemetryRelay?.stop()
+    try { verbHttpsServer?.close() } catch { /* ignore */ }
+    // Exit non-zero; intentionally DO NOT call watchdog.closeGracefully() so kernel
+    // watchdog remains armed as a hard backstop if anything is wedged.
+    process.exit(2)
+  }
+})
+
+function resolveReportedFencingMode (): 'watchdog' | 'self_fence' | 'manual' | 'ipmi' {
+  const configured = (process.env.INFINIBAY_HA_FENCING_MODE || '').trim().toLowerCase()
+  if (configured === 'ipmi') return 'ipmi'
+  if (configured === 'manual') return 'manual'
+  if (configured === 'watchdog') {
+    return watchdog.isActive ? 'watchdog' : (SELF_FENCE_ENABLED ? 'self_fence' : 'manual')
+  }
+  if (watchdog.isActive) return 'watchdog'
+  if (SELF_FENCE_ENABLED) return 'self_fence'
+  return 'manual'
+}
+
+// ---------------------------------------------------------------------------
 // Heartbeat
 // ---------------------------------------------------------------------------
 function collectHardware (): {
@@ -157,11 +213,13 @@ function collectHardware (): {
 }
 
 async function sendHeartbeat (): Promise<void> {
+  if (selfFencing.isFenced) return
   const body = {
     name: NAME,
     role: ROLE,
     address: ADDRESS,
     agentVersion: VERSION,
+    haFencingMode: resolveReportedFencingMode(),
     hardware: collectHardware(),
     // Re-report the overlay endpoint each lease renewal so the master re-fans the
     // peer set if the data NIC / WireGuard endpoint changed (07-networking.md §6).
@@ -171,27 +229,40 @@ async function sendHeartbeat (): Promise<void> {
     let status: number
     let text: string
     if (MTLS) {
-      const r = await httpsJsonPost(`${MASTER_CLUSTER_URL}/cluster/heartbeat`, body, currentIdentity(), { expectedCn: MASTER_CN! })
+      const r = await httpsJsonPost(`${MASTER_CLUSTER_URL}/cluster/heartbeat`, body, currentIdentity(), { expectedCn: MASTER_CN, timeoutMs: 8000 })
       status = r.status
       text = r.text
     } else {
-      const res = await fetch(`${MASTER_URL}/cluster/heartbeat`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json', authorization: `Bearer ${TOKEN}` },
-        body: JSON.stringify(body)
-      })
-      status = res.status
-      text = await res.text().catch(() => '')
+      const ctrl = new AbortController()
+      const timeout = setTimeout(() => ctrl.abort(), 8000)
+      if (typeof timeout.unref === 'function') timeout.unref()
+      try {
+        const res = await fetch(`${MASTER_URL}/cluster/heartbeat`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', authorization: `Bearer ${TOKEN}` },
+          body: JSON.stringify(body),
+          signal: ctrl.signal
+        })
+        status = res.status
+        text = await res.text().catch(() => '')
+      } finally {
+        clearTimeout(timeout)
+      }
     }
     if (status < 200 || status >= 300) {
       console.error(`[agent] heartbeat rejected (${status}): ${text}`)
+      selfFencing.recordHeartbeatFailure(`HTTP ${status}`)
       return
     }
+    selfFencing.recordHeartbeatSuccess()
+    watchdog.kick()
     let json: { nodeId?: string, created?: boolean } = {}
     try { json = JSON.parse(text) } catch { /* tolerate a non-JSON 2xx */ }
     console.log(`[agent] heartbeat ok name=${NAME} nodeId=${json.nodeId ?? '?'}${json.created ? ' (registered)' : ''}`)
   } catch (error) {
-    console.error(`[agent] heartbeat error: ${String(error)}`)
+    const msg = String(error)
+    console.error(`[agent] heartbeat error: ${msg}`)
+    selfFencing.recordHeartbeatFailure(msg)
   }
 }
 
@@ -344,16 +415,22 @@ function main (): void {
     console.error('[agent]        run `npm run agent:join` to enroll, or set INFINIBAY_CLUSTER_TOKEN for the pre-mTLS path')
     process.exit(1)
   }
-  console.log(`[agent] starting: name=${NAME} role=${ROLE} master=${MASTER_URL} port=${AGENT_PORT} interval=${INTERVAL_MS}ms mtls=${MTLS}`)
+  if (WATCHDOG_DEVICE) {
+    watchdog.open()
+  }
+  console.log(
+    `[agent] starting: name=${NAME} role=${ROLE} master=${MASTER_URL} port=${AGENT_PORT} ` +
+    `interval=${INTERVAL_MS}ms selfFence=${SELF_FENCE_ENABLED ? `${SELF_FENCE_MS}ms` : 'off'} ` +
+    `fencingMode=${resolveReportedFencingMode()} mtls=${MTLS}`
+  )
   // Relay BEFORE the verb server so the verb server can wire POST /agent-command
   // to the relay's deliverToVm (Phase 2 command relay for node-hosted VMs).
   startTelemetryRelay()
   startVerbServer()
   void sendHeartbeat()
-  const timer = setInterval(() => { void sendHeartbeat() }, INTERVAL_MS)
+  heartbeatTimer = setInterval(() => { void sendHeartbeat() }, INTERVAL_MS)
 
   // Proactively rotate this node's certificate before it lapses (mTLS only).
-  let renewTimer: NodeJS.Timeout | null = null
   if (MTLS) {
     const renew = (): void => { maybeRenewCert().catch((e) => console.error(`[agent] cert renewal error: ${String(e)}`)) }
     renew()
@@ -362,8 +439,10 @@ function main (): void {
   }
 
   const shutdown = (): void => {
-    clearInterval(timer)
+    if (heartbeatTimer) clearInterval(heartbeatTimer)
     if (renewTimer) clearInterval(renewTimer)
+    selfFencing.stop()
+    watchdog.closeGracefully()
     telemetryRelay?.stop()
     process.exit(0)
   }

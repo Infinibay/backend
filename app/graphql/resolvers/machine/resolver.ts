@@ -380,8 +380,13 @@ export class MachineQueries {
           summary: `Started InfiniGPU session for VM "${machine.name}"`,
           metadata: { protocol: 'infinigpu' }
         }).catch(() => {})
+        const normalizedHost = ingressHost.trim().toLowerCase().replace(/^\[|\]$/g, '')
+        const isLoopback = normalizedHost === 'localhost' || normalizedHost === '127.0.0.1' || normalizedHost === '::1'
+        const useTls = isLoopback
+          ? Boolean(process.env.INFINIGPU_TLS_CERT?.trim()) || process.env.INFINIGPU_TLS_ENABLED === 'true'
+          : true
         return {
-          link: `infinibay://connect?host=${encodeURIComponent(ingressHost)}&port=${infiniGpuPort}&vm=${encodeURIComponent(machine.id)}&ticket=${encodeURIComponent(session.ticket)}&name=${encodeURIComponent((machine.name ?? machine.id).slice(0, 64))}`,
+          link: `infinibay://connect?host=${encodeURIComponent(ingressHost)}&port=${infiniGpuPort}&vm=${encodeURIComponent(machine.id)}&ticket=${encodeURIComponent(session.ticket)}&name=${encodeURIComponent((machine.name ?? machine.id).slice(0, 64))}${useTls ? '' : '&tls=0'}`,
           password: '',
           protocol: 'infinigpu'
         }

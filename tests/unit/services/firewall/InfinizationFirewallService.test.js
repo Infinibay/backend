@@ -11,9 +11,9 @@ var __awaiter = (this && this.__awaiter) || function (thisArg, _arguments, P, ge
 Object.defineProperty(exports, "__esModule", { value: true });
 const jest_mock_extended_1 = require("jest-mock-extended");
 const InfinizationFirewallService_1 = require("@services/firewall/InfinizationFirewallService");
-const infinization_1 = require("@infinibay/infinization");
+const infinization_1 = require("@infinibay/core");
 // Mock NftablesService
-jest.mock('@infinibay/infinization', () => ({
+jest.mock('@infinibay/core', () => ({
     NftablesService: jest.fn(),
     VM_CHAIN_PREFIX: 'vm_'
 }));

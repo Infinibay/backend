@@ -22,7 +22,7 @@ jest.mock('@services/InfinizationService', () => ({
         getNftablesService: jest.fn(() => ({ chainExists: jest.fn().mockResolvedValue(false) }))
     }))
 }));
-jest.mock('@infinibay/infinization', () => ({
+jest.mock('@infinibay/core', () => ({
     TapDeviceManager: jest.fn().mockImplementation(() => ({
         exists: jest.fn().mockResolvedValue(false)
     })),

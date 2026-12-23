@@ -32,10 +32,11 @@ type TemplateWithGoldenImage = MachineTemplate & { goldenImage: GoldenImage | nu
 import {
   VMCreateConfig,
   DiskConfig
-} from '@infinibay/infinization'
+} from '@infinibay/core'
 
 import { Logger } from 'winston'
 import logger from '@main/logger'
+import { getCoreSocketDir, isCoreSandboxDisabled } from '@main/config/env'
 import { getInfinizationConfig } from '@services/InfinizationService'
 import { NodeDispatcher } from '@services/node/NodeDispatcher'
 import { validateUsernameStrict } from '@services/shellEscape'
@@ -285,7 +286,7 @@ export class CreateMachineServiceV2 {
           gpuVramMaxMb: persistedGpuVramMaxMb,
           diskPaths: result.diskPaths,
           bridge: vmConfig.bridge,
-          infiniServiceSocketPath: vmConfig.infiniServiceSocketPath,
+          agentSocketPath: vmConfig.agentSocketPath ?? vmConfig.infiniServiceSocketPath,
           // Anchor the install clock at first boot so the stuck-install detector
           // can fail a hung unattended install past getInstallationTimeout(os).
           installStartedAt: new Date()
@@ -682,7 +683,7 @@ export class CreateMachineServiceV2 {
     }
 
     // Build base directories
-    const socketDir = process.env.INFINIZATION_SOCKET_DIR ?? '/opt/infinibay/sockets'
+    const socketDir = getCoreSocketDir('/opt/infinibay/sockets')
 
     // Per-VM display secret. infinization delivers this to QEMU over QMP
     // `set_password` (never on the cmdline), so it authenticates the SPICE
@@ -724,7 +725,7 @@ export class CreateMachineServiceV2 {
       // is incompatible with it — e.g. some nested/rootless-container CI runners
       // where a sandboxed device-init syscall is killed with SIGSYS. Production
       // (bare metal / privileged hypervisor nodes) must leave this unset.
-      disableSandbox: process.env.INFINIZATION_DISABLE_SANDBOX === '1' ? true : undefined,
+      disableSandbox: isCoreSandboxDisabled() ? true : undefined,
 
       // Optional hardware configuration
       gpuMode,
@@ -755,9 +756,9 @@ export class CreateMachineServiceV2 {
         ? path.join(socketDir, `${machine.internalName}-tpm.sock`)
         : undefined,
 
-      // Guest agent and InfiniService channels
+      // Guest agent and Infinibay Agent channels
       guestAgentSocketPath: path.join(socketDir, `${machine.internalName}-ga.sock`),
-      infiniServiceSocketPath: path.join(socketDir, `${machine.id}.socket`),
+      agentSocketPath: path.join(socketDir, `${machine.id}.socket`),
 
       // UUID for QEMU - must match internalName for consistent socket/PID paths
       uuid: machine.internalName

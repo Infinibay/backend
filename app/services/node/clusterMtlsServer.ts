@@ -2,18 +2,23 @@ import os from 'os'
 import https from 'node:https'
 import express from 'express'
 import logger from '@main/logger'
-import { ClusterCA } from './ClusterCA'
+import { ClusterCA, resolveControlPlaneCn } from './ClusterCA'
 import { clusterServerOptions } from './clusterMtls'
 import { createClusterRouter } from '../../routes/cluster'
 
 /**
- * Multi-node Phase 2 (2.1d): the master's dedicated cluster mTLS server.
+ * Multi-node Phase 2 (2.1d) + HA Control Plane Virtual CN/VIP (Spec 01 §4.1A):
+ * the master's dedicated cluster mTLS server.
  *
  * The ops channel (heartbeat / DB facade) cannot share the main HTTP server: that
  * server is HTTP and serves browsers (GraphQL), which must NOT be asked for a
  * client certificate. mTLS therefore needs its own TLS listener. This server:
  *
- *   - presents the master's own CA-signed leaf certificate (getMasterIdentity),
+ *   - presents the control plane's CA-signed leaf certificate (getMasterIdentity),
+ *     using a virtual cluster CN (`infinibay-control-plane` or
+ *     `INFINIBAY_CONTROL_PLANE_CN`) + VIP SAN (`INFINIBAY_VIP`) in HA mode so
+ *     standby control-plane nodes serve a valid cert on VIP takeover without
+ *     re-enrolling agents,
  *   - REQUESTS a client cert (requestCert) but does not reject at the TLS layer
  *     (rejectUnauthorized: false), so the token-gated enrollment routes — which a
  *     joining, cert-less node must reach — still work; the ops routes enforce a
@@ -37,13 +42,23 @@ export function startClusterMtlsServer (): https.Server | null {
     return null
   }
   try {
-    const masterName = process.env.INFINIBAY_NODE_NAME || os.hostname()
+    const nodeName = process.env.INFINIBAY_NODE_NAME || os.hostname()
+    const controlPlaneCn = resolveControlPlaneCn()
+    const vip = process.env.INFINIBAY_VIP?.trim() || undefined
     const ca = new ClusterCA()
-    const identity = ca.getMasterIdentity(masterName)
+    const identity = ca.getMasterIdentity(controlPlaneCn, { vip })
 
     const app = express()
     app.disable('x-powered-by')
-    app.get('/cluster/health', (_req, res) => { res.json({ ok: true, role: 'master', name: masterName }) })
+    app.get('/cluster/health', (_req, res) => {
+      res.json({
+        ok: true,
+        role: 'master',
+        name: nodeName,
+        controlPlaneCn,
+        ...(vip ? { vip } : {})
+      })
+    })
     app.use('/cluster', createClusterRouter({ mode: 'mtls' }))
 
     const server = https.createServer(clusterServerOptions(identity, { rejectUnauthorized: false }), app)
@@ -52,13 +67,14 @@ export function startClusterMtlsServer (): https.Server | null {
 
     server.on('error', (err) => { logger.error('⚠️ Cluster mTLS server error:', err) })
     server.listen(port, host, () => {
-      logger.info(`🔐 Cluster mTLS server listening on ${host}:${port} (CN=${masterName}) — ops require a client cert, enrollment is token-gated`)
+      const vipNote = vip ? `, VIP=${vip}` : ''
+      logger.info(`🔐 Cluster mTLS server listening on ${host}:${port} (CN=${controlPlaneCn}${vipNote}, node=${nodeName}) — ops require a client cert, enrollment is token-gated`)
     })
 
     // Periodically re-mint-if-needed and hot-swap the server cert (no restart).
     certRefreshTimer = setInterval(() => {
       try {
-        const fresh = ca.getMasterIdentity(masterName)
+        const fresh = ca.getMasterIdentity(controlPlaneCn, { vip })
         server.setSecureContext(clusterServerOptions(fresh, { rejectUnauthorized: false }))
       } catch (err) {
         logger.error('⚠️ Cluster mTLS cert refresh failed:', err)

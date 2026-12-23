@@ -1,5 +1,5 @@
 import { FirewallPolicy, type FirewallRule as PrismaFirewallRule } from '@prisma/client'
-import type { FirewallRuleInput, ConnectionStateConfig, FirewallDefaultAction } from '@infinibay/infinization'
+import type { FirewallRuleInput, ConnectionStateConfig, FirewallDefaultAction } from '@infinibay/core'
 
 /**
  * Single source of truth for translating a persisted Prisma FirewallRule into the

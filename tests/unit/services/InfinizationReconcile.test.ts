@@ -22,7 +22,7 @@ jest.unmock('@main/services/InfinizationService')
 // Mock the heavy library so importing the service file is cheap and side-effect
 // free (the service only references Infinization inside functions, not at module
 // load, so an empty mock is sufficient for these tests).
-jest.mock('@infinibay/infinization', () => ({ Infinization: class {} }))
+jest.mock('@infinibay/core', () => ({ Infinization: class {} }))
 
 // EventManager is globally mocked in tests/setup/jest.setup.ts (getEventManager
 // returns a stub) — not exercised by the reconcile path anyway.

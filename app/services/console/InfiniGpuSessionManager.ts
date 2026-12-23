@@ -237,10 +237,16 @@ export async function notifyHostDaemonAttach (
     }
   }
 
+  const secret = process.env.INFINIGPU_SESSION_SECRET || process.env.TOKENKEY || ''
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' }
+  if (secret) {
+    headers['X-InfiniGPU-Secret'] = secret
+  }
+
   try {
     const res = await fetch(url, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers,
       body: JSON.stringify({
         rfb_addr: bridgeAddr,
         ...(gpuIndex !== undefined ? { gpu_index: gpuIndex } : {}),

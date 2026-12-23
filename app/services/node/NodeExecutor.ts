@@ -1,4 +1,4 @@
-import type { Infinization } from '@infinibay/infinization'
+import type { Infinization } from '@infinibay/core'
 import { httpsJsonPost, type ClusterIdentity } from './clusterMtls'
 
 /**

@@ -17,7 +17,7 @@
  */
 
 import { PrismaClient, RuleSetType } from '@prisma/client'
-import { NftablesService, FirewallRuleInput } from '@infinibay/infinization'
+import { NftablesService, FirewallRuleInput } from '@infinibay/core'
 
 import logger from '@main/logger'
 import { getInfinization } from '@services/InfinizationService'

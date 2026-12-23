@@ -191,7 +191,7 @@ function createMockMachineConfiguration(overrides) {
         secureboot: (_f = overrides === null || overrides === void 0 ? void 0 : overrides.secureboot) !== null && _f !== void 0 ? _f : false,
         tpmSocketPath: (overrides === null || overrides === void 0 ? void 0 : overrides.tpmSocketPath) || null,
         guestAgentSocketPath: (overrides === null || overrides === void 0 ? void 0 : overrides.guestAgentSocketPath) || null,
-        infiniServiceSocketPath: (overrides === null || overrides === void 0 ? void 0 : overrides.infiniServiceSocketPath) || null,
+        agentSocketPath: (overrides === null || overrides === void 0 ? void 0 : overrides.agentSocketPath) || null,
         virtioDriversIso: (overrides === null || overrides === void 0 ? void 0 : overrides.virtioDriversIso) || null,
         enableAudio: (_g = overrides === null || overrides === void 0 ? void 0 : overrides.enableAudio) !== null && _g !== void 0 ? _g : false,
         enableUsbTablet: (_h = overrides === null || overrides === void 0 ? void 0 : overrides.enableUsbTablet) !== null && _h !== void 0 ? _h : true,

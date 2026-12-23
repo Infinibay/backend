@@ -10,7 +10,7 @@
  */
 import { mockDeep, DeepMockProxy } from 'jest-mock-extended'
 import type { PrismaClient } from '@prisma/client'
-import { BackupType } from '@infinibay/infinization'
+import { BackupType } from '@infinibay/core'
 
 import { BackupScheduleService } from '@services/BackupScheduleService'
 import { BackupService, VmBusyError, BackupDependencyError } from '@services/BackupService'

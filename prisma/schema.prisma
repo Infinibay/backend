@@ -203,8 +203,8 @@ model Node {
   status                String        @default("pending")
   /// Reachable management address of the node agent (LAN IP / host). Null until onboarded.
   address               String?
-  /// Port the node agent's mTLS RPC listens on.
-  agentPort             Int           @default(9443)
+  /// Port the node agent's mTLS RPC listens on (9445 avoids collision with infinigpu-host on 9443).
+  agentPort             Int           @default(9445)
   /// SHA-256 fingerprint of the agent's mTLS client certificate (TOFU pin). Unique
   /// across the cluster; null until the join is approved and a cert is issued.
   fingerprint           String?       @unique
@@ -222,6 +222,25 @@ model Node {
   agentVersion          String?
   /// Free-form scheduling labels (e.g. {"gpu": true, "zone": "rack-a"}).
   labels                Json?
+  // --- HA / Fencing (Spec 01) ---
+  /// Fencing mode for this compute node before automatic VM failover:
+  /// "manual" (never auto-restart VMs; mark stranded) | "self_fence" (agent SIGKILL lease)
+  /// | "watchdog" (Linux /dev/watchdog hardware/softdog reset) | "ipmi" (Redfish/IPMI STONITH).
+  haFencingMode         String        @default("manual")
+  /// Lease expiration timestamp renewed by each heartbeat (now + 35s).
+  leaseExpiresAt        DateTime?
+  /// Timestamp when fencing was last confirmed (self-fence timeout or IPMI/Redfish PowerOff).
+  fencedAt              DateTime?
+  /// Redfish / IPMI BMC endpoint URL (e.g. "https://10.0.10.101").
+  bmcEndpoint           String?
+  /// BMC username for Redfish/IPMI STONITH.
+  bmcUsername           String?
+  /// AES-GCM encrypted BMC password/secret (never stored in plaintext).
+  bmcSecretEnc          String?
+  /// Optional Redfish ComputerSystem ID (e.g. "System.Embedded.1" on Dell iDRAC, "1" on HPE iLO).
+  bmcSystemId           String?
+  /// Allow self-signed TLS certificates on the out-of-band BMC/Redfish management interface.
+  bmcInsecureSkipVerify Boolean       @default(false)
   createdAt             DateTime      @default(now())
   updatedAt             DateTime      @updatedAt
   disks                 Disk[]
@@ -331,6 +350,14 @@ model Machine {
   departmentId       String?
   version            Int                   @default(1)
   nodeId             String?
+  // --- HA / Auto-Failover (Spec 01) ---
+  /// Opt-in flag: allow NodeFailoverService to cold-restart this VM on a healthy node if its host fails.
+  haEnabled          Boolean               @default(false)
+  /// True when the VM was running on a node that died without verified fencing (manual mode / local storage);
+  /// requires explicit operator confirmation before restarting on another node to prevent QCOW2 split-brain.
+  haStranded         Boolean               @default(false)
+  /// Timestamp of the last HA failover (automatic or operator-confirmed).
+  haLastFailoverAt   DateTime?
   /// Active MigrationJob.id while this VM is moving between nodes (status='moving').
   /// The master is the sole writer of status/nodeId while this is non-null. Plain
   /// id reference in Phase 0 (no enforced relation yet).
@@ -378,6 +405,7 @@ model Machine {
 
   @@unique([departmentId, dnsHostname])
   @@index([nodeId])
+  @@index([haStranded])
 }
 
 model MachineInstallLog {
@@ -567,8 +595,8 @@ model MachineConfiguration {
   tpmSocketPath           String?
   // QEMU Guest Agent socket for host-guest communication
   guestAgentSocketPath    String?
-  // InfiniService custom channel socket for application management
-  infiniServiceSocketPath String?
+  // Infinibay Agent custom channel socket for application management (zero-downtime column mapping)
+  agentSocketPath         String?  @map("infiniServiceSocketPath")
 
   // ============================================================================
   // ADDITIONAL VM CONFIGURATION

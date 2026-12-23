@@ -82,6 +82,43 @@ export class NodeType {
   @Field(() => Int)
     runningMachineCount!: number
 
+  // --- HA / Multi-node metadata (Spec 01) ---
+  @Field(() => String)
+    haFencingMode!: string
+
+  @Field(() => Boolean)
+    isGateway!: boolean
+
+  @Field(() => [String])
+    gatewayDepartmentNames!: string[]
+
+  @Field(() => Int)
+    strandedMachineCount!: number
+
+  @Field(() => Int)
+    gpuCount!: number
+
+  @Field(() => Boolean)
+    drained!: boolean
+
+  @Field(() => GraphQLJSONObject, { nullable: true })
+    labels?: Record<string, unknown> | null
+
+  @Field(() => Date, { nullable: true })
+    leaseExpiresAt?: Date | null
+
+  @Field(() => Date, { nullable: true })
+    fencedAt?: Date | null
+
+  @Field(() => Date, { nullable: true })
+    lastHeartbeat?: Date | null
+
+  @Field(() => String, { nullable: true })
+    bmcSystemId?: string | null
+
+  @Field(() => Boolean)
+    bmcInsecureSkipVerify!: boolean
+
   @Field(() => Date)
     createdAt!: Date
 
@@ -140,4 +177,40 @@ export class PendingNodeType {
 
   @Field(() => Date)
     createdAt!: Date
+}
+
+@ObjectType()
+export class DrainVmOutcomeType {
+  @Field(() => ID)
+    machineId!: string
+
+  @Field(() => String)
+    name!: string
+
+  @Field(() => String, { nullable: true })
+    targetNodeId?: string | null
+
+  @Field(() => String, { nullable: true })
+    reason?: string | null
+}
+
+@ObjectType()
+export class NodeDrainResultType {
+  @Field(() => Boolean)
+    drained!: boolean
+
+  @Field(() => Boolean)
+    needsConfirmation!: boolean
+
+  @Field(() => Int)
+    runningCount!: number
+
+  @Field(() => Int)
+    total!: number
+
+  @Field(() => [DrainVmOutcomeType])
+    migrated!: DrainVmOutcomeType[]
+
+  @Field(() => [DrainVmOutcomeType])
+    failed!: DrainVmOutcomeType[]
 }

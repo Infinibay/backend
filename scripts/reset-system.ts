@@ -5,6 +5,7 @@ import * as path from 'path'
 import { execSync } from 'child_process'
 import * as dotenv from 'dotenv'
 import * as readline from 'readline'
+import { getCoreDiskDir, getCoreSocketDir } from '../app/config/env'
 
 // Load environment variables
 dotenv.config()
@@ -62,8 +63,8 @@ class SystemReset {
   constructor (options: ResetOptions) {
     this.options = options
     this.baseDir = process.env.INFINIBAY_BASE_DIR || '/opt/infinibay'
-    this.diskDir = process.env.INFINIZATION_DISK_DIR || '/var/lib/infinization/disks'
-    this.socketDir = process.env.INFINIZATION_SOCKET_DIR || path.join(this.baseDir, 'sockets')
+    this.diskDir = getCoreDiskDir('/var/lib/infinibay/disks')
+    this.socketDir = getCoreSocketDir(path.join(this.baseDir, 'sockets'))
     this.tempIsoDir = process.env.INFINIBAY_ISO_TEMP_DIR || path.join(this.baseDir, 'iso', 'temp')
     this.permanentIsoDir = process.env.INFINIBAY_ISO_PERMANENT_DIR || path.join(this.baseDir, 'iso', 'permanent')
     this.dnsmasqConfigDir = '/etc/infinibay/dnsmasq.d'

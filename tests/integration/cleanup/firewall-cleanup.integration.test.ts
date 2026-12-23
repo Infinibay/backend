@@ -13,7 +13,7 @@ jest.mock('@services/InfinizationService', () => ({
   }))
 }))
 
-jest.mock('@infinibay/infinization', () => ({
+jest.mock('@infinibay/core', () => ({
   TapDeviceManager: jest.fn().mockImplementation(() => ({
     exists: jest.fn().mockResolvedValue(false)
   })),

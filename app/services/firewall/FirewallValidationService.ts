@@ -1,6 +1,6 @@
 import { FirewallRule } from '@prisma/client'
 import { isIPv4, isIPv6 } from 'node:net'
-import { SUPPORTED_PROTOCOLS } from '@infinibay/infinization'
+import { SUPPORTED_PROTOCOLS } from '@infinibay/core'
 
 export type ConflictType = 'DUPLICATE' | 'CONTRADICTORY' | 'PORT_OVERLAP' | 'PRIORITY_CONFLICT';
 

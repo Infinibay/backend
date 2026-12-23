@@ -1,10 +1,11 @@
 import { Arg, Ctx, ID, Mutation, Query, Resolver } from 'type-graphql'
 import { GraphQLError } from 'graphql'
-import { Disk, Node, PrismaClient } from '@prisma/client'
+import { GraphQLJSONObject } from 'graphql-type-json'
+import { Disk, Node, Prisma, PrismaClient } from '@prisma/client'
 
 import { InfinibayContext } from '@utils/context'
 import { UserInputError } from '@utils/errors'
-import { NodeInventorySummary, NodeType, PendingNodeType } from './type'
+import { NodeDrainResultType, NodeInventorySummary, NodeType, PendingNodeType } from './type'
 import { Can } from '@main/permissions'
 import { calculateNodeCapacity, nodeHealth } from '../../../services/node/NodeCapacity'
 import { ClusterCA } from '../../../services/node/ClusterCA'
@@ -22,18 +23,61 @@ type NodeWithInventory = NodeWithDisks & {
     cpuCores: number
     ramGB: number
     diskSizeGB: number
+    haStranded?: boolean
+    gpuPciAddress?: string | null
   }>
+  gatewayForDepartments?: Array<{ name: string }>
 }
+
+function deriveGpuCount (labels: unknown, machines?: Array<{ gpuPciAddress?: string | null }>): number {
+  if (labels && typeof labels === 'object' && !Array.isArray(labels)) {
+    const rec = labels as Record<string, unknown>
+    if (typeof rec.gpuCount === 'number' && Number.isFinite(rec.gpuCount) && rec.gpuCount >= 0) {
+      return Math.floor(rec.gpuCount)
+    }
+    if (rec.gpu === true || rec.gpu === 'true') {
+      return 1
+    }
+  }
+  const uniqueGpus = new Set(
+    (machines ?? [])
+      .map(m => m.gpuPciAddress)
+      .filter((addr): addr is string => typeof addr === 'string' && addr.length > 0)
+  )
+  return uniqueGpus.size
+}
+
+const NODE_INVENTORY_INCLUDE = {
+  disks: true,
+  gatewayForDepartments: {
+    select: { name: true }
+  },
+  machines: {
+    select: {
+      status: true,
+      cpuCores: true,
+      ramGB: true,
+      diskSizeGB: true,
+      haStranded: true,
+      gpuPciAddress: true
+    }
+  }
+} as const
 
 function toGraphql (node: NodeWithInventory, now = new Date()): NodeType {
   const disks = node.disks ?? []
+  const machines = node.machines ?? []
+  const gatewayDepartmentNames = (node.gatewayForDepartments ?? []).map(d => d.name)
+  const labels = (node.labels && typeof node.labels === 'object' && !Array.isArray(node.labels))
+    ? (node.labels as Record<string, unknown>)
+    : null
   const capacity = calculateNodeCapacity({
     cores: node.cores,
     ram: node.ram,
     updatedAt: node.updatedAt,
     lastHeartbeat: node.lastHeartbeat,
     maintenanceMode: node.maintenanceMode,
-    machines: node.machines ?? []
+    machines
   }, now)
   return {
     id: node.id,
@@ -53,8 +97,20 @@ function toGraphql (node: NodeWithInventory, now = new Date()): NodeType {
     healthyDiskCount: disks.filter(disk => HEALTHY_DISK_STATUSES.has(disk.status.toLowerCase())).length,
     availableCores: capacity.availableCores,
     availableRamGB: capacity.availableRamGB,
-    machineCount: node.machines?.length ?? 0,
-    runningMachineCount: node.machines?.filter(machine => machine.status === 'running').length ?? 0,
+    machineCount: machines.length,
+    runningMachineCount: machines.filter(machine => machine.status === 'running').length,
+    haFencingMode: node.haFencingMode ?? 'manual',
+    isGateway: gatewayDepartmentNames.length > 0,
+    gatewayDepartmentNames,
+    strandedMachineCount: machines.filter(machine => machine.haStranded === true).length,
+    gpuCount: deriveGpuCount(labels, machines),
+    drained: machines.length === 0,
+    labels,
+    leaseExpiresAt: node.leaseExpiresAt ?? null,
+    fencedAt: node.fencedAt ?? null,
+    lastHeartbeat: node.lastHeartbeat ?? null,
+    bmcSystemId: node.bmcSystemId ?? null,
+    bmcInsecureSkipVerify: node.bmcInsecureSkipVerify === true,
     createdAt: node.createdAt,
     updatedAt: node.updatedAt,
     disks
@@ -69,17 +125,7 @@ export class NodeResolver {
     const { prisma } = context
     const now = new Date()
     const nodes = await prisma.node.findMany({
-      include: {
-        disks: true,
-        machines: {
-          select: {
-            status: true,
-            cpuCores: true,
-            ramGB: true,
-            diskSizeGB: true
-          }
-        }
-      },
+      include: NODE_INVENTORY_INCLUDE,
       orderBy: { name: 'asc' }
     })
 
@@ -95,17 +141,7 @@ export class NodeResolver {
     const { prisma } = context
     const node = await prisma.node.findUnique({
       where: { id },
-      include: {
-        disks: true,
-        machines: {
-          select: {
-            status: true,
-            cpuCores: true,
-            ramGB: true,
-            diskSizeGB: true
-          }
-        }
-      }
+      include: NODE_INVENTORY_INCLUDE
     })
 
     return node ? toGraphql(node) : null
@@ -117,17 +153,7 @@ export class NodeResolver {
     const { prisma } = context
     const now = new Date()
     const nodes = await prisma.node.findMany({
-      include: {
-        disks: true,
-        machines: {
-          select: {
-            status: true,
-            cpuCores: true,
-            ramGB: true,
-            diskSizeGB: true
-          }
-        }
-      }
+      include: NODE_INVENTORY_INCLUDE
     })
     const gqlNodes = nodes.map(node => toGraphql(node, now))
 
@@ -161,23 +187,98 @@ export class NodeResolver {
     const node = await prisma.node.update({
       where: { id },
       data: { maintenanceMode: enabled },
-      include: {
-        disks: true,
-        machines: {
-          select: {
-            status: true,
-            cpuCores: true,
-            ramGB: true,
-            diskSizeGB: true
-          }
-        }
-      }
+      include: NODE_INVENTORY_INCLUDE
     })
 
     // Push the inventory change to admins so the Infrastructure page updates
     // live instead of polling.
     emitNodesChanged('update', { id })
 
+    return toGraphql(node)
+  }
+
+  @Mutation(() => NodeDrainResultType)
+  @Can('node:edit', { id: (a) => a.id })
+  async drainNode (
+    @Arg('id', () => ID) id: string,
+    @Arg('stopRunningVms', () => Boolean, { nullable: true }) stopRunningVms: boolean | null,
+      @Ctx() context: InfinibayContext
+  ): Promise<NodeDrainResultType> {
+    const { prisma } = context
+    const existing = await prisma.node.findUnique({ where: { id }, select: { id: true } })
+    if (!existing) {
+      throw new GraphQLError('Node not found', { extensions: { code: 'NOT_FOUND' } })
+    }
+    const result = await new NodeDrainService(prisma).drainNode(id, { stopRunning: stopRunningVms === true })
+    emitNodesChanged('update', { id })
+    return {
+      drained: result.drained,
+      needsConfirmation: result.needsConfirmation,
+      runningCount: result.runningCount,
+      total: result.total,
+      migrated: result.migrated.map(m => ({
+        machineId: m.machineId,
+        name: m.name,
+        targetNodeId: m.targetNodeId ?? null,
+        reason: m.reason ?? null
+      })),
+      failed: result.failed.map(f => ({
+        machineId: f.machineId,
+        name: f.name,
+        targetNodeId: f.targetNodeId ?? null,
+        reason: f.reason ?? null
+      }))
+    }
+  }
+
+  @Mutation(() => NodeType)
+  @Can('node:edit', { id: (a) => a.id })
+  async updateNodeLabels (
+    @Arg('id', () => ID) id: string,
+    @Arg('labels', () => GraphQLJSONObject) labels: Record<string, unknown>,
+      @Ctx() context: InfinibayContext
+  ): Promise<NodeType> {
+    if (!labels || typeof labels !== 'object' || Array.isArray(labels)) {
+      throw new UserInputError('labels must be a flat JSON object')
+    }
+    const entries = Object.entries(labels)
+    if (entries.length > 32) {
+      throw new UserInputError('A node can have at most 32 labels')
+    }
+    const sanitized: Record<string, string | number | boolean> = {}
+    for (const [rawKey, rawVal] of entries) {
+      const key = rawKey.trim()
+      if (!key || key.length > 63 || !/^[a-zA-Z0-9._/-]+$/.test(key)) {
+        throw new UserInputError(`Invalid label key "${rawKey}" (1-63 chars: alphanumeric, ., _, /, -)`)
+      }
+      if (typeof rawVal === 'string') {
+        if (rawVal.length > 128) {
+          throw new UserInputError(`Label "${key}" value exceeds 128 characters`)
+        }
+        sanitized[key] = rawVal
+      } else if (typeof rawVal === 'number') {
+        if (!Number.isFinite(rawVal)) {
+          throw new UserInputError(`Label "${key}" numeric value must be finite`)
+        }
+        sanitized[key] = rawVal
+      } else if (typeof rawVal === 'boolean') {
+        sanitized[key] = rawVal
+      } else {
+        throw new UserInputError(`Label "${key}" value must be a string, number, or boolean`)
+      }
+    }
+
+    const { prisma } = context
+    const existing = await prisma.node.findUnique({ where: { id }, select: { id: true } })
+    if (!existing) {
+      throw new GraphQLError('Node not found', { extensions: { code: 'NOT_FOUND' } })
+    }
+    const node = await prisma.node.update({
+      where: { id },
+      data: { labels: sanitized as Prisma.InputJsonValue },
+      include: NODE_INVENTORY_INCLUDE
+    })
+    emitNodesChanged('update', { id })
     return toGraphql(node)
   }
 

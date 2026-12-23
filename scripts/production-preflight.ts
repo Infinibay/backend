@@ -7,6 +7,7 @@ import { PrismaClient, UserRole } from '@prisma/client'
 import { calculateNodeCapacity } from '../app/services/node/NodeCapacity'
 import { IdentityProviderService } from '../app/services/identity/IdentityProviderService'
 import { getStorageProviderFromEnv } from '../app/services/storage'
+import { getCoreDiskDir } from '../app/config/env'
 
 type CheckStatus = 'pass' | 'warn' | 'fail'
 
@@ -151,7 +152,7 @@ async function checkEnvironment (): Promise<void> {
       'INFINIBAY_SHARED_STORAGE=true (or INFINIBAY_STORAGE_BACKEND=shared-mount) is required for built-in cold migration between nodes unless a storage migration adapter is configured'
     )
   } else {
-    const diskDir = process.env.INFINIZATION_DISK_DIR || '/var/lib/infinization/disks'
+    const diskDir = getCoreDiskDir('/var/lib/infinibay/disks')
     const verify = await storageProvider.verify(diskDir)
     addResult(verify.ok ? 'pass' : strictStatus(), 'Shared VM storage', verify.detail)
   }

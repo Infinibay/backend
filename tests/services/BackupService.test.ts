@@ -2,7 +2,7 @@ import { EventEmitter } from 'events'
 
 import { mockDeep, DeepMockProxy } from 'jest-mock-extended'
 import type { PrismaClient } from '@prisma/client'
-import { BackupService as InfinizationBackupService, BackupStatus, BackupType } from '@infinibay/infinization'
+import { BackupService as InfinizationBackupService, BackupStatus, BackupType } from '@infinibay/core'
 
 import { BackupService, VmBusyError, BackupDependencyError } from '@services/BackupService'
 import { assertVmStopped, VmRunningError } from '@utils/assertVmStopped'
@@ -264,7 +264,7 @@ describe('BackupService (backend wrapper)', () => {
       prisma.backup.findUnique.mockResolvedValue({
         id: 'db-1', backupId: 'bkp-1', vmId: 'vm-1'
       } as never)
-      const { BackupError, BackupErrorCode } = await import('@infinibay/infinization')
+      const { BackupError, BackupErrorCode } = await import('@infinibay/core')
       infinization.deleteBackup.mockRejectedValue(
         new BackupError(BackupErrorCode.BACKUP_NOT_FOUND, 'gone')
       )

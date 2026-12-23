@@ -22,6 +22,7 @@
  */
 
 import { createHmac, randomUUID } from 'crypto'
+import { getAgentHmacSecret } from '../../config/env'
 
 /** Envelope protocol version; kept in lock-step with the agent. */
 export const ENVELOPE_VERSION = 1
@@ -37,7 +38,7 @@ export interface SignedEnvelope {
 
 /** The host-wide master secret, or null when unconfigured. */
 function masterSecret(): string | null {
-  const s = process.env.INFINISERVICE_HMAC_MASTER_SECRET
+  const s = getAgentHmacSecret()
   return s && s.length > 0 ? s : null
 }
 

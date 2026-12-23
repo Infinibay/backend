@@ -342,56 +342,76 @@ async function bootstrap (): Promise<void> {
       logger.error('❌ Failed to initialize script schedule push service:', error)
     }
 
-    // Start cron jobs
-    cronHandles = await startCrons()
+    // Gate startup reconcilers, temp-ISO janitor, and BackupScheduleService under
+    // LeaderElectionService so standby control-plane nodes in HA mode NEVER abort
+    // active backups, golden-image builds, or temp ISOs owned by the current leader.
+    const { getLeaderElectionService } = await import('./services/ha/LeaderElectionService')
+    const leaderElection = getLeaderElectionService()
 
-    // Clear crash-orphaned VM freeze/lock markers EAGERLY at boot. A hard crash
-    // mid golden-image-capture / disk-op leaves Machine.goldenImageBuildId (freeze)
-    // or a disk-op status lock set, and every power/console/delete guard refuses
-    // the affected desktop. The reconcilers that clear them otherwise run only
-    // inside the LAZY initializeInfinization() — i.e. on the first VM op, which the
-    // freeze itself blocks (chicken-and-egg). Run them up front so a frozen desktop
-    // recovers on restart. On a fresh boot no capture/op can still be in flight, so
-    // any surviving marker is orphaned. Idempotent with the in-init backstop.
-    try {
-      const { reconcileOrphanedGoldenImageBuilds, reconcileOrphanedDiskOpMarkers } =
-        await import('./services/InfinizationService')
-      await reconcileOrphanedGoldenImageBuilds()
-      await reconcileOrphanedDiskOpMarkers()
-    } catch (error) {
-      logger.error('⚠️ Failed to reconcile orphaned VM markers at startup:', error)
-    }
+    leaderElection.registerLeaderTask('startup-reconcilers', {
+      start: async () => {
+        try {
+          const { reconcileOrphanedGoldenImageBuilds, reconcileOrphanedDiskOpMarkers } =
+            await import('./services/InfinizationService')
+          await reconcileOrphanedGoldenImageBuilds()
+          await reconcileOrphanedDiskOpMarkers()
+        } catch (error) {
+          logger.error('⚠️ Failed to reconcile orphaned VM markers on leader start:', error)
+        }
+      },
+      stop: () => {}
+    })
 
-    // Reclaim orphaned unattended-install ISOs in iso/temp. The normal deleter
-    // (ejectAllCdroms) only fires on the infiniservice handshake, so a VM whose agent
-    // never installs — or that is deleted mid-install — leaks its ~1.2GB temp ISO.
-    // Sweep once now and hourly thereafter (age-based; a successful install ejects
-    // within minutes, so anything old is definitively orphaned). unref'd so it never
-    // holds the process open on shutdown.
-    try {
-      const { reapStaleTempIsos } = await import('./services/InfinizationService')
-      const sweepTempIsos = (): void => {
-        void reapStaleTempIsos().catch((e) => logger.warn('Temp-ISO janitor sweep failed:', e))
+    let tempIsoTimer: NodeJS.Timeout | null = null
+    leaderElection.registerLeaderTask('temp-iso-janitor', {
+      start: async () => {
+        try {
+          const { reapStaleTempIsos } = await import('./services/InfinizationService')
+          const sweepTempIsos = (): void => {
+            void reapStaleTempIsos().catch((e) => logger.warn('Temp-ISO janitor sweep failed:', e))
+          }
+          sweepTempIsos()
+          tempIsoTimer = setInterval(sweepTempIsos, 60 * 60 * 1000)
+          if (typeof tempIsoTimer.unref === 'function') tempIsoTimer.unref()
+          logger.info('🧹 Temp-ISO janitor started (leader-gated, startup + hourly)')
+        } catch (error) {
+          logger.error('⚠️ Failed to start temp-ISO janitor:', error)
+        }
+      },
+      stop: () => {
+        if (tempIsoTimer) {
+          clearInterval(tempIsoTimer)
+          tempIsoTimer = null
+        }
       }
-      sweepTempIsos()
-      setInterval(sweepTempIsos, 60 * 60 * 1000).unref()
-      logger.info('🧹 Temp-ISO janitor started (startup + hourly)')
-    } catch (error) {
-      logger.error('⚠️ Failed to start temp-ISO janitor:', error)
-    }
+    })
 
-    // Initialize backup scheduler (loads enabled schedules from DB)
-    try {
-      const backupService = getBackupService(prisma)
-      // Any IN_PROGRESS rows belong to a previous run — mark them FAILED so
-      // the UI isn't stuck on a forever-spinning progress bar.
-      await backupService.recoverOrphanedBackups()
-      const backupScheduleService = getBackupScheduleService(prisma, backupService)
-      await backupScheduleService.start()
-      backupScheduleServiceRef = backupScheduleService
-    } catch (error) {
-      logger.error('⚠️ Failed to start BackupScheduleService:', error)
-    }
+    leaderElection.registerLeaderTask('backup-scheduler', {
+      start: async () => {
+        try {
+          const backupService = getBackupService(prisma)
+          await backupService.recoverOrphanedBackups()
+          const backupScheduleService = getBackupScheduleService(prisma, backupService)
+          await backupScheduleService.start()
+          backupScheduleServiceRef = backupScheduleService
+        } catch (error) {
+          logger.error('⚠️ Failed to start BackupScheduleService:', error)
+        }
+      },
+      stop: () => {
+        if (backupScheduleServiceRef) {
+          try {
+            backupScheduleServiceRef.stop()
+          } catch (error) {
+            logger.error('⚠️ Error stopping BackupScheduleService on leadership loss:', error)
+          }
+          backupScheduleServiceRef = null
+        }
+      }
+    })
+
+    // Start leader election + all leader-gated cron jobs & failover loop
+    cronHandles = await startCrons(leaderElection)
 
     // Multi-node: register the local node and keep its heartbeat fresh (master
     // role only; compute nodes heartbeat via the standalone agent).
@@ -458,8 +478,8 @@ async function shutdown (): Promise<void> {
   // Stop cron jobs so they don't enqueue new work during shutdown
   if (cronHandles) {
     try {
-      cronHandles.stop()
-      logger.info('✅ Cron jobs stopped')
+      await cronHandles.stop()
+      logger.info('✅ Cron jobs and leader election stopped')
     } catch (error) {
       logger.error('⚠️ Error stopping cron jobs:', error)
     }
