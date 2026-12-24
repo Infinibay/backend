@@ -15,6 +15,10 @@ import { NodeDispatcher } from './node/NodeDispatcher'
 import { type NodeExecutor } from './node/NodeExecutor'
 import { getVirtioSocketWatcherService } from './VirtioSocketWatcherService'
 import { OverlayCoordinatorService } from './network/OverlayCoordinatorService'
+import {
+  allocateIpForMachine,
+  buildHyperionNetworkSecurityConfig
+} from './network/DepartmentIpamService'
 
 export interface VMOperationResult {
   success: boolean
@@ -255,6 +259,19 @@ export class VMOperationsService {
         }
       } catch (err: any) {
         this.debug.warn(`Could not prepare shared storage directory ${sharePath}: ${err?.message}`)
+      }
+    }
+    if (placement?.departmentId) {
+      try {
+        const ipAlloc = await allocateIpForMachine(this.prisma, placement.departmentId, machineId)
+        const secBundle = buildHyperionNetworkSecurityConfig(ipAlloc)
+        if (secBundle) {
+          startConfigObj.networkIpConfig = secBundle.networkIpConfig
+          startConfigObj.networkFirewall = secBundle.networkFirewall
+          startConfigObj.networkRateLimits = secBundle.networkRateLimits
+        }
+      } catch (err: any) {
+        this.debug.warn(`Could not prepare Hyperion IPAM/security config for ${machineId}: ${err?.message}`)
       }
     }
     const startConfig = Object.keys(startConfigObj).length > 0 ? startConfigObj : undefined

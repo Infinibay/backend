@@ -19,6 +19,10 @@
 
 import fs from 'fs'
 import path from 'path'
+import {
+  allocateIpForMachine,
+  buildHyperionNetworkSecurityConfig
+} from './network/DepartmentIpamService'
 import crypto from 'crypto'
 import { pipeline } from 'stream/promises'
 import { Readable } from 'stream'
@@ -776,26 +780,19 @@ export class CreateMachineServiceV2 {
       uuid: machine.internalName
     }
 
-    // Attach the department's shared drive (virtio-9p) and Hyperion inline network security/anti-spoofing
+    // Attach the department's shared drive (virtio-9p) and allocate a deterministic IPAM localIP
     // on initial creation boot too, not just on subsequent startMachine() calls.
-    let deptGatewayIp: string | undefined
-    let deptPrefixLen = 24
+    let ipAllocation = null
     if (machine.departmentId) {
+      try {
+        ipAllocation = await allocateIpForMachine(this.prisma, machine.departmentId, machine.id)
+      } catch (err: any) {
+        this.debug.warn(`Could not allocate department IP for ${machine.id}: ${err?.message}`)
+      }
       const dept = await this.prisma.department.findUnique({
         where: { id: machine.departmentId },
-        select: { id: true, ipSubnet: true, sharedStorageEnabled: true, sharedStoragePath: true }
+        select: { id: true, sharedStorageEnabled: true, sharedStoragePath: true }
       })
-      if (dept?.ipSubnet) {
-        const [netBase, prefixStr] = dept.ipSubnet.split('/')
-        const parsedPrefix = Number.parseInt(prefixStr ?? '24', 10)
-        if (!Number.isNaN(parsedPrefix) && parsedPrefix >= 8 && parsedPrefix <= 30) {
-          deptPrefixLen = parsedPrefix
-        }
-        const octets = netBase?.split('.').map((o) => Number.parseInt(o, 10))
-        if (octets && octets.length === 4 && octets.every((o) => !Number.isNaN(o) && o >= 0 && o <= 255)) {
-          deptGatewayIp = `${octets[0]}.${octets[1]}.${octets[2]}.${Math.min(254, octets[3] + 1)}`
-        }
-      }
       if (dept?.sharedStorageEnabled) {
         const baseDir = process.env.INFINIBAY_SHARED_STORAGE_DIR || '/opt/infinibay/shared'
         const sharePath =
@@ -814,26 +811,12 @@ export class CreateMachineServiceV2 {
       }
     }
 
-    // Wire Hyperion inline L2/L3 anti-spoofing, rogue-DHCP guard, conntrack & anti-DoS defaults
-    if (process.env.HYPERION_INLINE_FIREWALL !== '0') {
-      const assignedIp = machine.localIP ?? ''
-      const embeddedDhcp = process.env.HYPERION_EMBEDDED_DHCP === '1' && Boolean(assignedIp && deptGatewayIp)
-      config.networkIpConfig = {
-        assignedIp,
-        prefixLen: deptPrefixLen,
-        ...(deptGatewayIp ? { gatewayIp: deptGatewayIp, dnsIp: deptGatewayIp } : {}),
-        embeddedDhcp,
-        antiSpoofing: true
-      }
-      config.networkFirewall = {
-        enabled: true,
-        defaultPolicy: 'allow',
-        blockQuic443: process.env.HYPERION_BLOCK_QUIC_443 === '1'
-      }
-      config.networkRateLimits = {
-        maxSynPps: Number.parseInt(process.env.HYPERION_NET_MAX_SYN_PPS || '1000', 10) || 1000,
-        maxBumPps: Number.parseInt(process.env.HYPERION_NET_MAX_BUM_PPS || '500', 10) || 500
-      }
+    // Wire Hyperion inline L2/L3 anti-spoofing, embedded DHCP, conntrack & anti-DoS defaults
+    const secBundle = buildHyperionNetworkSecurityConfig(ipAllocation)
+    if (secBundle) {
+      config.networkIpConfig = secBundle.networkIpConfig
+      config.networkFirewall = secBundle.networkFirewall
+      config.networkRateLimits = secBundle.networkRateLimits
     }
 
     return config
