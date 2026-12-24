@@ -1143,12 +1143,12 @@ export class UnattendedWindowsManager extends UnattendedManagerBase {
               'NetKVM',
               'vioserial',
               'Balloon',
-              'viogpudo',
               'viosock'
-              // Note: intentionally omit 'ivshmem' from WinPE — Red Hat ivshmem.sys maps the
-              // entire 2 GiB Helios BAR2 as MmNonCached during wpeinit.exe, exhausting WinPE's
-              // kernel PTE budget and triggering IRQL_NOT_LESS_OR_EQUAL (0xA) in ntoskrnl.exe.
-              // Full Windows installs ivshmem (or helios_shm.sys) during FirstLogon.
+              // Note: intentionally omit 'viogpudo' and 'ivshmem' from WinPE DriverPaths:
+              // - viogpudo.sys (WDDM DOD) triggers IRQL_NOT_LESS_OR_EQUAL (0xA) in ntoskrnl.exe
+              //   when forcefully loaded during WinPE wpeinit.exe (WinPE uses BasicDisplay/GOP).
+              // - ivshmem.sys maps the 2 GiB Helios BAR2 as MmNonCached, exhausting WinPE PTEs.
+              // Full Windows installs viogpudo, vioinput, ivshmem, etc. cleanly on FirstLogon.
             ].map((driverDir, idx) => ({
               $: {
                 'wcm:action': 'add',
