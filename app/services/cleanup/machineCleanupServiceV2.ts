@@ -345,8 +345,17 @@ export class MachineCleanupServiceV2 {
     // silently missed the disk (ENOENT) and LEAKED it while reporting success.
     const baseDir = process.env.INFINIBAY_BASE_DIR ?? '/opt/infinibay'
     const diskDir = getCoreDiskDir(path.join(baseDir, 'disks'))
+    const expandedStored = storedDiskPaths.flatMap((p) =>
+      p.toLowerCase().endsWith('.hdi') ? [p, `${p}.data`] : [p]
+    )
     const candidates = new Set<string>([
-      ...storedDiskPaths,
+      ...expandedStored,
+      path.join(diskDir, `${internalName}.hdi`),
+      path.join(diskDir, `${internalName}.hdi.data`),
+      path.join(diskDir, `${internalName}-main.hdi`),
+      path.join(diskDir, `${internalName}-main.hdi.data`),
+      path.join(diskDir, `${internalName}-0.hdi`),
+      path.join(diskDir, `${internalName}-0.hdi.data`),
       path.join(diskDir, `${internalName}.qcow2`),
       path.join(diskDir, `${internalName}-main.qcow2`),
       path.join(diskDir, `${internalName}-0.qcow2`)

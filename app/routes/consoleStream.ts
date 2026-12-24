@@ -540,7 +540,12 @@ async function handleConsoleStreamUpgrade (
       renderNode: machine.configuration.gpuRenderNode ?? null
     })
 
-    await notifyHostDaemonAttach(machine.id, port, machine.configuration.gpuRenderNode ?? null)
+    await notifyHostDaemonAttach(
+      machine.id,
+      port,
+      machine.configuration.gpuRenderNode ?? null,
+      machine.configuration.qmpSocketPath ?? null
+    )
     if (socket.destroyed) {
       getInfiniGpuSessionManager().revokeSession(session.ticket)
       return

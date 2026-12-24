@@ -124,7 +124,12 @@ router.get('/:id/connection-file', async (req: Request, res: Response): Promise<
       renderNode: machine.configuration.gpuRenderNode ?? null
     })
 
-    await notifyHostDaemonAttach(machine.id, port, machine.configuration.gpuRenderNode ?? null)
+    await notifyHostDaemonAttach(
+      machine.id,
+      port,
+      machine.configuration.gpuRenderNode ?? null,
+      machine.configuration.qmpSocketPath ?? null
+    )
 
     const infiniGpuPort = Number.parseInt(process.env.INFINIGPU_TCP_PORT ?? '9443', 10) || 9443
     const vmName = (machine.name ?? machine.id).slice(0, 64)

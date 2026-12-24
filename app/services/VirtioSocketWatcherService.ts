@@ -16,7 +16,9 @@
  */
 import prisma from '@utils/database'
 import { EventEmitter } from 'events'
+import * as fs from 'fs'
 import * as path from 'path'
+import { spawn, type ChildProcess } from 'child_process'
 import { VmEventManager } from './VmEventManager'
 import { getEventManager } from './EventManager'
 import { VMHealthQueueManager } from './VMHealthQueueManager'
@@ -144,6 +146,7 @@ export class VirtioSocketWatcherService extends EventEmitter {
   private queueManager?: VMHealthQueueManager
   private connections: Map<string, VmConnection> = new Map()
   private socketDir: string
+  private hyperbusBridgeProc: ChildProcess | null = null
   private debug: Logger
 
   // Sub-modules
@@ -287,6 +290,7 @@ export class VirtioSocketWatcherService extends EventEmitter {
       this.remoteSweepTimer = setInterval(() => this.expireStaleRemote(), 15000)
       if (typeof this.remoteSweepTimer.unref === 'function') this.remoteSweepTimer.unref()
     }
+    this.startHyperBusBridge()
     return this.connectionManager.start()
   }
 
@@ -295,7 +299,76 @@ export class VirtioSocketWatcherService extends EventEmitter {
       clearInterval(this.remoteSweepTimer)
       this.remoteSweepTimer = null
     }
+    this.stopHyperBusBridge()
     return this.connectionManager.stop()
+  }
+
+  /**
+   * Automatically spawns the native `hyperbus-bridge` (`AF_VSOCK:4859` <-> NDJSON
+   * Unix sockets in `this.socketDir`) when the binary is staged and enabled.
+   */
+  private startHyperBusBridge(): void {
+    if (this.hyperbusBridgeProc || process.env.INFINIBAY_HYPERBUS_BRIDGE_ENABLED === 'false') {
+      return
+    }
+    const baseDir = process.env.INFINIBAY_BASE_DIR || '/opt/infinibay'
+    const candidates = [
+      process.env.INFINIBAY_HYPERBUS_BRIDGE_BIN,
+      '/usr/local/bin/hyperbus-bridge',
+      path.join(baseDir, 'agent/binaries/linux/hyperbus-bridge'),
+      '/workspace/agent/target/release/hyperbus_bridge',
+    ].filter((p): p is string => Boolean(p))
+
+    const binPath = candidates.find((p) => {
+      try {
+        fs.accessSync(p, fs.constants.X_OK)
+        return true
+      } catch {
+        return false
+      }
+    })
+    if (!binPath) {
+      this.debug.debug('hyperbus-bridge binary not found; skipping AF_VSOCK:4859 bridge startup')
+      return
+    }
+
+    const port = process.env.INFINIBAY_HYPERBUS_VSOCK_PORT || '4859'
+    try {
+      fs.mkdirSync(this.socketDir, { recursive: true })
+      const child = spawn(binPath, ['--socket-dir', this.socketDir, '--port', port], {
+        stdio: ['ignore', 'ignore', 'pipe'],
+      })
+      child.stderr?.on('data', (chunk: Buffer) => {
+        const msg = chunk.toString().trim()
+        if (msg) this.debug.info(msg)
+      })
+      child.on('exit', (code, signal) => {
+        this.debug.warn(`hyperbus-bridge exited (code=${code}, signal=${signal})`)
+        if (this.hyperbusBridgeProc === child) {
+          this.hyperbusBridgeProc = null
+        }
+      })
+      child.on('error', (err) => {
+        this.debug.warn(`Failed to spawn hyperbus-bridge (${binPath}): ${err.message}`)
+        if (this.hyperbusBridgeProc === child) {
+          this.hyperbusBridgeProc = null
+        }
+      })
+      this.hyperbusBridgeProc = child
+      this.debug.info(`🌉 Started hyperbus-bridge (${binPath}) on AF_VSOCK:${port} -> ${this.socketDir}`)
+    } catch (err: any) {
+      this.debug.warn(`Unable to start hyperbus-bridge: ${err?.message ?? String(err)}`)
+    }
+  }
+
+  private stopHyperBusBridge(): void {
+    if (!this.hyperbusBridgeProc) return
+    try {
+      this.hyperbusBridgeProc.kill('SIGTERM')
+    } catch {
+      // Ignore already-exited child
+    }
+    this.hyperbusBridgeProc = null
   }
 
   // ──────────────────────────────────────────────────────────────────────────

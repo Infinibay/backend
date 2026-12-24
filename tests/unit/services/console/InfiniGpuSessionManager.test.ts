@@ -1,4 +1,4 @@
-import { InfiniGpuSessionManager } from '@services/console/InfiniGpuSessionManager'
+import { InfiniGpuSessionManager, notifyHostDaemonAttach } from '@services/console/InfiniGpuSessionManager'
 
 describe('InfiniGpuSessionManager', () => {
   let manager: InfiniGpuSessionManager
@@ -89,5 +89,65 @@ describe('InfiniGpuSessionManager', () => {
 
     const session = manager.createSession({ machineId: 'vm-4', ttlMs: 15_000 })
     expect(session.expiresAt.getTime()).toBe(fixedNow + 15_000)
+  })
+})
+
+describe('notifyHostDaemonAttach (Hyperion vs QEMU)', () => {
+  const origEnv = { ...process.env }
+  const origFetch = global.fetch
+
+  beforeEach(() => {
+    process.env = { ...origEnv }
+  })
+
+  afterEach(() => {
+    process.env = { ...origEnv }
+    global.fetch = origFetch
+    jest.restoreAllMocks()
+  })
+
+  it('sends hyperion:<ctl_sock> when INFINIBAY_HYPERVISOR=hyperion without dbus', async () => {
+    process.env.INFINIBAY_HYPERVISOR = 'hyperion'
+    process.env.INFINIGPU_HOST_HTTP_URL = 'http://127.0.0.1:9444'
+    process.env.INFINIGPU_SESSION_SECRET = 'sec'
+
+    const mockFetch = jest.fn().mockResolvedValue({ ok: true })
+    global.fetch = mockFetch as unknown as typeof fetch
+
+    const ok = await notifyHostDaemonAttach(
+      'vm-hyp-1',
+      0,
+      '/dev/dri/renderD128',
+      '/run/hyperion/vm-hyp-1.ctl'
+    )
+
+    expect(ok).toBe(true)
+    expect(mockFetch).toHaveBeenCalledTimes(1)
+    const [url, init] = mockFetch.mock.calls[0]
+    expect(url).toBe('http://127.0.0.1:9444/vm/vm-hyp-1/attach')
+    expect(JSON.parse(init.body)).toEqual({
+      rfb_addr: 'hyperion:/run/hyperion/vm-hyp-1.ctl',
+      gpu_index: 0,
+      render_node: '/dev/dri/renderD128'
+    })
+  })
+
+  it('preserves QEMU loopback RFB default when INFINIBAY_HYPERVISOR is unset', async () => {
+    delete process.env.INFINIBAY_HYPERVISOR
+    process.env.INFINIGPU_DBUS_DISPLAY = 'false'
+    process.env.INFINIGPU_HOST_HTTP_URL = 'http://127.0.0.1:9444'
+
+    const mockFetch = jest.fn().mockResolvedValue({ ok: true })
+    global.fetch = mockFetch as unknown as typeof fetch
+
+    const ok = await notifyHostDaemonAttach('vm-qemu-1', 5901, '/dev/dri/renderD128')
+
+    expect(ok).toBe(true)
+    const [, init] = mockFetch.mock.calls[0]
+    expect(JSON.parse(init.body)).toEqual({
+      rfb_addr: '127.0.0.1:6001',
+      gpu_index: 0,
+      render_node: '/dev/dri/renderD128'
+    })
   })
 })

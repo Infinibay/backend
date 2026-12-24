@@ -368,7 +368,12 @@ export class MachineQueries {
           renderNode: machine.configuration.gpuRenderNode ?? null,
           fallbackSpiceLink: fallbackLink
         })
-        await notifyHostDaemonAttach(machine.id, port, machine.configuration.gpuRenderNode ?? null)
+        await notifyHostDaemonAttach(
+          machine.id,
+          port,
+          machine.configuration.gpuRenderNode ?? null,
+          machine.configuration.qmpSocketPath ?? null
+        )
         const infiniGpuPort = Number.parseInt(process.env.INFINIGPU_TCP_PORT ?? '9443', 10) || 9443
         await context.audit?.record({
           action: AUDIT_ACTIONS.INFINIGPU_SESSION_STARTED,

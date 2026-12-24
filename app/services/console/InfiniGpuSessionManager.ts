@@ -195,31 +195,49 @@ export function getInfiniGpuSessionManager (): InfiniGpuSessionManager {
 
 /**
  * Best-effort notification to the host `infinigpu-host` daemon to attach its
- * framebuffer capture loop to QEMU's loopback RFB port (`displayPort + 100`).
+ * display capture loop:
+ * - Hyperion (`INFINIBAY_HYPERVISOR=hyperion`): sends `hyperion:<ctl_sock_path>`
+ *   so `infinigpu-host` connects via `HyperionCtl` + `HFB0` shared-memory framebuffer
+ *   (no `dbus-daemon` or RFB port).
+ * - QEMU (default): sends `dbus:<host_dbus_sock>` when `INFINIGPU_DBUS_DISPLAY=true`,
+ *   or loopback RFB (`127.0.0.1:<displayPort + 100>`).
+ *
  * Uses a 1s timeout and never throws if the daemon is offline or unconfigured.
  */
 export async function notifyHostDaemonAttach (
   machineId: string,
   displayPort: number,
-  renderNode?: string | null
+  renderNode?: string | null,
+  ctlSocketPath?: string | null
 ): Promise<boolean> {
   const baseUrl = process.env.INFINIGPU_HOST_HTTP_URL?.trim()
-  if (!baseUrl || !machineId || !Number.isFinite(displayPort) || displayPort <= 0) {
+  const isHyperion = (process.env.INFINIBAY_HYPERVISOR ?? '').trim().toLowerCase() === 'hyperion'
+  if (!baseUrl || !machineId) {
+    return false
+  }
+  if (!isHyperion && (!Number.isFinite(displayPort) || displayPort <= 0)) {
     return false
   }
 
-  const rfbPort = Math.max(6000, displayPort + 100)
-  const containerDbusDir = process.env.INFINIGPU_DBUS_DIR ?? '/run/infinigpu-dbus'
-  const hostDbusDir = process.env.INFINIGPU_HOST_DBUS_DIR ?? '/tmp/infinigpu-dbus'
-  const containerSock = `${containerDbusDir}/${machineId}.sock`
-  let bridgeAddr = `127.0.0.1:${rfbPort}`
-  try {
-    const fs = await import('fs')
-    if (process.env.INFINIGPU_DBUS_DISPLAY === 'true' && fs.existsSync(containerSock)) {
-      bridgeAddr = `dbus:${hostDbusDir}/${machineId}.sock`
+  let bridgeAddr: string
+  if (isHyperion) {
+    const hyperionRunDir = (process.env.INFINIBAY_HYPERION_RUN_DIR ?? '/run/hyperion').replace(/\/+$/, '')
+    const effectiveCtlSock = ctlSocketPath?.trim() || `${hyperionRunDir}/${machineId}.ctl`
+    bridgeAddr = `hyperion:${effectiveCtlSock}`
+  } else {
+    const rfbPort = Math.max(6000, displayPort + 100)
+    const containerDbusDir = process.env.INFINIGPU_DBUS_DIR ?? '/run/infinigpu-dbus'
+    const hostDbusDir = process.env.INFINIGPU_HOST_DBUS_DIR ?? '/tmp/infinigpu-dbus'
+    const containerSock = `${containerDbusDir}/${machineId}.sock`
+    bridgeAddr = `127.0.0.1:${rfbPort}`
+    try {
+      const fs = await import('fs')
+      if (process.env.INFINIGPU_DBUS_DISPLAY === 'true' && fs.existsSync(containerSock)) {
+        bridgeAddr = `dbus:${hostDbusDir}/${machineId}.sock`
+      }
+    } catch {
+      // Fall back to loopback RFB
     }
-  } catch {
-    // Fall back to loopback RFB
   }
 
   const url = `${baseUrl.replace(/\/+$/, '')}/vm/${encodeURIComponent(machineId)}/attach`

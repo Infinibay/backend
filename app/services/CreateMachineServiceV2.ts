@@ -31,7 +31,8 @@ import { PrismaClient, Machine, MachineTemplate, MachineConfiguration, GoldenIma
 type TemplateWithGoldenImage = MachineTemplate & { goldenImage: GoldenImage | null }
 import {
   VMCreateConfig,
-  DiskConfig
+  DiskConfig,
+  getHypervisorKind
 } from '@infinibay/core'
 
 import { Logger } from 'winston'
@@ -126,12 +127,14 @@ export class CreateMachineServiceV2 {
   ): Promise<boolean> {
     this.debug.debug(`Creating machine ${machine.name} using infinization`)
 
+    const hypervisor = getHypervisorKind()
     // Deterministic disk path (infinization names disk0 `${internalName}.qcow2`
-    // in diskDir). Computed up front — and in scope for the catch — because
-    // infinization deliberately does NOT delete the qcow2 on failure and the
-    // backend only persists diskPaths to the DB on success, so rollback must
-    // unlink this known path itself.
-    const expectedDiskPath = path.join(getInfinizationConfig().diskDir, `${machine.internalName}.qcow2`)
+    // in diskDir for both QEMU and Hyperion, which natively supports QCOW2 v2/v3
+    // + backing-file chains alongside raw images). Computed up front — and in
+    // scope for the catch — because infinization deliberately does NOT delete
+    // the disk on failure and the backend only persists diskPaths to the DB on
+    // success, so rollback must unlink this known path itself.
+    const expectedDiskPath = path.join(getInfinizationConfig().diskDir, `${machine.internalName}.hdi`)
     let currentPhase = 'init'
 
     try {
@@ -293,8 +296,13 @@ export class CreateMachineServiceV2 {
         }
       })
 
-      if (vmConfig.displayType === 'infinigpu' && result.displayPort > 0) {
-        await notifyHostDaemonAttach(machine.id, result.displayPort, vmConfig.gpuRenderNode ?? null)
+      if (vmConfig.displayType === 'infinigpu' || hypervisor === 'hyperion') {
+        await notifyHostDaemonAttach(
+          machine.id,
+          result.displayPort,
+          vmConfig.gpuRenderNode ?? null,
+          result.qmpSocketPath
+        )
       }
 
       currentPhase = 'ready'
@@ -321,7 +329,7 @@ export class CreateMachineServiceV2 {
 
       const isQemuError =
         currentPhase === 'qemu_start' ||
-        /qemu|qmp|exited during startup|vfio|kvm|spice|egl/i.test(errorMsg)
+        /qemu|qmp|hyperion|exited during startup|vfio|kvm|spice|egl/i.test(errorMsg)
 
       await appendInstallLog({
         machineId: machine.id,
@@ -552,13 +560,14 @@ export class CreateMachineServiceV2 {
       message: `Department network bridge "${bridge}" ready (displayPort=${displayPort})`
     })
 
-    // Build disk configuration. With a golden image, disk0 is a thin
-    // qcow2 clone that inherits its virtual size from the backing file;
-    // sizeGB is ignored by qemu-img create for backing chains.
+    const diskFormat: 'hdi' | 'qcow2' | 'raw' = 'hdi'
+
+    // Build disk configuration. Both QEMU and Hyperion natively support thin
+    // qcow2 images and backing-file linked clones (as well as existing raw disks).
     const disks: DiskConfig[] = [
       {
         sizeGB: diskSizeGB,
-        format: 'qcow2',
+        format: diskFormat,
         discard: true,
         backingFile: goldenImage?.baseDiskPath
       }
@@ -569,8 +578,8 @@ export class CreateMachineServiceV2 {
       level: 'info',
       source: 'host',
       message: useLinkedClone
-        ? `Configuring linked-clone qcow2 disk backed by ${goldenImage!.baseDiskPath}`
-        : `Configuring ${diskSizeGB}GB qcow2 virtual disk`
+        ? `Configuring ${diskFormat} clone disk backed by ${goldenImage!.baseDiskPath}`
+        : `Configuring ${diskSizeGB}GB ${diskFormat} virtual disk`
     })
 
     // ISO + unattended pipeline — skipped when linked-clone fast path is
@@ -704,7 +713,10 @@ export class CreateMachineServiceV2 {
       ramGB,
       disks,
       bridge,
-      displayType: gpuMode === 'shared' && gpuRenderNode ? 'infinigpu' : 'spice',
+      // Hyperion does not speak SPICE — it always streams via InfiniGPU (HFB0 SHM + HyperionCtl).
+      displayType: (process.env.INFINIBAY_HYPERVISOR === 'hyperion' || (gpuMode === 'shared' && gpuRenderNode))
+        ? 'infinigpu'
+        : 'spice',
       displayPort,
       // Delivered to QEMU over QMP set_password by infinization (never on the
       // cmdline); supplied so the console is authenticated.
@@ -1102,12 +1114,15 @@ export class CreateMachineServiceV2 {
         diskPaths.push(expectedDiskPath)
       }
       for (const diskPath of diskPaths) {
-        try {
-          await fs.promises.unlink(diskPath)
-          this.debug.debug(`Rollback: deleted disk file ${diskPath}`)
-        } catch (err: any) {
-          if (err.code !== 'ENOENT') {
-            this.debug.warn(`Rollback: failed to delete disk file ${diskPath}: ${err.message}`)
+        const pathsToUnlink = diskPath.toLowerCase().endsWith('.hdi') ? [diskPath, `${diskPath}.data`] : [diskPath]
+        for (const p of pathsToUnlink) {
+          try {
+            await fs.promises.unlink(p)
+            this.debug.debug(`Rollback: deleted disk file ${p}`)
+          } catch (err: any) {
+            if (err.code !== 'ENOENT') {
+              this.debug.warn(`Rollback: failed to delete disk file ${p}: ${err.message}`)
+            }
           }
         }
       }
