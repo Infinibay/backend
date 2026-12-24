@@ -19,11 +19,15 @@ import { getInfinization } from '../InfinizationService'
 
 const debug = logger.child({ module: 'install-reset-tracker' })
 
-// Mirrors infinization's InstallationMonitor DEFAULT_MAX_RESETS.
-const MAX_INSTALL_RESETS = 5
+// Mirrors infinization's InstallationMonitor; 8 gives headroom for Windows 11
+// unattended installs (OVMF init + WinPE -> Specialize -> OOBE -> driver reboots)
+// while still catching genuine boot/reset loops.
+const MAX_INSTALL_RESETS = 8
 const RESET_WINDOW_MS = 10 * 60 * 1000
+// Deduplicate paired RESET events emitted within 3s (e.g. Hyperion host-ctl-reset + guest-reset)
+const RESET_DEBOUNCE_MS = 3_000
 
-interface ResetState { count: number, firstAt: number }
+interface ResetState { count: number, firstAt: number, lastAt: number }
 const resets = new Map<string, ResetState>()
 
 /** Forget any reset tracking for a VM (e.g. once it finishes installing or stops). */
@@ -51,9 +55,13 @@ export async function handleInstallReset (prisma: PrismaClient, vmId: string): P
 
   const now = Date.now()
   const prev = resets.get(vmId)
+  if (prev && now - prev.lastAt < RESET_DEBOUNCE_MS) {
+    debug.debug(`VM ${vmId} ignoring duplicate reset within ${RESET_DEBOUNCE_MS}ms debounce`)
+    return
+  }
   const state: ResetState = (prev && now - prev.firstAt <= RESET_WINDOW_MS)
-    ? { count: prev.count + 1, firstAt: prev.firstAt }
-    : { count: 1, firstAt: now }
+    ? { count: prev.count + 1, firstAt: prev.firstAt, lastAt: now }
+    : { count: 1, firstAt: now, lastAt: now }
   resets.set(vmId, state)
 
   if (state.count < MAX_INSTALL_RESETS) {
