@@ -816,7 +816,7 @@ export class CreateMachineServiceV2 {
 
     // Wire Hyperion inline L2/L3 anti-spoofing, rogue-DHCP guard, conntrack & anti-DoS defaults
     if (process.env.HYPERION_INLINE_FIREWALL !== '0') {
-      const assignedIp = (machine as unknown as { ipAddress?: string | null }).ipAddress ?? ''
+      const assignedIp = machine.localIP ?? ''
       const embeddedDhcp = process.env.HYPERION_EMBEDDED_DHCP === '1' && Boolean(assignedIp && deptGatewayIp)
       config.networkIpConfig = {
         assignedIp,
