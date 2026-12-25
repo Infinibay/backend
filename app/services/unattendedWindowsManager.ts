@@ -644,6 +644,15 @@ export class UnattendedWindowsManager extends UnattendedManagerBase {
           '    # Install VirtIO drivers deterministically via pnputil (skipping viogpudo.sys which',
           '    # triggers IRQL_NOT_LESS_OR_EQUAL 0xA on Windows 11 24H2; UEFI GOP / BasicDisplay',
           '    # drives 1920x1080 natively via Bochs-VBE/HFB0).',
+          '    # Trust the Red Hat VirtIO Authenticode signing cert so pnputil /install succeeds unattended',
+          '    $cat = "$d`:\\vioinput\\w11\\amd64\\vioinput.cat"',
+          '    if (Test-Path $cat) {',
+          '      $sig = Get-AuthenticodeSignature $cat',
+          '      if ($sig.SignerCertificate) {',
+          '        $store = New-Object System.Security.Cryptography.X509Certificates.X509Store("TrustedPublisher","LocalMachine")',
+          '        $store.Open("ReadWrite"); $store.Add($sig.SignerCertificate); $store.Close()',
+          '      }',
+          '    }',
           '    foreach ($drv in @("vioinput","NetKVM","vioserial","Balloon","viorng","viostor","viosock","ivshmem")) {',
           '      $infDir = "$d`:\\$drv\\w11\\amd64"',
           '      if (-not (Test-Path $infDir)) { $infDir = "$d`:\\$drv\\w10\\amd64" }',
@@ -1145,6 +1154,7 @@ export class UnattendedWindowsManager extends UnattendedManagerBase {
               'viostor',
               'NetKVM',
               'vioserial',
+              'vioinput',
               'Balloon',
               'viosock'
               // Note: intentionally omit 'viogpudo' and 'ivshmem' from WinPE DriverPaths:
