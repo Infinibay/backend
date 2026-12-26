@@ -88,8 +88,7 @@ firewall --enabled --ssh
 # such a missing pin as a build-time warning — not yet implemented.)
 %packages --ignoremissing
 
-# VM performance
-qemu-guest-agent
+# VM clipboard integration
 spice-vdagent
 
 # Display manager (ensure GDM is installed for graphical login)

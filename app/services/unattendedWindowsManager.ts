@@ -670,20 +670,6 @@ export class UnattendedWindowsManager extends UnattendedManagerBase {
       },
       {
         $: { 'wcm:action': 'add' },
-        Order: 5,
-        Description: 'Install Virtio Guest Tools',
-        RequiresUserInput: false,
-        CommandLine: this.registerOemScript('install-virtio-guest-tools.ps1', [
-          '$ErrorActionPreference = "Continue"',
-          'foreach ($d in @("D","E","F","G")) {',
-          '  $qga = "$d`:\\guest-agent\\qemu-ga-x86_64.msi"',
-          '  if (Test-Path $qga) { Start-Process msiexec.exe -ArgumentList "/i", $qga, "/quiet", "/norestart" -Wait; break }',
-          '}',
-          'Start-Service -Name "QEMU-GA" -ErrorAction SilentlyContinue'
-        ].join('\r\n') + '\r\n')
-      },
-      {
-        $: { 'wcm:action': 'add' },
         Order: 6,
         Description: 'Brand InfiniGPU Display Adapter',
         RequiresUserInput: false,
