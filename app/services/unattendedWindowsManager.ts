@@ -670,42 +670,42 @@ export class UnattendedWindowsManager extends UnattendedManagerBase {
       },
       {
         $: { 'wcm:action': 'add' },
-        Order: 6,
+        Order: 5,
         Description: 'Brand InfiniGPU Display Adapter',
         RequiresUserInput: false,
         CommandLine: 'powershell -ExecutionPolicy Bypass -Command "Get-ChildItem -Path \'HKLM:\\SYSTEM\\CurrentControlSet\\Enum\\PCI\\VEN_1AF4&DEV_1050*\' -ErrorAction SilentlyContinue | ForEach-Object { Get-ChildItem -Path $_.PSPath -ErrorAction SilentlyContinue | ForEach-Object { Set-ItemProperty -Path $_.PSPath -Name \'FriendlyName\' -Value \'Infinibay InfiniGPU\' -ErrorAction SilentlyContinue } }"'
       },
       {
         $: { 'wcm:action': 'add' },
-        Order: 7,
+        Order: 6,
         Description: 'Unmount Disk D',
         RequiresUserInput: false,
         CommandLine: 'powershell -Command "(New-Object -ComObject Shell.Application).NameSpace(17).ParseName(\'D:\').InvokeVerb(\'Eject\')"'
       },
       {
         $: { 'wcm:action': 'add' },
-        Order: 8,
+        Order: 7,
         Description: 'Unmount Disk E',
         RequiresUserInput: false,
         CommandLine: 'powershell -Command "(New-Object -ComObject Shell.Application).NameSpace(17).ParseName(\'E:\').InvokeVerb(\'Eject\')"'
       },
       {
         $: { 'wcm:action': 'add' },
-        Order: 9,
+        Order: 8,
         Description: 'Create log directory',
         RequiresUserInput: false,
         CommandLine: 'cmd /c mkdir C:\\Windows\\Temp\\InstallLogs'
       },
       {
         $: { 'wcm:action': 'add' },
-        Order: 10,
+        Order: 9,
         Description: 'Wait for network connectivity',
         RequiresUserInput: false,
         CommandLine: 'powershell -Command "echo Waiting for network; ping google.com -n 1"'
       },
       {
         $: { 'wcm:action': 'add' },
-        Order: 11,
+        Order: 10,
         Description: 'Create Public Desktop Shared and Client-Uploads folders',
         RequiresUserInput: false,
         CommandLine: this.registerOemScript('create-public-folders.ps1', [
@@ -717,7 +717,7 @@ export class UnattendedWindowsManager extends UnattendedManagerBase {
       }
     ]
 
-    let nextOrder = commands.length + 1
+    let nextOrder = commands.reduce((max, c) => Math.max(max, c.Order), 0) + 1
 
     const firstLogonReport = this.createInstallLogCommand(
       nextOrder,
@@ -771,6 +771,8 @@ export class UnattendedWindowsManager extends UnattendedManagerBase {
       RequiresUserInput: false,
       CommandLine: 'shutdown /r /t 0'
     })
+    // Ensure strictly sequential, duplicate-free Order keys (Windows Setup rejects duplicate Order values).
+    commands.forEach((cmd, idx) => { cmd.Order = idx + 1 })
     return commands
   }
 
