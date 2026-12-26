@@ -660,6 +660,9 @@ export class UnattendedWindowsManager extends UnattendedManagerBase {
           '        }',
           '      }',
           '    }',
+          '    if (Test-Path "C:\\Windows\\Setup\\Helios\\install-helios-guest.ps1") {',
+          '      & powershell.exe -ExecutionPolicy Bypass -File "C:\\Windows\\Setup\\Helios\\install-helios-guest.ps1" -SourceDir "C:\\Windows\\Setup\\Helios" -VirtioIsoDrive "$d`:" -SkipDrivers',
+          '    }',
           '    break',
           '  }',
           '}'
@@ -1448,6 +1451,15 @@ export class UnattendedWindowsManager extends UnattendedManagerBase {
         await fs.promises.writeFile(path.join(scriptsDir, scriptName), scriptBody, 'utf8')
       }
       this.debug.debug(`Staged ${this.oemScripts.size} OEM setup script(s) into ${scriptsDir}`)
+    }
+    // Stage Helios Windows guest bundle (ICD, DXVK, VulkanRT, helios-guest-agent) if present
+    // so Windows Setup copies it to C:\Windows\Setup\Helios\ and FirstLogon installs it automatically.
+    const heliosBundleSrc = '/opt/infinibay/helios-guest-win'
+    if (fs.existsSync(path.join(heliosBundleSrc, 'install-helios-guest.ps1'))) {
+      const heliosDst = path.join(extractDir, 'sources', '$OEM$', '$$', 'Setup', 'Helios')
+      await fs.promises.mkdir(heliosDst, { recursive: true })
+      await fs.promises.cp(heliosBundleSrc, heliosDst, { recursive: true, force: true })
+      this.debug.debug(`Staged Helios Windows guest bundle into ${heliosDst}`)
     }
   }
 
