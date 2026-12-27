@@ -22,8 +22,9 @@ export const configureRoutes = (app: Express): void => {
   app.use('/api/infiniservice', agentRouter)
   app.use('/infiniservice', agentRouter)
 
-  // Serve staged Helios Windows guest bundle for live guest updates & provisioning
+  // Serve staged Helios Windows & Linux guest bundles for live guest updates & provisioning
   app.use('/helios/guest-win', express.static('/opt/infinibay/helios-guest-win'))
+  app.use('/helios/guest-linux', express.static('/opt/infinibay/helios-guest-win/linux'))
 
   // Mount the scripts router for serving script content during first boot
   app.use('/scripts', scriptsRouter)

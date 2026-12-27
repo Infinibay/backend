@@ -339,6 +339,10 @@ NETWORK_HELPER_EOF`,
       // the in-target download can run here.
       ...this.generateInfiniServiceInstallCommands(),
 
+      // Install Helios Linux guest Vulkan 1.3 ICD + Mesa Zink + guest-agent automatically
+      // whenever a Helios ivshmem BAR2 device (PCI 1af4:1110) is attached to this VM.
+      ...this.generateHeliosLinuxInstallCommands(),
+
       // Install harmless, idempotent VirtIO-9p Department Shared Drive auto-mount hook
       ...this.generateSharedStorageMountCommands(),
 
@@ -497,6 +501,100 @@ EOF`,
     ]
 
     return commands
+  }
+
+  /**
+   * Generates commands to install the Helios Linux guest stack (`libhelios_vk_icd.so`,
+   * `helios-guest-agent`, Mesa Zink Vulkan->OpenGL acceleration, udev rules) on Ubuntu
+   * whenever a Helios ivshmem BAR2 device (`1af4:1110`) is attached.
+   * Runs as both a non-fatal curtin fast path and a first-boot systemd oneshot.
+   */
+  private generateHeliosLinuxInstallCommands (): string[] {
+    const backendPort = process.env.PORT || '4000'
+    const fallbackHost = process.env.APP_HOST || 'localhost'
+    const safeUser = this.username.replace(/'/g, "'\\''")
+
+    return [
+      `cat > /target/var/lib/cloud/scripts/per-instance/install_helios_guest.sh << 'EOF'
+#!/bin/bash
+set -o pipefail
+
+LOG_FILE="/var/log/helios_guest_install.log"
+log_message() {
+    echo "\$(date '+%Y-%m-%d %H:%M:%S') - \$1" | tee -a "\$LOG_FILE"
+}
+
+# Only install when a Helios ivshmem BAR2 device (PCI 1af4:1110) is present, so
+# non-GPU VMs skip cleanly without altering their Vulkan/GL stack.
+if ! grep -rqi "0x1110" /sys/bus/pci/devices/*/device 2>/dev/null; then
+    log_message "No Helios ivshmem device (1af4:1110) detected; skipping Helios guest install"
+    systemctl disable helios-guest-install.service 2>/dev/null || true
+    exit 0
+fi
+
+GW="\$(ip route 2>/dev/null | awk '/^default/{print \$3; exit}')"
+BACKEND_HOST="\${GW:-${fallbackHost}}"
+BASE_URL="http://\${BACKEND_HOST}:${backendPort}"
+URL="\${BASE_URL}/helios/guest-linux/helios-guest-linux.tar.gz"
+log_message "=== Starting Helios Linux guest installation from \$URL ==="
+
+mkdir -p /tmp/helios-guest-install
+cd /tmp/helios-guest-install || exit 1
+
+DOWNLOADED=0
+for attempt in 1 2 3 4 5; do
+    if curl -fsS --connect-timeout 10 --max-time 180 -o helios-guest-linux.tar.gz "\$URL" 2>>"\$LOG_FILE"; then
+        DOWNLOADED=1
+        break
+    fi
+    log_message "[WARN] download attempt \$attempt failed; retrying..."
+    sleep \$((attempt * 3))
+done
+
+if [ "\$DOWNLOADED" -ne 1 ]; then
+    log_message "[FAIL] could not download helios-guest-linux.tar.gz"
+    exit 1
+fi
+
+tar -xzf helios-guest-linux.tar.gz >>"\$LOG_FILE" 2>&1 || exit 1
+INSTALLER="\$(find . -maxdepth 3 -name install-helios-guest.sh | head -n 1)"
+if [ -z "\$INSTALLER" ]; then
+    log_message "[FAIL] install-helios-guest.sh not found in bundle"
+    exit 1
+fi
+chmod +x "\$INSTALLER"
+
+if "\$INSTALLER" --user '${safeUser}' --global-zink >>"\$LOG_FILE" 2>&1; then
+    log_message "[OK] Helios Linux guest stack installed"
+else
+    log_message "[FAIL] install-helios-guest.sh failed"
+    exit 1
+fi
+
+cd /
+rm -rf /tmp/helios-guest-install
+systemctl disable helios-guest-install.service 2>/dev/null || true
+log_message "=== Helios Linux guest installation completed ==="
+EOF`,
+      'chmod +x /target/var/lib/cloud/scripts/per-instance/install_helios_guest.sh',
+      `cat > /target/etc/systemd/system/helios-guest-install.service << 'EOF'
+[Unit]
+Description=Install Infinibay Helios Linux GPU guest stack (first boot)
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/var/lib/cloud/scripts/per-instance/install_helios_guest.sh
+
+[Service]
+Type=oneshot
+ExecStart=/var/lib/cloud/scripts/per-instance/install_helios_guest.sh
+TimeoutStartSec=600
+
+[Install]
+WantedBy=multi-user.target
+EOF`,
+      'curtin in-target -- systemctl enable helios-guest-install.service',
+      'curtin in-target -- /var/lib/cloud/scripts/per-instance/install_helios_guest.sh || echo "[infinibay] in-target Helios Linux guest install failed; first-boot oneshot will retry"'
+    ]
   }
 
   /**
