@@ -1,6 +1,5 @@
 import logger from '@main/logger'
 import {
-  PrismaClient,
   Machine,
   MachineConfiguration,
   ApplicationUsage,
@@ -8,7 +7,6 @@ import {
   SystemMetrics,
   ProcessSnapshot,
   PortUsage,
-  VMRecommendation,
   RecommendationType
 } from '@prisma/client'
 import type { GpuPoolTelemetrySummary } from '../gpu/GpuPoolManager'
@@ -84,6 +82,20 @@ export interface RecommendationContext {
   hasActiveConsoleSession?: boolean
 }
 
+const PSEUDO_MOUNT_PREFIXES = ['/proc', '/sys', '/dev', '/run', '/snap', '/boot/efi']
+
+function isPseudoMount (mountPoint: string): boolean {
+  const m = mountPoint.trim().toLowerCase()
+  if (!m) return false
+  return PSEUDO_MOUNT_PREFIXES.some(prefix => m === prefix || m.startsWith(`${prefix}/`))
+}
+
+function toFiniteNumber (value: unknown): number | null {
+  if (value === null || value === undefined || value === '') return null
+  const num = Number(value)
+  return Number.isFinite(num) ? num : null
+}
+
 export abstract class RecommendationChecker {
   abstract analyze(context: RecommendationContext): Promise<RecommendationResult[]>
   abstract getName(): string
@@ -128,7 +140,7 @@ export abstract class RecommendationChecker {
           : context.latestSnapshot.diskSpaceInfo
 
         if (raw && typeof raw === 'object') {
-          const parsed = this.parseDiskFormats(raw)
+          const parsed = this.parseDiskFormats(raw as Record<string, unknown> | unknown[])
           if (parsed) return parsed
         }
       } catch (error) {
@@ -136,48 +148,126 @@ export abstract class RecommendationChecker {
       }
     }
 
-    logger.debug('VM Recommendations: No disk space data available for analysis')
-    return null
-  }
-
-  private parseDiskFormats (data: Record<string, unknown>): Record<string, DiskUsageData> | null {
-    // Format 1: AutoCheckEngine CheckResult
-    // { check_name: "disk_space", details: { drive: "/", free_gb: 5, total_gb: 100, usage_percent: 95 } }
-    if (data.check_name === 'disk_space' && data.details && typeof data.details === 'object') {
-      const details = data.details as Record<string, unknown>
-      const drive = (details.drive as string) || '/'
-      const totalGb = Number(details.total_gb) || 0
-      const freeGb = Number(details.free_gb) || 0
-      const usedGb = totalGb - freeGb
-      return {
-        [drive]: {
-          used_gb: usedGb,
-          total_gb: totalGb,
-          available_gb: freeGb,
-          usage_percent: Number(details.usage_percent) || 0,
-          mount_point: drive
+    // Fallback: use latest live SystemMetrics.diskUsageStats when the health snapshot
+    // has no diskSpaceInfo or only an empty/unparsed check payload.
+    if (Array.isArray(context.historicalMetrics) && context.historicalMetrics.length > 0) {
+      for (let i = context.historicalMetrics.length - 1; i >= 0; i--) {
+        const stats = context.historicalMetrics[i]?.diskUsageStats
+        if (stats && typeof stats === 'object') {
+          try {
+            const raw = typeof stats === 'string' ? JSON.parse(stats) : stats
+            if (raw && typeof raw === 'object') {
+              const parsed = this.parseDiskFormats(raw as Record<string, unknown> | unknown[])
+              if (parsed) return parsed
+            }
+          } catch {
+            // Try older metric row
+          }
         }
       }
     }
 
-    // Format 2: system_operations disk check
-    // { status: "ok", disks: [{ mount_point: "/", total_gb: 100, used_gb: 45, available_gb: 55, usage_percent: 45 }] }
-    if (Array.isArray(data.disks)) {
-      const result: Record<string, DiskUsageData> = {}
-      for (const disk of data.disks) {
-        if (disk && typeof disk === 'object') {
-          const d = disk as Record<string, unknown>
-          const mountPoint = (d.mount_point as string) || '/'
-          result[mountPoint] = {
-            used_gb: Number(d.used_gb) || 0,
-            total_gb: Number(d.total_gb) || 0,
-            available_gb: Number(d.available_gb) || 0,
-            usage_percent: Number(d.usage_percent) || 0,
-            mount_point: mountPoint
+    logger.debug('VM Recommendations: No disk space data available for analysis')
+    return null
+  }
+
+  private parseDiskArray (entries: unknown[]): Record<string, DiskUsageData> | null {
+    const result: Record<string, DiskUsageData> = {}
+    for (const entry of entries) {
+      if (!entry || typeof entry !== 'object') continue
+      const d = entry as Record<string, unknown>
+      const mountPoint = String(
+        d.mount_point ?? d.mountPoint ?? d.drive ?? d.drive_letter ?? d.driveLetter ?? '/'
+      ).trim() || '/'
+
+      if (isPseudoMount(mountPoint)) continue
+
+      const totalGb = toFiniteNumber(d.total_gb ?? d.totalGB ?? d.total)
+      if (totalGb === null || totalGb <= 0) continue
+
+      const freeGb = toFiniteNumber(d.available_gb ?? d.availableGB ?? d.free_gb ?? d.freeGB ?? d.free)
+      let usedGb = toFiniteNumber(d.used_gb ?? d.usedGB ?? d.used)
+      if (usedGb === null && freeGb !== null) {
+        usedGb = Math.max(0, totalGb - freeGb)
+      }
+      if (usedGb === null || usedGb < 0) continue
+
+      const availableGb = freeGb !== null ? Math.max(0, freeGb) : Math.max(0, totalGb - usedGb)
+      const explicitPct = toFiniteNumber(d.usage_percent ?? d.used_percent ?? d.usedPercent)
+      const usagePercent = explicitPct !== null ? explicitPct : (totalGb > 0 ? (usedGb / totalGb) * 100 : 0)
+
+      result[mountPoint] = {
+        used_gb: usedGb,
+        total_gb: totalGb,
+        available_gb: availableGb,
+        usage_percent: usagePercent,
+        mount_point: mountPoint
+      }
+    }
+    return Object.keys(result).length > 0 ? result : null
+  }
+
+  private parseDiskFormats (data: Record<string, unknown> | unknown[]): Record<string, DiskUsageData> | null {
+    // Format 0: Direct array (e.g. SystemMetrics.diskUsageStats)
+    if (Array.isArray(data)) {
+      return this.parseDiskArray(data)
+    }
+
+    // Format 1: AutoCheckEngine CheckResult
+    // { check_name: "disk_space", details: { drive: "/", free_gb: 5, total_gb: 100, usage_percent: 95 } }
+    // Also handles nested details.drives / details.disks arrays.
+    if (data.check_name === 'disk_space' && data.details && typeof data.details === 'object') {
+      const details = data.details as Record<string, unknown>
+
+      if (Array.isArray(details.drives)) {
+        const parsed = this.parseDiskArray(details.drives)
+        if (parsed) return parsed
+      }
+      if (Array.isArray(details.disks)) {
+        const parsed = this.parseDiskArray(details.disks)
+        if (parsed) return parsed
+      }
+
+      const drive = String(details.drive ?? details.mount_point ?? '/').trim() || '/'
+      const totalGb = toFiniteNumber(details.total_gb ?? details.totalGB ?? details.total)
+      if (totalGb !== null && totalGb > 0) {
+        const freeGb = toFiniteNumber(details.free_gb ?? details.available_gb ?? details.freeGB ?? details.availableGB)
+        const explicitUsed = toFiniteNumber(details.used_gb ?? details.usedGB ?? details.used)
+        const usedGb = explicitUsed !== null
+          ? Math.max(0, explicitUsed)
+          : freeGb !== null
+            ? Math.max(0, totalGb - freeGb)
+            : null
+
+        if (usedGb !== null) {
+          const availableGb = freeGb !== null ? Math.max(0, freeGb) : Math.max(0, totalGb - usedGb)
+          return {
+            [drive]: {
+              used_gb: usedGb,
+              total_gb: totalGb,
+              available_gb: availableGb,
+              usage_percent: toFiniteNumber(details.usage_percent ?? details.used_percent) ?? ((usedGb / totalGb) * 100),
+              mount_point: drive
+            }
           }
         }
       }
-      if (Object.keys(result).length > 0) return result
+      // Do not fabricate a 0/0 entry when check_name === 'disk_space' has empty or unparsed details
+      return null
+    }
+
+    // Format 2a: system_operations disk check
+    // { status: "ok", disks: [{ mount_point: "/", total_gb: 100, used_gb: 45, available_gb: 55, usage_percent: 45 }] }
+    if (Array.isArray(data.disks)) {
+      const parsed = this.parseDiskArray(data.disks)
+      if (parsed) return parsed
+    }
+
+    // Format 2b: CheckDiskSpace / AutoCheckResolver format
+    // { drives: [{ drive: "C:", total_gb: 100, used_gb: 45, free_gb: 55, used_percent: 45 }] }
+    if (Array.isArray(data.drives)) {
+      const parsed = this.parseDiskArray(data.drives)
+      if (parsed) return parsed
     }
 
     // Format 3: Legacy { diskUsage: { "C:": { used, total } } }

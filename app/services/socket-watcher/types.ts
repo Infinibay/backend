@@ -31,7 +31,7 @@ export function redactSensitive(obj: any): any {
 // ────────────────────────────────────────────────────────────────────────────────
 
 export interface BaseMessage {
-  type: 'metrics' | 'error' | 'handshake' | 'command' | 'response' | 'error_report' | 'circuit_breaker_state' | 'keep_alive' | 'keep_alive_request' | 'firewall_event' | 'script_completion' | 'request_pending_scripts' | 'agent_event'
+  type: 'metrics' | 'error' | 'handshake' | 'command' | 'response' | 'error_report' | 'circuit_breaker_state' | 'keep_alive' | 'keep_alive_request' | 'firewall_event' | 'script_completion' | 'request_pending_scripts' | 'agent_event' | 'window_geometry'
   timestamp: string
 }
 
@@ -48,6 +48,32 @@ export interface AgentEventMessage extends BaseMessage {
   message: string
   executionId?: string | null
   context?: unknown
+}
+
+export type WindowGeometryKind = 'app' | 'dock' | 'desktop' | 'unknown'
+
+export interface WindowGeometryRect {
+  x: number
+  y: number
+  width: number
+  height: number
+  kind: WindowGeometryKind
+  icon_id?: string
+}
+
+export interface WindowGeometrySnapshot {
+  screen_width: number
+  screen_height: number
+  reliable: boolean
+  source?: string
+  captured_at_ns?: number
+  rects: WindowGeometryRect[]
+  icons?: Record<string, string>
+}
+
+export interface WindowGeometryMessage extends BaseMessage {
+  type: 'window_geometry'
+  data: WindowGeometrySnapshot
 }
 
 export interface MetricsMessage extends BaseMessage {

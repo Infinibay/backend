@@ -2013,7 +2013,7 @@ type Mutation {
 
   """Enable a plugin package"""
   enablePackage(name: String!): PackageType
-  executeCommand(command: String!, id: String!): CommandExecutionResponseType!
+  executeCommand(command: String!, id: String!, runAs: String, shell: String, timeoutMs: Int): CommandExecutionResponseType!
   executeImmediateMaintenance(input: ExecuteMaintenanceInput!): MaintenanceExecutionResponse!
   executeMaintenanceTask(taskId: ID!): MaintenanceExecutionResponse!
   executeScript(input: ExecuteScriptInput!): ScriptExecutionResponseType!

@@ -34,6 +34,14 @@ jest.mock('@services/console/InfiniGpuSessionManager', () => ({
   notifyHostDaemonAttach: jest.fn().mockResolvedValue(true)
 }))
 
+jest.mock('@services/console/VmPreviewService', () => {
+  const actual = jest.requireActual('@services/console/VmPreviewService')
+  return {
+    ...actual,
+    getVmPreviewService: jest.fn()
+  }
+})
+
 import prisma from '@utils/database'
 import { verifyRequestAuth } from '@utils/jwtAuth'
 import { PermissionService } from '@main/permissions'
@@ -41,6 +49,7 @@ import {
   getInfiniGpuSessionManager,
   notifyHostDaemonAttach
 } from '@services/console/InfiniGpuSessionManager'
+import { getVmPreviewService } from '@services/console/VmPreviewService'
 import machinesRouter, { sanitizeConnectionFilename } from '@main/routes/machines'
 
 function buildApp () {
@@ -270,5 +279,103 @@ describe('GET /api/machines/:id/connection-file', () => {
       .set('Host', 'gpu.example.com')
     expect(remote.status).toBe(200)
     expect(JSON.parse(remote.text).tls).toBe(true)
+  })
+})
+
+describe('GET /api/machines/:id/preview.jpg', () => {
+  const sampleJpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10])
+  let canMock: jest.Mock
+  let effectiveGrantsMock: jest.Mock
+  let getPreviewMock: jest.Mock
+
+  beforeEach(() => {
+    jest.clearAllMocks()
+    canMock = jest.fn().mockResolvedValue(true)
+    effectiveGrantsMock = jest.fn().mockResolvedValue(new Map([['vm:view', 'ANY']]))
+    ;(PermissionService as jest.Mock).mockImplementation(() => ({
+      effectiveGrants: effectiveGrantsMock,
+      can: canMock
+    }))
+
+    getPreviewMock = jest.fn().mockResolvedValue({
+      bytes: sampleJpeg,
+      contentType: 'image/jpeg',
+      format: 'jpeg',
+      etag: '"thumb-5-12345678"',
+      frameSeq: 5,
+      privacyApplied: 'windows',
+      capturedAtIso: '2026-12-26T18:00:00.000Z',
+      width: 640,
+      height: 360,
+      cacheHit: false
+    })
+    ;(getVmPreviewService as jest.Mock).mockReturnValue({
+      getPreview: getPreviewMock
+    })
+  })
+
+  it('returns 401 when unauthenticated', async () => {
+    ;(verifyRequestAuth as jest.Mock).mockResolvedValue({ user: null })
+    const res = await request(buildApp()).get('/api/machines/vm-1/preview.jpg')
+    expect(res.status).toBe(401)
+  })
+
+  it('returns 403 when user lacks vm:view permission', async () => {
+    ;(verifyRequestAuth as jest.Mock).mockResolvedValue({ user: { id: 'user-1' } })
+    ;(prisma.machine.findFirst as jest.Mock).mockResolvedValue({
+      id: 'vm-1',
+      status: 'running',
+      userId: 'other-user',
+      departmentId: null
+    })
+    canMock.mockResolvedValue(false)
+
+    const res = await request(buildApp()).get('/api/machines/vm-1/preview.jpg')
+    expect(res.status).toBe(403)
+  })
+
+  it('returns 404 without calling upstream when machine is off', async () => {
+    ;(verifyRequestAuth as jest.Mock).mockResolvedValue({ user: { id: 'user-1' } })
+    ;(prisma.machine.findFirst as jest.Mock).mockResolvedValue({
+      id: 'vm-1',
+      status: 'off',
+      userId: 'user-1',
+      departmentId: null
+    })
+
+    const res = await request(buildApp()).get('/api/machines/vm-1/preview.jpg')
+    expect(res.status).toBe(404)
+    expect(getPreviewMock).not.toHaveBeenCalled()
+  })
+
+  it('serves virtual JPEG from RAM with privacy headers, blocks non-owner downgrade, and honors If-None-Match', async () => {
+    ;(verifyRequestAuth as jest.Mock).mockResolvedValue({ user: { id: 'admin-1' } })
+    ;(prisma.machine.findFirst as jest.Mock).mockResolvedValue({
+      id: 'vm-1',
+      status: 'running',
+      userId: 'teammate-2',
+      departmentId: null
+    })
+
+    // Non-owner attempting ?privacy=none must still get server-enforced 'windows' blur
+    const res = await request(buildApp()).get('/api/machines/vm-1/preview.jpg?privacy=none')
+    expect(res.status).toBe(200)
+    expect(res.headers['content-type']).toMatch(/image\/jpeg/)
+    expect(res.headers.etag).toBe('"thumb-5-12345678"')
+    expect(res.headers['x-infinibay-privacy-applied']).toBe('windows')
+    expect(Buffer.isBuffer(res.body) && res.body.equals(sampleJpeg)).toBe(true)
+    expect(getPreviewMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        machineId: 'vm-1',
+        format: 'jpeg',
+        privacyMode: 'windows'
+      })
+    )
+
+    // Matching ETag returns 304 Not Modified with empty body
+    const notModified = await request(buildApp())
+      .get('/api/machines/vm-1/preview.jpg')
+      .set('If-None-Match', '"thumb-5-12345678"')
+    expect(notModified.status).toBe(304)
   })
 })

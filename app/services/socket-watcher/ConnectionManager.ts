@@ -471,6 +471,21 @@ export class ConnectionManager {
       // Process any queued health checks for this VM
       this.processHealthCheckQueue(connection)
 
+      // Immediately hydrate window geometry + app icons for zero-blur-flash VM previews.
+      try {
+        if (connection.socket && !connection.socket.destroyed) {
+          connection.socket.write(
+            JSON.stringify({
+              type: 'window_geometry_request',
+              request: true,
+              timestamp: new Date().toISOString(),
+            }) + '\n'
+          )
+        }
+      } catch {
+        // Best-effort only; agent also publishes diffs every 5s.
+      }
+
       // Push agent connectivity to admins so the Sessions page / agent-connection
       // hooks refetch socketConnectionStats live instead of polling.
       emitAdminResourceEvent('agent_connections', 'update', { vmId, isConnected: true })

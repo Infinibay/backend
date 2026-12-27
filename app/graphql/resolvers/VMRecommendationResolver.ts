@@ -10,7 +10,10 @@ import {
   SnoozeRecommendationResult,
   FleetRecommendationsSummary
 } from '../types/RecommendationTypes'
-import { VMRecommendationService } from '../../services/VMRecommendationService'
+import {
+  VMRecommendationService,
+  deduplicatePendingRecommendations
+} from '../../services/VMRecommendationService'
 import { UserInputError } from '../../utils/errors'
 import { getEventManager } from '../../services/EventManager'
 import { AUDIT_ACTIONS } from '@main/audit'
@@ -91,9 +94,18 @@ export class VMRecommendationResolver {
     // Restrict to machines the caller can access (own/department/any)
     whereClause.machine = await context.scopedWhere!('recommendation:view', {})
 
-    return context.prisma.vMRecommendation.count({
-      where: whereClause
+    const rows = await context.prisma.vMRecommendation.findMany({
+      where: whereClause,
+      select: {
+        machineId: true,
+        type: true,
+        text: true,
+        data: true
+      },
+      orderBy: { createdAt: 'desc' }
     })
+
+    return deduplicatePendingRecommendations(rows).length
   }
 
   @Query(() => [GlobalRecommendationType], {
@@ -123,7 +135,7 @@ export class VMRecommendationResolver {
     const maxLimit = parseInt(process.env.RECOMMENDATION_MAX_LIMIT || '100')
     const take = limit && limit > 0 ? Math.min(limit, maxLimit) : 50
 
-    const recommendations = await context.prisma.vMRecommendation.findMany({
+    const rawRecommendations = await context.prisma.vMRecommendation.findMany({
       where: whereClause,
       include: {
         machine: {
@@ -131,8 +143,10 @@ export class VMRecommendationResolver {
         }
       },
       orderBy: { createdAt: 'desc' },
-      take
+      take: Math.min(take * 3, maxLimit * 3)
     })
+
+    const recommendations = deduplicatePendingRecommendations(rawRecommendations).slice(0, take)
 
     // Determine severity from data or type
     return recommendations.map(rec => {
@@ -185,14 +199,18 @@ export class VMRecommendationResolver {
 
     whereClause.machine = await context.scopedWhere!('recommendation:view', {})
 
-    const recs = await context.prisma.vMRecommendation.findMany({
+    const rawRecs = await context.prisma.vMRecommendation.findMany({
       where: whereClause,
       select: {
         machineId: true,
         type: true,
+        text: true,
         data: true
-      }
+      },
+      orderBy: { createdAt: 'desc' }
     })
+
+    const recs = deduplicatePendingRecommendations(rawRecs)
 
     let criticalCount = 0
     let highCount = 0

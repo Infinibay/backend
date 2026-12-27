@@ -33,9 +33,9 @@ export class BackgroundHealthService {
       return
     }
 
-    // Daily at 2 AM - '0 2 * * *'
-    // this.cronJob = new CronJob('0 2 * * *', async () => {
-    this.cronJob = new CronJob('*/1 * * * *', async () => {
+    // Daily at 2 AM by default (overridable via HEALTH_CHECK_CRON for testing)
+    const healthCron = process.env.HEALTH_CHECK_CRON?.trim() || '0 2 * * *'
+    this.cronJob = new CronJob(healthCron, async () => {
       await this.executeHealthCheckRound()
     })
 
@@ -46,7 +46,7 @@ export class BackgroundHealthService {
 
     this.cronJob.start()
     this.weeklyMaintenanceJob.start()
-    logger.info('🩺 BackgroundHealthService started - daily health checks scheduled at 2 AM, weekly maintenance at 3 AM on Sundays')
+    logger.info(`🩺 BackgroundHealthService started - health checks scheduled (${healthCron}), weekly maintenance at 3 AM on Sundays`)
   }
 
   /**

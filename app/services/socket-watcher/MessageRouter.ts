@@ -13,6 +13,7 @@ import type {
   ScriptCompletionMessage,
   RequestPendingScriptsMessage,
   AgentEventMessage,
+  WindowGeometryMessage,
   CommandResponse,
 } from './types'
 
@@ -68,6 +69,9 @@ export interface MessageRouterDeps {
 
   /** Handle structured agent_event log/error forwarded by infiniservice */
   handleAgentEvent: (vmId: string, message: AgentEventMessage) => Promise<void>
+
+  /** Handle HyperBus top-level window geometry snapshots (stored in RAM for privacy blur) */
+  handleWindowGeometry?: (vmId: string, message: WindowGeometryMessage) => void
 }
 
 // ────────────────────────────────────────────────────────────────────────────────
@@ -86,6 +90,7 @@ export class MessageRouter {
   private readonly handleScriptCompletion: (vmId: string, message: ScriptCompletionMessage) => Promise<void>
   private readonly handleRequestPendingScripts: (vmId: string, msg: RequestPendingScriptsMessage, connection: VmConnection) => Promise<void>
   private readonly handleAgentEvent: (vmId: string, message: AgentEventMessage) => Promise<void>
+  private readonly handleWindowGeometry?: (vmId: string, message: WindowGeometryMessage) => void
 
   constructor(deps: MessageRouterDeps) {
     this.debug = deps.debug
@@ -99,6 +104,7 @@ export class MessageRouter {
     this.handleScriptCompletion = deps.handleScriptCompletion
     this.handleRequestPendingScripts = deps.handleRequestPendingScripts
     this.handleAgentEvent = deps.handleAgentEvent
+    this.handleWindowGeometry = deps.handleWindowGeometry
   }
 
   // ──────────────────────────────────────────────────────────────────────────
@@ -355,6 +361,11 @@ export class MessageRouter {
           // Structured log/error forwarded by infiniservice — persist + dispatch.
           const agentEventMsg = message as AgentEventMessage
           await this.handleAgentEvent(connection.vmId, agentEventMsg)
+          break
+
+        case 'window_geometry':
+          // HyperBus window geometry snapshot for server-side privacy blur (RAM-only).
+          this.handleWindowGeometry?.(connection.vmId, message as WindowGeometryMessage)
           break
 
         default:

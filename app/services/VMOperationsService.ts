@@ -126,11 +126,29 @@ export class VMOperationsService {
   }
 
   /**
-   * Graceful power off a virtual machine
+   * Graceful power off a virtual machine.
+   *
+   * If the VM is still installing (`setupComplete === false`), skip the 120s
+   * ACPI wait and power off immediately: OS installers (WinPE / Windows Setup /
+   * preseed) ignore ACPI power-button interrupts, which otherwise stalls Stop
+   * for two full minutes before falling back to force kill.
    */
   async gracefulPowerOff (machineId: string): Promise<VMOperationResult> {
     const locked = await this.assertPowerActionAllowed(machineId, 'power off')
     if (locked) return locked
+
+    const machine = await this.prisma.machine.findUnique({
+      where: { id: machineId },
+      select: { configuration: { select: { setupComplete: true } } }
+    })
+    if (machine?.configuration?.setupComplete === false) {
+      this.debug.info(`Machine ${machineId} is still installing (setupComplete=false) — stopping immediately without ACPI wait`)
+      return this.runOperation(
+        machineId, 'Powering off installing', 'Machine powered off', 'Failed to power off machine',
+        (infinization) => infinization.stopVM(machineId, { graceful: false, force: true })
+      )
+    }
+
     return this.runOperation(
       machineId, 'Gracefully powering off', 'Machine powered off', 'Failed to power off machine',
       (infinization) => infinization.stopVM(machineId, { graceful: true, timeout: 120000, force: true })

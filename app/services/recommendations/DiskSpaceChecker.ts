@@ -95,9 +95,12 @@ export class DiskSpaceChecker extends RecommendationChecker {
       for (const [driveKey, usage] of Object.entries(diskUsage)) {
         if (usage && typeof usage === 'object') {
           const usageData = usage as DiskUsageData
-          const used = usageData.used || usageData.usedGB || usageData.used_gb || 0
-          const total = usageData.total || usageData.totalGB || usageData.total_gb || 1
-          const percentage = total > 0 ? Math.round((used / total) * 100) : 0
+          const used = Number(usageData.used ?? usageData.usedGB ?? usageData.used_gb ?? 0)
+          const total = Number(usageData.total ?? usageData.totalGB ?? usageData.total_gb ?? 0)
+          if (!Number.isFinite(total) || total <= 0 || !Number.isFinite(used) || used < 0) {
+            continue
+          }
+          const percentage = Math.round((used / total) * 100)
           const available = total - used
           const label = this.getDriveLabel(driveKey)
           const actionText = this.getActionText(driveKey, os)

@@ -31,6 +31,88 @@ import {
 import { PerformanceTracker, PerformanceMetrics } from './recommendations/PerformanceTracker'
 import { CacheManager } from './recommendations/CacheManager'
 
+/**
+ * Returns true if a recommendation is a legacy/invalid 0% (0GB) disk over-provisioning
+ * alert emitted when disk telemetry was missing or unparsed.
+ */
+export function isInvalidZeroDiskRecommendation (rec: {
+  type?: string | null
+  text?: string | null
+  data?: unknown
+}): boolean {
+  if (rec.type !== 'OVER_PROVISIONED') return false
+  const data = (rec.data && typeof rec.data === 'object' ? rec.data : null) as Record<string, unknown> | null
+  if (data?.resourceType === 'DISK') {
+    const usedGB = Number(data.usedGB ?? 0)
+    const usagePercent = Number(data.usagePercent ?? 0)
+    if (!Number.isFinite(usedGB) || usedGB <= 0 || !Number.isFinite(usagePercent) || usagePercent <= 0) {
+      return true
+    }
+  }
+  if (typeof rec.text === 'string' && /only uses 0%\s*\(0GB\)/i.test(rec.text)) {
+    return true
+  }
+  return false
+}
+
+/**
+ * Builds a canonical deduplication key for a recommendation so duplicate rows
+ * across snapshots or overlapping checkers collapse cleanly while distinct
+ * per-drive / per-port / per-app recommendations remain distinct.
+ */
+export function buildRecommendationDedupeKey (rec: {
+  machineId?: string | null
+  type: string
+  text?: string | null
+  data?: unknown
+}): string {
+  const data = (rec.data && typeof rec.data === 'object' ? rec.data : {}) as Record<string, unknown>
+  const subType = typeof data.subType === 'string'
+    ? data.subType
+    : typeof data.checkType === 'string'
+      ? data.checkType
+      : ''
+  const resourceType = typeof data.resourceType === 'string' ? data.resourceType : ''
+  const drive = typeof data.drive === 'string' ? data.drive : ''
+  const renderNode = typeof data.renderNode === 'string' ? data.renderNode : ''
+  const port = data.port !== undefined && data.port !== null ? String(data.port) : ''
+  const appName = typeof data.appName === 'string'
+    ? data.appName
+    : typeof data.packageName === 'string'
+      ? data.packageName
+      : ''
+  const normalizedText = String(rec.text || '').trim().toLowerCase()
+  const machinePrefix = rec.machineId ? `${rec.machineId}::` : ''
+  const discriminator = [subType, resourceType, drive, renderNode, port, appName]
+    .filter(Boolean)
+    .join('|')
+  return discriminator
+    ? `${machinePrefix}${rec.type}::${discriminator}`
+    : `${machinePrefix}${rec.type}::${normalizedText}`
+}
+
+/**
+ * Deduplicates an already newest-first array of recommendations and drops invalid
+ * 0% (0GB) disk recommendations.
+ */
+export function deduplicatePendingRecommendations<T extends {
+  machineId?: string | null
+  type: string
+  text?: string | null
+  data?: unknown
+}> (recs: T[]): T[] {
+  const seen = new Set<string>()
+  const unique: T[] = []
+  for (const rec of recs) {
+    if (isInvalidZeroDiskRecommendation(rec)) continue
+    const key = buildRecommendationDedupeKey(rec)
+    if (seen.has(key)) continue
+    seen.add(key)
+    unique.push(rec)
+  }
+  return unique
+}
+
 export class VMRecommendationService {
   private checkers: RecommendationChecker[] = []
   private cacheManager: CacheManager
@@ -42,6 +124,8 @@ export class VMRecommendationService {
   private packageManagerInitialized: boolean = false
   /** Promise that resolves when the PackageManager has finished loading. */
   private packageManagerReady: Promise<void>
+  /** Coalesces concurrent generateRecommendations calls for the same VM. */
+  private inFlightGenerations: Map<string, Promise<VMRecommendation[]>> = new Map()
 
   constructor (private prisma: PrismaClient) {
     this.config = this.loadConfiguration()
@@ -233,6 +317,25 @@ export class VMRecommendationService {
       )
     }
 
+    // Coalesce concurrent generation requests for the same VM so overlapping scans
+    // cannot race deleteMany + createMany and insert duplicate pending rows.
+    const existingInFlight = this.inFlightGenerations.get(vmId)
+    if (existingInFlight) {
+      logger.debug(`⏳ Coalescing concurrent recommendation generation for VM ${vmId}`)
+      return existingInFlight
+    }
+
+    const promise = this.runGenerateRecommendations(vmId, snapshotId)
+      .finally(() => {
+        if (this.inFlightGenerations.get(vmId) === promise) {
+          this.inFlightGenerations.delete(vmId)
+        }
+      })
+    this.inFlightGenerations.set(vmId, promise)
+    return promise
+  }
+
+  private async runGenerateRecommendations (vmId: string, snapshotId?: string): Promise<VMRecommendation[]> {
     const startTime = Date.now()
     const cacheKey = `recommendations:${vmId}:${snapshotId || 'latest'}`
 
@@ -745,20 +848,23 @@ export class VMRecommendationService {
   private async saveRecommendations (
     vmId: string,
     snapshotId: string | null,
-    results: RecommendationResult[]
+    rawResults: RecommendationResult[]
   ): Promise<VMRecommendation[]> {
+    // Deduplicate results from built-in + package checkers and drop any invalid
+    // 0% (0GB) disk recommendations before persisting.
+    const results = deduplicatePendingRecommendations(
+      rawResults.map(r => ({ ...r, machineId: vmId }))
+    ).map(({ machineId: _m, ...rest }) => rest as RecommendationResult)
+
     if (results.length === 0) {
       // A scan that yields zero recommendations means previously-flagged issues
-      // are resolved. Clear stale VISIBLE rows for the latest snapshot so they
-      // don't linger forever (the old early-return left them in place). Rows that
-      // are dismissed or under an active snooze are preserved — they're already
-      // hidden and must survive a transient empty scan so a just-resolved rec is
-      // not un-suppressed.
+      // are resolved. Clear stale VISIBLE rows across ALL snapshots for this VM so
+      // earlier snapshots don't linger forever. Rows that are dismissed or under
+      // an active snooze are preserved so a just-resolved rec is not un-suppressed.
       const now = new Date()
       await this.prisma.vMRecommendation.deleteMany({
         where: {
           machineId: vmId,
-          snapshotId: snapshotId ?? null,
           dismissedAt: null,
           OR: [
             { snoozedUntil: null },
@@ -845,13 +951,23 @@ export class VMRecommendationService {
         }
       })
 
-      // Delete existing recommendations for this VM + snapshot before inserting new ones.
-      // This prevents duplicate entries when a VM is rescanned (e.g. new Edge update
-      // detected alongside stale entries from a previous scan).
+      // Delete existing recommendations for this VM+snapshot AND clear any active
+      // (non-dismissed, non-actively-snoozed) rows left over from earlier snapshots
+      // of the same VM. Without clearing older snapshots' pending rows, every daily
+      // health snapshot accumulates another duplicate copy in globalPendingRecommendations.
       await tx.vMRecommendation.deleteMany({
         where: {
           machineId: vmId,
-          snapshotId: snapshotId ?? null
+          OR: [
+            { snapshotId: snapshotId ?? null },
+            {
+              dismissedAt: null,
+              OR: [
+                { snoozedUntil: null },
+                { snoozedUntil: { lte: now } }
+              ]
+            }
+          ]
         }
       })
 
@@ -1174,6 +1290,12 @@ export class VMRecommendationService {
 
       // Log performance statistics via PerformanceTracker
       this.performanceTracker.logStats()
+
+      // Best-effort DB hygiene: remove legacy duplicate pending rows across
+      // snapshots and any invalid 0% (0GB) disk recommendations.
+      this.cleanupStaleAndDuplicateRecommendations().catch((cleanupErr) => {
+        logger.warn('VMRecommendationService: Duplicate/stale recommendation cleanup failed:', cleanupErr)
+      })
     } catch (error) {
       const standardizedError = new AppError(
         'VM recommendation service maintenance task failed',
@@ -1189,6 +1311,59 @@ export class VMRecommendationService {
         originalError: (error as Error).message
       })
     }
+  }
+
+  /**
+   * Removes legacy duplicate pending recommendations across snapshots (keeping the
+   * newest row per canonical key) and purges bogus 0% (0GB) disk recommendations.
+   */
+  public async cleanupStaleAndDuplicateRecommendations (): Promise<{ deletedCount: number }> {
+    if (this.isDisposed) return { deletedCount: 0 }
+    const now = new Date()
+    const pendingRows = await this.prisma.vMRecommendation.findMany({
+      where: {
+        dismissedAt: null,
+        OR: [
+          { snoozedUntil: null },
+          { snoozedUntil: { lt: now } }
+        ]
+      },
+      select: {
+        id: true,
+        machineId: true,
+        type: true,
+        text: true,
+        data: true,
+        createdAt: true
+      },
+      orderBy: { createdAt: 'desc' }
+    })
+
+    const seen = new Set<string>()
+    const idsToDelete: string[] = []
+
+    for (const row of pendingRows) {
+      if (isInvalidZeroDiskRecommendation(row)) {
+        idsToDelete.push(row.id)
+        continue
+      }
+      const key = buildRecommendationDedupeKey(row)
+      if (seen.has(key)) {
+        idsToDelete.push(row.id)
+      } else {
+        seen.add(key)
+      }
+    }
+
+    if (idsToDelete.length === 0) {
+      return { deletedCount: 0 }
+    }
+
+    const result = await this.prisma.vMRecommendation.deleteMany({
+      where: { id: { in: idsToDelete } }
+    })
+    logger.info(`🧹 Cleaned up ${result.count} duplicate/invalid pending VM recommendations`)
+    return { deletedCount: result.count }
   }
 
   /**

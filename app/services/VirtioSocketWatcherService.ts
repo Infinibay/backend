@@ -36,6 +36,7 @@ import { HealthMonitor } from './socket-watcher/HealthMonitor'
 import { signForVm } from './socket-watcher/AgentMessageSigner'
 import { emitAdminResourceEvent } from './AdminBroadcastEventManager'
 import { deliverAgentCommandToNode } from './node/NodeDispatcher'
+import { getVmPreviewService } from './console/VmPreviewService'
 
 // Import all types, constants, and helpers from the canonical source
 import {
@@ -53,6 +54,10 @@ import {
   type ScriptCompletionMessage,
   type RequestPendingScriptsMessage,
   type AgentEventMessage,
+  type WindowGeometryMessage,
+  type WindowGeometrySnapshot,
+  type WindowGeometryRect,
+  type WindowGeometryKind,
   type PendingScriptsResponseMessage,
   type PendingScriptInfo,
   type PackageInfo,
@@ -90,6 +95,10 @@ export type {
   SafeCommandType,
   UnsafeCommandRequest,
   CommandResponse,
+  WindowGeometryMessage,
+  WindowGeometrySnapshot,
+  WindowGeometryRect,
+  WindowGeometryKind,
   BaseMessage,
   ErrorMessage,
   MetricsMessage,
@@ -173,6 +182,8 @@ export class VirtioSocketWatcherService extends EventEmitter {
   // batch after a lost ack. Reset when the node's relay epoch changes (restart).
   private remoteSeqCursor: Map<string, { epoch: string, maxSeq: number }> = new Map()
   private remoteSweepTimer: NodeJS.Timeout | null = null
+  // RAM-only store of latest HyperBus window geometry snapshots for server-side privacy blur.
+  private windowGeometryCache: Map<string, { snapshot: WindowGeometrySnapshot, receivedAt: number }> = new Map()
 
   constructor(prismaClient: typeof prisma) {
     super()
@@ -227,6 +238,7 @@ export class VirtioSocketWatcherService extends EventEmitter {
       handleScriptCompletion: (vmId, msg) => this.handleScriptCompletion(vmId, msg),
       handleRequestPendingScripts: (vmId, msg, conn) => this.handleRequestPendingScripts(vmId, msg, (m) => this.sendMessage(conn, m)),
       handleAgentEvent: (vmId, msg) => this.handleAgentEvent(vmId, msg),
+      handleWindowGeometry: (vmId, msg) => this.handleWindowGeometry(vmId, msg),
     })
 
     // 5. Initialize connection manager — owns the filesystem watcher and connection lifecycle
@@ -438,6 +450,9 @@ export class VirtioSocketWatcherService extends EventEmitter {
           break
         case 'agent_event':
           await this.handleAgentEvent(vmId, message as AgentEventMessage)
+          break
+        case 'window_geometry':
+          this.handleWindowGeometry(vmId, message as WindowGeometryMessage)
           break
         case 'script_completion':
           await this.handleScriptCompletion(vmId, message as ScriptCompletionMessage)
@@ -998,6 +1013,134 @@ export class VirtioSocketWatcherService extends EventEmitter {
   // ──────────────────────────────────────────────────────────────────────────
 
   /**
+   * Store the latest HyperBus top-level window geometry snapshot in RAM for server-side
+   * thumbnail privacy blur. Zero DB/disk writes; bounded to 512 VMs & 64 rects/VM.
+   */
+  private handleWindowGeometry(vmId: string, message: WindowGeometryMessage): void {
+    const raw = message?.data
+    if (!raw || typeof raw !== 'object') return
+
+    const validKinds = new Set<WindowGeometryKind>(['app', 'dock', 'desktop', 'unknown'])
+    const screenWidth = Number.isFinite(raw.screen_width) ? Math.max(0, Math.min(16384, Math.trunc(raw.screen_width))) : 0
+    const screenHeight = Number.isFinite(raw.screen_height) ? Math.max(0, Math.min(16384, Math.trunc(raw.screen_height))) : 0
+    const rects: WindowGeometryRect[] = Array.isArray(raw.rects)
+      ? raw.rects
+          .slice(0, 64)
+          .filter((r): r is WindowGeometryRect =>
+            Boolean(r) &&
+            typeof r === 'object' &&
+            Number.isFinite(r.x) &&
+            Number.isFinite(r.y) &&
+            Number.isFinite(r.width) &&
+            Number.isFinite(r.height) &&
+            r.width > 0 &&
+            r.height > 0
+          )
+          .map((r) => ({
+            x: Math.trunc(r.x),
+            y: Math.trunc(r.y),
+            width: Math.min(16384, Math.trunc(r.width)),
+            height: Math.min(16384, Math.trunc(r.height)),
+            kind: validKinds.has(r.kind) ? r.kind : 'app',
+            ...(typeof r.icon_id === 'string' && /^[a-zA-Z0-9._-]{1,64}$/.test(r.icon_id)
+              ? { icon_id: r.icon_id }
+              : {}),
+          }))
+      : []
+
+    const icons: Record<string, string> = {}
+    if (raw.icons && typeof raw.icons === 'object' && !Array.isArray(raw.icons)) {
+      let count = 0
+      for (const [k, v] of Object.entries(raw.icons)) {
+        if (count >= 16) break
+        if (
+          /^[a-zA-Z0-9._-]{1,64}$/.test(k) &&
+          typeof v === 'string' &&
+          v.length > 0 &&
+          v.length <= 8192 &&
+          /^[A-Za-z0-9+/=]+$/.test(v)
+        ) {
+          icons[k] = v
+          count++
+        }
+      }
+    }
+
+    const snapshot: WindowGeometrySnapshot = {
+      screen_width: screenWidth,
+      screen_height: screenHeight,
+      reliable: Boolean(raw.reliable) && screenWidth > 0 && screenHeight > 0,
+      source: typeof raw.source === 'string' ? raw.source.slice(0, 64) : undefined,
+      captured_at_ns: typeof raw.captured_at_ns === 'number' ? raw.captured_at_ns : undefined,
+      rects,
+      ...(Object.keys(icons).length > 0 ? { icons } : {}),
+    }
+
+    const prev = this.windowGeometryCache.get(vmId)?.snapshot
+    const changed = !prev ||
+      prev.reliable !== snapshot.reliable ||
+      prev.screen_width !== snapshot.screen_width ||
+      prev.screen_height !== snapshot.screen_height ||
+      JSON.stringify(prev.rects) !== JSON.stringify(snapshot.rects) ||
+      Object.keys(prev.icons ?? {}).length !== Object.keys(snapshot.icons ?? {}).length
+    if (changed) {
+      this.debug.info(
+        `🪟 HyperBus window_geometry vm=${vmId} reliable=${snapshot.reliable} source=${snapshot.source ?? 'unknown'} screen=${snapshot.screen_width}x${snapshot.screen_height} icons=${Object.keys(icons).length} rects=${JSON.stringify(snapshot.rects)}`
+      )
+      // Immediately drop any stale full_fallback or outdated window-mask preview from RAM.
+      getVmPreviewService().invalidateMachine(vmId)
+    }
+
+    if (this.windowGeometryCache.size >= 512 && !this.windowGeometryCache.has(vmId)) {
+      const oldestKey = this.windowGeometryCache.keys().next().value
+      if (oldestKey !== undefined) {
+        this.windowGeometryCache.delete(oldestKey)
+      }
+    }
+    this.windowGeometryCache.set(vmId, { snapshot, receivedAt: Date.now() })
+  }
+
+  /**
+   * Retrieve the latest HyperBus window geometry snapshot for a VM.
+   * While the guest HyperBus connection is actively connected, unchanged window geometry
+   * remains valid (the agent sends diff updates every 5s when windows move/open/close).
+   * Once disconnected or stale beyond `maxAgeMs`, returns `null` so previews fail closed.
+   */
+  public getWindowGeometry(vmId: string, maxAgeMs = 90_000): WindowGeometrySnapshot | null {
+    const entry = this.windowGeometryCache.get(vmId)
+    if (!entry) return null
+    const localConn = this.connections.get(vmId)
+    const remoteConn = this.remoteConnections.get(vmId)
+    const isConnected = Boolean(localConn?.isConnected || remoteConn?.isConnected)
+    const ageMs = Date.now() - entry.receivedAt
+    const effectiveLimitMs = isConnected ? Math.max(maxAgeMs, 30 * 60_000) : maxAgeMs
+    if (ageMs > effectiveLimitMs) {
+      this.windowGeometryCache.delete(vmId)
+      return null
+    }
+    return entry.snapshot
+  }
+
+  /**
+   * Best-effort request for the guest agent to emit a fresh `window_geometry` snapshot
+   * over HyperBus (`INTRO_OP_WINDOW_GEOMETRY`).
+   */
+  public requestWindowGeometryRefresh(vmId: string): boolean {
+    const conn = this.connections.get(vmId)
+    if (!conn || !conn.isConnected) return false
+    try {
+      this.sendMessage(conn, {
+        type: 'window_geometry_request',
+        request: true,
+        timestamp: new Date().toISOString(),
+      })
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  /**
    * Persist a structured agent_event from infiniservice and dispatch it on the
    * realtime bus. ERROR-severity events are also logged so they show up in
    * the host log without needing the events tab open.
@@ -1396,5 +1539,9 @@ export const getVirtioSocketWatcherService = (): VirtioSocketWatcherService => {
   if (!virtioSocketWatcherService) {
     throw new Error('VirtioSocketWatcherService not initialized. Call createVirtioSocketWatcherService first.')
   }
+  return virtioSocketWatcherService
+}
+
+export const getVirtioSocketWatcherServiceOrNull = (): VirtioSocketWatcherService | null => {
   return virtioSocketWatcherService
 }

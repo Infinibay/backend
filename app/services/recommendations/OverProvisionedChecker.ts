@@ -188,36 +188,44 @@ export class OverProvisionedChecker extends RecommendationChecker {
         for (const [, usage] of Object.entries(diskUsage)) {
           if (usage && typeof usage === 'object') {
             const usageData = usage as DiskUsageData
-            const used = usageData.used ?? usageData.usedGB ?? usageData.used_gb
-            const total = usageData.total ?? usageData.totalGB ?? usageData.total_gb
-            if (typeof used === 'number' && typeof total === 'number') {
+            const rawUsed = usageData.used ?? usageData.usedGB ?? usageData.used_gb
+            const rawTotal = usageData.total ?? usageData.totalGB ?? usageData.total_gb
+            const used = rawUsed !== undefined && rawUsed !== null ? Number(rawUsed) : NaN
+            const total = rawTotal !== undefined && rawTotal !== null ? Number(rawTotal) : NaN
+            if (Number.isFinite(used) && Number.isFinite(total) && total > 0 && used > 0) {
               totalUsedGB += used
               totalAvailableGB += total
             }
           }
         }
 
-        const diskUsagePercent = totalAvailableGB > 0 ? (totalUsedGB / totalAvailableGB) * 100 : 0
+        // Never emit a disk over-provisioning recommendation when disk telemetry is
+        // missing, unparsed, or reports <= 0GB used (prevents bogus "0% (0GB)" alerts).
+        if (totalAvailableGB > 0 && totalUsedGB > 0) {
+          const diskUsagePercent = (totalUsedGB / totalAvailableGB) * 100
 
-        if (diskUsagePercent < 50 && allocatedDiskGB > totalUsedGB * 2) {
-          const recommendedDiskGB = Math.max(10, Math.ceil(totalUsedGB * 1.5))
-          const potentialSavings = allocatedDiskGB - recommendedDiskGB
+          if (diskUsagePercent > 0 && diskUsagePercent < 50 && allocatedDiskGB > totalUsedGB * 2) {
+            const recommendedDiskGB = Math.max(10, Math.ceil(totalUsedGB * 1.5))
+            const potentialSavings = allocatedDiskGB - recommendedDiskGB
 
-          results.push({
-            type: 'OVER_PROVISIONED',
-            text: `VM has ${allocatedDiskGB}GB disk allocated but only uses ${Math.round(diskUsagePercent)}% (${Math.round(totalUsedGB)}GB)`,
-            actionText: `Consider reducing allocated disk space to ${recommendedDiskGB}GB to optimize storage utilization`,
-            data: {
-              resourceType: 'DISK',
-              allocatedGB: allocatedDiskGB,
-              usedGB: Math.round(totalUsedGB),
-              availableGB: Math.round(totalAvailableGB),
-              usagePercent: Math.round(diskUsagePercent),
-              recommendedGB: recommendedDiskGB,
-              potentialSavingsGB: potentialSavings,
-              efficiency: Math.round(diskUsagePercent)
+            if (potentialSavings > 0) {
+              results.push({
+                type: 'OVER_PROVISIONED',
+                text: `VM has ${allocatedDiskGB}GB disk allocated but only uses ${Math.round(diskUsagePercent)}% (${Math.round(totalUsedGB)}GB)`,
+                actionText: `Consider reducing allocated disk space to ${recommendedDiskGB}GB to optimize storage utilization`,
+                data: {
+                  resourceType: 'DISK',
+                  allocatedGB: allocatedDiskGB,
+                  usedGB: Math.round(totalUsedGB),
+                  availableGB: Math.round(totalAvailableGB),
+                  usagePercent: Math.round(diskUsagePercent),
+                  recommendedGB: recommendedDiskGB,
+                  potentialSavingsGB: potentialSavings,
+                  efficiency: Math.round(diskUsagePercent)
+                }
+              })
             }
-          })
+          }
         }
       } catch (error) {
         logger.warn('Failed to analyze disk usage for over-provisioning:', error)
