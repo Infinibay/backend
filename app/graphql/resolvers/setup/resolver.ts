@@ -133,7 +133,7 @@ export class SetupResolver implements SetupResolverInterface {
   @Authorized('ADMIN')
   async setupChangeAdminPassword (
     @Arg('newPassword') newPassword: string,
-    @Arg('allowWeak', { nullable: true }) allowWeak: boolean | undefined,
+    @Arg('allowWeak', () => Boolean, { nullable: true }) allowWeak: boolean | undefined,
     @Ctx() ctx: InfinibayContext
   ): Promise<SetupStatusType> {
     const user = requireUser(ctx)
