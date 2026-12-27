@@ -651,7 +651,16 @@ export class UnattendedWindowsManager extends UnattendedManagerBase {
           '        $store.Open("ReadWrite"); $store.Add($sig.SignerCertificate); $store.Close()',
           '      }',
           '    }',
-          '    foreach ($drv in @("viogpudo","vioinput","NetKVM","vioserial","Balloon","viorng","viostor","viosock","ivshmem")) {',
+          '    $hasHelios = Test-Path "C:\\Windows\\Setup\\Helios\\install-helios-guest.ps1"',
+          '    # When the Helios guest bundle is present, let install-helios-guest.ps1 install our',
+          '    # custom Write-Back multi-process helios_shm.sys (with automatic fallback to WHQL',
+          '    # Red Hat ivshmem.sys if Secure Boot is enabled).',
+          '    $virtioList = if ($hasHelios) {',
+          '      @("viogpudo","vioinput","NetKVM","vioserial","Balloon","viorng","viostor","viosock")',
+          '    } else {',
+          '      @("viogpudo","vioinput","NetKVM","vioserial","Balloon","viorng","viostor","viosock","ivshmem")',
+          '    }',
+          '    foreach ($drv in $virtioList) {',
           '      $infDir = "$d`:\\$drv\\w11\\amd64"',
           '      if (-not (Test-Path $infDir)) { $infDir = "$d`:\\$drv\\w10\\amd64" }',
           '      if (Test-Path $infDir) {',
@@ -660,8 +669,9 @@ export class UnattendedWindowsManager extends UnattendedManagerBase {
           '        }',
           '      }',
           '    }',
-          '    if (Test-Path "C:\\Windows\\Setup\\Helios\\install-helios-guest.ps1") {',
-          '      & powershell.exe -ExecutionPolicy Bypass -File "C:\\Windows\\Setup\\Helios\\install-helios-guest.ps1" -SourceDir "C:\\Windows\\Setup\\Helios" -VirtioIsoDrive "$d`:" -SkipDrivers',
+          '    if ($hasHelios) {',
+          '      New-Item -Path "C:\\ProgramData\\Infinibay\\Helios" -ItemType Directory -Force | Out-Null',
+          '      & powershell.exe -ExecutionPolicy Bypass -File "C:\\Windows\\Setup\\Helios\\install-helios-guest.ps1" -SourceDir "C:\\Windows\\Setup\\Helios" -VirtioIsoDrive "$d`:" *>&1 | Out-File -FilePath "C:\\ProgramData\\Infinibay\\Helios\\install.log" -Encoding utf8',
           '    }',
           '    break',
           '  }',
@@ -1287,13 +1297,23 @@ export class UnattendedWindowsManager extends UnattendedManagerBase {
                 Order: 2,
                 Path: 'reg add "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\OOBE" /v BypassNRO /t REG_DWORD /d 1 /f'
               },
+              {
+                $: {
+                  'wcm:action': 'add'
+                },
+                Order: 3,
+                // Enable Windows test-signing during specialize (before the reboot into FirstLogon)
+                // so custom Write-Back helios_shm.sys loads immediately at FirstLogon without an
+                // extra reboot. Fails harmlessly if Secure Boot is enabled.
+                Path: 'cmd /c bcdedit /set "{current}" testsigning on || exit /b 0'
+              },
               ...(this.getInstallLogUrl()
                 ? [
                     {
                       $: { 'wcm:action': 'add' },
-                      Order: 3,
+                      Order: 4,
                       Path: this.createInstallLogCommand(
-                        3,
+                        4,
                         'Report specialize phase',
                         'specialize',
                         'Windows specialize phase running (drivers, UTC clock, and OOBE prep)',

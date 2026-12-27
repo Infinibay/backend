@@ -1,10 +1,10 @@
-import { Express } from 'express'
+import express, { Express } from 'express'
 import isoUploadRouter from '../routes/isoUpload'
 import agentRouter from '../routes/agent'
 import scriptsRouter from '../routes/scripts'
 import wallpapersRouter from '../routes/wallpapers'
 import clusterRouter from '../routes/cluster'
-import machinesRouter from '../routes/machines'
+import machinesRouter, { screenshotsRouter } from '../routes/machines'
 import auditExportRouter from '../routes/auditExport'
 
 export const configureRoutes = (app: Express): void => {
@@ -22,6 +22,9 @@ export const configureRoutes = (app: Express): void => {
   app.use('/api/infiniservice', agentRouter)
   app.use('/infiniservice', agentRouter)
 
+  // Serve staged Helios Windows guest bundle for live guest updates & provisioning
+  app.use('/helios/guest-win', express.static('/opt/infinibay/helios-guest-win'))
+
   // Mount the scripts router for serving script content during first boot
   app.use('/scripts', scriptsRouter)
 
@@ -31,8 +34,11 @@ export const configureRoutes = (app: Express): void => {
   // Mount the cluster router — node-agent heartbeat/registration (multi-node)
   app.use('/cluster', clusterRouter)
 
-  // Mount the machines API router — downloadable InfiniGPU connection files
+  // Mount the machines API router — downloadable InfiniGPU connection files & preview aliases
   app.use('/api/machines', machinesRouter)
+
+  // Mount the clean virtual VM screenshot endpoint (`/screenshots/:id`)
+  app.use('/screenshots', screenshotsRouter)
 
   // Mount the audit export API router — streaming CSV/NDJSON exports
   app.use('/api/audit/export', auditExportRouter)

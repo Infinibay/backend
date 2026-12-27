@@ -1,6 +1,8 @@
 import logger from '@main/logger'
+import jwt from 'jsonwebtoken'
 import { Arg, Ctx, Int, Mutation, Query, Resolver } from 'type-graphql'
 import { UserInputError } from '@utils/errors'
+import { getJWTSecret } from '@utils/jwtAuth'
 import { sanitizeErrorForUser } from '@utils/sanitizeError'
 import { resolveConnectHost, hostFromHeader } from '@utils/resolveConnectHost'
 import { getSpiceProxyService } from '../../../services/console/SpiceProxyService'
@@ -34,6 +36,7 @@ import { GraphicPortService } from '@utils/VirtManager/graphicPortService'
 import { MachineLifecycleService } from '../../../services/machineLifecycleService'
 import { getEventManager } from '../../../services/EventManager'
 import { VMOperationsService } from '../../../services/VMOperationsService'
+import { getVirtioSocketWatcherService } from '../../../services/VirtioSocketWatcherService'
 import { isDiskOperationInProgress, GOLDEN_IMAGE_BUILD_BUSY_MESSAGE, MOVING_STATUS } from '../../../constants/machine-status'
 import { getSocketService } from '../../../services/SocketService'
 import { VMMoveService } from '../../../services/VMMoveService'
@@ -390,8 +393,32 @@ export class MachineQueries {
         const useTls = isLoopback
           ? Boolean(process.env.INFINIGPU_TLS_CERT?.trim()) || process.env.INFINIGPU_TLS_ENABLED === 'true'
           : true
+        let authQuerySuffix = ''
+        if (user?.id && user?.role) {
+          try {
+            const clientAuthToken = jwt.sign(
+              { userId: user.id, userRole: user.role, role: user.role },
+              getJWTSecret(),
+              { expiresIn: '8h' }
+            )
+            const fwdProtoRaw = req?.headers['x-forwarded-proto']
+            const fwdProto = typeof fwdProtoRaw === 'string'
+              ? fwdProtoRaw.split(',')[0].trim().toLowerCase()
+              : (req?.secure ? 'https' : 'http')
+            const apiProto = isLoopback ? (fwdProto === 'https' ? 'https' : 'http') : 'https'
+            const reqHostHeader = typeof req?.headers['x-forwarded-host'] === 'string'
+              ? req.headers['x-forwarded-host'].split(',')[0].trim()
+              : (typeof req?.headers.host === 'string' ? req.headers.host.trim() : '')
+            const apiPort = process.env.PORT ?? '4000'
+            const apiAuthority = reqHostHeader || `${ingressHost}:${apiPort}`
+            const apiOrigin = `${apiProto}://${apiAuthority}`
+            authQuerySuffix = `&api=${encodeURIComponent(apiOrigin)}&token=${encodeURIComponent(clientAuthToken)}`
+          } catch (tokenErr) {
+            this.debug.warn(`Failed to mint client auth token for VM ${id}: ${(tokenErr as Error).message}`)
+          }
+        }
         return {
-          link: `infinibay://connect?host=${encodeURIComponent(ingressHost)}&port=${infiniGpuPort}&vm=${encodeURIComponent(machine.id)}&ticket=${encodeURIComponent(session.ticket)}&name=${encodeURIComponent((machine.name ?? machine.id).slice(0, 64))}${useTls ? '' : '&tls=0'}`,
+          link: `infinibay://connect?host=${encodeURIComponent(ingressHost)}&port=${infiniGpuPort}&vm=${encodeURIComponent(machine.id)}&ticket=${encodeURIComponent(session.ticket)}&name=${encodeURIComponent((machine.name ?? machine.id).slice(0, 64))}${useTls ? '' : '&tls=0'}${authQuerySuffix}`,
           password: '',
           protocol: 'infinigpu'
         }
@@ -955,7 +982,10 @@ export class MachineMutations {
   async executeCommand (
     @Arg('id') id: string,
     @Arg('command') command: string,
-    @Ctx() context: InfinibayContext
+    @Ctx() context: InfinibayContext,
+    @Arg('shell', () => String, { nullable: true }) shell?: string | null,
+    @Arg('runAs', () => String, { nullable: true }) runAs?: string | null,
+    @Arg('timeoutMs', () => Int, { nullable: true }) timeoutMs?: number | null
   ): Promise<CommandExecutionResponseType> {
     const { prisma } = context
     try {
@@ -970,7 +1000,82 @@ export class MachineMutations {
         return { success: false, message: GOLDEN_IMAGE_BUILD_BUSY_MESSAGE }
       }
 
-      // Execute the command inside the VM via QEMU Guest Agent
+      const isWindows = (machine.os || '').toLowerCase().includes('win')
+      const normalizedShell = (() => {
+        const s = (shell || '').trim().toLowerCase()
+        if (s === 'powershell' || s === 'pwsh') return 'powershell'
+        if (s === 'cmd') return 'cmd'
+        if (s === 'bash') return 'bash'
+        if (s === 'sh') return 'sh'
+        return isWindows ? 'powershell' : 'bash'
+      })()
+      const effectiveTimeoutMs = Math.min(Math.max(timeoutMs ?? 45000, 3000), 120000)
+      const startedAt = Date.now()
+      this.debug.info(`executeCommand start machine=${id} shell=${normalizedShell} timeoutMs=${effectiveTimeoutMs}`)
+
+      // 1. Prefer the VirtIO-Serial Infinibay Agent (InfiniService), which works on
+      // BOTH local and node-hosted Hyperion/QEMU desktops and natively handles shell
+      // selection (powershell/cmd/bash/sh), auto-reconnect, and process timeouts.
+      const virtioService = getVirtioSocketWatcherService()
+      try {
+        // On Windows, UnsafeCommandExecutor runs as SYSTEM and does not have `su`,
+        // so only pass non-root runAs on Linux guests.
+        const effectiveRunAs = !isWindows && runAs && runAs !== 'root' && runAs !== 'system'
+          ? runAs
+          : undefined
+
+        const agentResult = await virtioService.sendUnsafeCommand(
+          id,
+          command,
+          {
+            shell: normalizedShell,
+            runAs: effectiveRunAs
+          },
+          effectiveTimeoutMs
+        )
+
+        const stdout = agentResult.stdout ?? ''
+        const stderr = agentResult.stderr ?? agentResult.error ?? ''
+        const combinedFailure = [stderr, stdout].filter((s) => s.trim().length > 0).join('\n')
+
+        this.debug.info(
+          `executeCommand done via Infinibay Agent machine=${id} shell=${normalizedShell} success=${Boolean(agentResult.success)} exitCode=${agentResult.exit_code ?? 'null'} elapsedMs=${Date.now() - startedAt}`
+        )
+
+        return {
+          success: Boolean(agentResult.success),
+          message: agentResult.success ? stdout : (combinedFailure || 'Command exited with a non-zero status'),
+          response: stdout
+        }
+      } catch (agentError: any) {
+        const errMsg = String(agentError?.message || '')
+        const lower = errMsg.toLowerCase()
+        if (lower.includes('timeout')) {
+          this.debug.warn(`Infinibay Agent executeCommand timed out for machine ${id}: ${errMsg}`)
+          return {
+            success: false,
+            message: `Command timed out after ${Math.round(effectiveTimeoutMs / 1000)}s`
+          }
+        }
+        // Only fall back to legacy QEMU Guest Agent when Infinibay Agent is genuinely not
+        // connected for this VM. Never fall back when Infinibay Agent was connected and
+        // dropped mid-command (that would otherwise hang 30s in QGA on Hyperion VMs).
+        const agentDisconnectedNotAvailable =
+          lower.includes('no connection to vm') ||
+          lower.includes('socket file not found') ||
+          lower.includes('not connected and reconnection failed') ||
+          lower.includes('not initialized')
+        if (!agentDisconnectedNotAvailable) {
+          this.debug.warn(`Infinibay Agent executeCommand interrupted for machine ${id}: ${errMsg}`)
+          return {
+            success: false,
+            message: 'Infinibay Agent connection was interrupted while running the command. Wait a moment and retry.'
+          }
+        }
+        this.debug.warn(`Infinibay Agent unavailable for machine ${id}, trying fallback: ${errMsg}`)
+      }
+
+      // 2. Fallback: execute via QEMU Guest Agent when Infinibay Agent is not connected.
       const vmOpsService = new VMOperationsService(prisma)
       const result = await vmOpsService.executeGuestCommand(id, command)
 
