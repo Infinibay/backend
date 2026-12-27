@@ -17,14 +17,14 @@ import { DyummyType, SetupStatusType, SetupStepType } from './type'
 
 const APP_SETTINGS_ID = 'default-settings'
 // Matches the production admin-seed policy (validateAdminSeedPassword).
-const MIN_ADMIN_PASSWORD_LENGTH = 12
+const MIN_ADMIN_PASSWORD_LENGTH = 8
 
 export interface SetupResolverInterface {
   setupNode(ctx: InfinibayContext): Promise<DyummyType>
   checkSetupStatus(ctx: InfinibayContext): Promise<DyummyType>
   setupStatus(ctx: InfinibayContext): Promise<SetupStatusType>
   completeSetup(ctx: InfinibayContext): Promise<SetupStatusType>
-  setupChangeAdminPassword(newPassword: string, ctx: InfinibayContext): Promise<SetupStatusType>
+  setupChangeAdminPassword(newPassword: string, allowWeak: boolean | undefined, ctx: InfinibayContext): Promise<SetupStatusType>
 }
 
 @Resolver()
@@ -133,6 +133,7 @@ export class SetupResolver implements SetupResolverInterface {
   @Authorized('ADMIN')
   async setupChangeAdminPassword (
     @Arg('newPassword') newPassword: string,
+    @Arg('allowWeak', { nullable: true }) allowWeak: boolean | undefined,
     @Ctx() ctx: InfinibayContext
   ): Promise<SetupStatusType> {
     const user = requireUser(ctx)
@@ -145,11 +146,16 @@ export class SetupResolver implements SetupResolverInterface {
       throw new ForbiddenError('Setup admin password change is disabled after setup has completed.')
     }
 
-    if (!newPassword || newPassword.length < MIN_ADMIN_PASSWORD_LENGTH) {
-      throw new UserInputError(`Password must be at least ${MIN_ADMIN_PASSWORD_LENGTH} characters.`)
+    if (!newPassword) {
+      throw new UserInputError('Password cannot be empty.')
     }
-    if (newPassword === 'password') {
-      throw new UserInputError('Choose a password other than the default.')
+    if (!allowWeak) {
+      if (newPassword.length < MIN_ADMIN_PASSWORD_LENGTH) {
+        throw new UserInputError(`Password must be at least ${MIN_ADMIN_PASSWORD_LENGTH} characters.`)
+      }
+      if (newPassword === 'password') {
+        throw new UserInputError('Choose a password other than the default.')
+      }
     }
 
     const hashed = await bcrypt.hash(newPassword, parseInt(process.env.BCRYPT_ROUNDS || '10', 10))

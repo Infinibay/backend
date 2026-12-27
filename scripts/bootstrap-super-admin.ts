@@ -25,8 +25,8 @@ function validateInput (): void {
   if (!password) {
     throw new Error('Missing password. Use --password=... or SUPER_ADMIN_PASSWORD.')
   }
-  if (!allowWeak && password.length < 12) {
-    throw new Error('Password must be at least 12 characters. Use --allow-weak only for local development.')
+  if (!allowWeak && password.length < 8) {
+    throw new Error('Password must be at least 8 characters. Use --allow-weak only for local development.')
   }
 }
 

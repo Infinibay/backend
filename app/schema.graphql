@@ -2095,7 +2095,7 @@ type Mutation {
   setNodeMaintenanceMode(enabled: Boolean!, id: ID!): NodeType!
   setRolePermission(input: SetRolePermissionInput!): RoleType!
   setUserPermissionOverride(input: SetUserPermissionOverrideInput!): UserPermissionOverrideType!
-  setupChangeAdminPassword(newPassword: String!): SetupStatusType!
+  setupChangeAdminPassword(allowWeak: Boolean, newPassword: String!): SetupStatusType!
   setupNode: DyummyType!
 
   """

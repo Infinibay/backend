@@ -41,9 +41,18 @@ const prisma = new PrismaClient()
 
 const DEFAULT_ADMIN_EMAIL = process.env.DEFAULT_ADMIN_EMAIL || 'admin@example.com'
 const DEFAULT_ADMIN_PASSWORD = process.env.DEFAULT_ADMIN_PASSWORD || 'password'
+const DEFAULT_ADMIN_FIRST_NAME = process.env.DEFAULT_ADMIN_FIRST_NAME || 'Admin'
+const DEFAULT_ADMIN_LAST_NAME = process.env.DEFAULT_ADMIN_LAST_NAME || 'User'
 const DEFAULT_ADMIN_ROLE = process.env.DEFAULT_ADMIN_ROLE === 'ADMIN' ? 'ADMIN' : 'SUPER_ADMIN'
 
 function validateAdminSeedPassword () {
+  if (process.env.ALLOW_WEAK_ADMIN_PASSWORD === '1') {
+    if (!DEFAULT_ADMIN_PASSWORD) {
+      throw new Error('DEFAULT_ADMIN_PASSWORD cannot be empty.')
+    }
+    return
+  }
+
   if (process.env.NODE_ENV !== 'production') {
     if (DEFAULT_ADMIN_PASSWORD === 'password') {
       console.warn('WARNING: DEFAULT_ADMIN_PASSWORD is using the development default. Set a strong value before production use.')
@@ -51,8 +60,8 @@ function validateAdminSeedPassword () {
     return
   }
 
-  if (DEFAULT_ADMIN_PASSWORD === 'password' || DEFAULT_ADMIN_PASSWORD.length < 12) {
-    throw new Error('DEFAULT_ADMIN_PASSWORD must be set to a unique password with at least 12 characters in production.')
+  if (DEFAULT_ADMIN_PASSWORD === 'password' || DEFAULT_ADMIN_PASSWORD.length < 8) {
+    throw new Error('DEFAULT_ADMIN_PASSWORD must be set to a unique password with at least 8 characters in production.')
   }
 }
 
@@ -66,16 +75,16 @@ async function createAdminUser () {
       },
       update: {
         password,
-        firstName: 'Admin',
-        lastName: 'User',
+        firstName: DEFAULT_ADMIN_FIRST_NAME,
+        lastName: DEFAULT_ADMIN_LAST_NAME,
         role: DEFAULT_ADMIN_ROLE,
         deleted: false
       },
       create: {
         email: DEFAULT_ADMIN_EMAIL,
         password,
-        firstName: 'Admin',
-        lastName: 'User',
+        firstName: DEFAULT_ADMIN_FIRST_NAME,
+        lastName: DEFAULT_ADMIN_LAST_NAME,
         role: DEFAULT_ADMIN_ROLE,
         deleted: false
       }
