@@ -59,7 +59,7 @@ RUN MULTIARCH="$(dpkg-architecture -qDEB_HOST_MULTIARCH)" \
 FROM docker.io/library/node:24-trixie AS base
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      qemu-system-x86 qemu-system-gui qemu-system-modules-opengl qemu-system-modules-spice libvirglrenderer1 libegl1 libgles2 ovmf \
+      qemu-system-x86 qemu-system-gui qemu-system-modules-opengl qemu-system-modules-spice libvirglrenderer1 libegl1 libgles2 mesa-vulkan-drivers ovmf \
       qemu-utils nftables iproute2 wireguard-tools dnsmasq kmod \
       swtpm swtpm-tools ethtool numactl genisoimage xorriso procps \
       7zip \
