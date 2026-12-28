@@ -86,9 +86,9 @@ COPY core /workspace/core
 COPY backend /workspace/backend
 # @infinibay/core must be built first (backend imports its compiled dist/index.js).
 WORKDIR /workspace/core
-RUN npm install --minimum-release-age=0 --no-audit --no-fund && npm run build
+RUN npm install --no-audit --no-fund && npm run build
 WORKDIR /workspace/backend
-RUN npm install --minimum-release-age=0 --no-audit --no-fund \
+RUN npm install --no-audit --no-fund \
     && npx prisma generate \
     && npm run build
 ENV NODE_ENV=production
