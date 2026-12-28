@@ -36,4 +36,8 @@ export class SetupStatusType {
 
   @Field(() => [SetupStepType])
     steps: SetupStepType[] = []
+
+  /** Fresh access JWT issued when setupChangeAdminPassword rotates credentials mid-wizard. */
+  @Field(() => String, { nullable: true })
+    accessToken?: string | null
 }

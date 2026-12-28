@@ -323,7 +323,22 @@ export class GpuPoolManager {
         (pciBus ? daemonMetrics.get(pciBus) : undefined) ??
         daemonMetrics.get(renderNode) ??
         (pciBus ? nvidiaMetrics.get(pciBus) : undefined)
-      const vendor = nv ? 'NVIDIA Corporation' : (sysDeviceDir ? readVendorFromSysfs(sysDeviceDir) : 'Unknown')
+      const pciVendor = sysDeviceDir ? readVendorFromSysfs(sysDeviceDir) : 'Unknown'
+      const matchedNvidiaSmi = pciBus ? nvidiaMetrics.has(pciBus) : false
+      const modelLower = (nv?.name ?? '').toLowerCase()
+      const inferredVendor =
+        modelLower.includes('nvidia') || modelLower.includes('geforce') || modelLower.includes('rtx') || modelLower.includes('quadro') || modelLower.includes('tesla')
+          ? 'NVIDIA Corporation'
+          : (modelLower.includes('amd') || modelLower.includes('radeon')
+              ? 'Advanced Micro Devices, Inc.'
+              : (modelLower.includes('intel') || modelLower.includes('arc ') || modelLower.includes('uhd') || modelLower.includes('iris')
+                  ? 'Intel Corporation'
+                  : 'Unknown'))
+      const vendor = pciVendor !== 'Unknown'
+        ? pciVendor
+        : (inferredVendor !== 'Unknown'
+            ? inferredVendor
+            : (matchedNvidiaSmi ? 'NVIDIA Corporation' : 'Unknown'))
       const model = nv?.name ?? `DRM Render Node (${nodeName})`
       const stats = vmStats.get(renderNode)
       const activeVmCount = stats?.count ?? 0

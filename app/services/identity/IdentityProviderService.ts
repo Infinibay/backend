@@ -166,12 +166,29 @@ function isPrivateAddress (address: string, family: number): boolean {
   return false
 }
 
-// Resolve every address a host maps to and block the request when any of them
-// is private/loopback/link-local. Disabled outside production so local dev and
-// test environments can still reach internal directory servers.
+// Block loopback (127.0.0.0/8, ::1) and link-local / cloud metadata (169.254.0.0/16, fe80::/10).
+// Self-hosted VDI deployments routinely connect to on-prem Active Directory / LDAP servers
+// on RFC1918 LAN subnets (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16), so RFC1918 is permitted
+// unless IDENTITY_BLOCK_PRIVATE_TARGETS=true is explicitly configured.
+function isBlockedMetadataOrLoopback (ip: string, family: number): boolean {
+  if (family === 6) {
+    const normalized = ip.toLowerCase()
+    if (normalized === '::1' || normalized === '::') return true
+    if (normalized.startsWith('fe80:')) return true
+    return false
+  }
+  const parts = ip.split('.').map(Number)
+  if (parts.length !== 4 || parts.some(p => Number.isNaN(p))) return true
+  const [a, b] = parts
+  if (a === 0 || a === 127) return true
+  if (a === 169 && b === 254) return true
+  return false
+}
+
 async function isHostAllowed (host: string): Promise<boolean> {
   if (process.env.NODE_ENV !== 'production') return true
   if (process.env.IDENTITY_ALLOW_PRIVATE_TARGETS === 'true') return true
+  const blockAllPrivate = process.env.IDENTITY_BLOCK_PRIVATE_TARGETS === 'true'
 
   try {
     const addresses = await new Promise<dns.LookupAddress[]>((resolve, reject) => {
@@ -181,7 +198,10 @@ async function isHostAllowed (host: string): Promise<boolean> {
       })
     })
     if (addresses.length === 0) return false
-    return !addresses.some(addr => isPrivateAddress(addr.address, addr.family))
+    if (blockAllPrivate) {
+      return !addresses.some(addr => isPrivateAddress(addr.address, addr.family))
+    }
+    return !addresses.some(addr => isBlockedMetadataOrLoopback(addr.address, addr.family))
   } catch {
     // Fail closed: if we cannot resolve the host we cannot prove it is safe.
     return false
@@ -613,6 +633,13 @@ export class IdentityProviderService {
             }
           }
 
+          // Resolve the matching system Role row so RBAC (PermissionService, which
+          // prioritizes user.roleId over the legacy user.role enum) stays in sync.
+          const matchingSystemRole = await this.prisma.role.findUnique({
+            where: { key: computedRole },
+            select: { id: true }
+          })
+
           const existingUser = existingLinked || existingByEmail
           if (existingUser) {
             // Role-downgrade guard: never silently lower an existing user's role.
@@ -633,7 +660,10 @@ export class IdentityProviderService {
               externalDn: entry.dn,
               lastDirectorySyncAt: now
             }
-            if (writeRole) updateData.role = computedRole
+            if (writeRole) {
+              updateData.role = computedRole
+              if (matchingSystemRole) updateData.roleId = matchingSystemRole.id
+            }
 
             await this.prisma.user.update({
               where: { id: existingUser.id },
@@ -642,7 +672,7 @@ export class IdentityProviderService {
             if (directoryDisabled) usersDisabled++
             else usersUpdated++
           } else {
-            // Newly-created users keep the computed role.
+            // Newly-created users keep the computed role + linked RBAC roleId.
             await this.prisma.user.create({
               data: {
                 email,
@@ -650,6 +680,7 @@ export class IdentityProviderService {
                 firstName,
                 lastName,
                 role: computedRole,
+                ...(matchingSystemRole ? { roleId: matchingSystemRole.id } : {}),
                 deleted: directoryDisabled,
                 identityProviderId: providerId,
                 externalId,

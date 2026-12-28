@@ -1,4 +1,5 @@
 import { PrismaClient } from '@prisma/client'
+import dgram from 'dgram'
 import { promises as fs } from 'fs'
 import os from 'os'
 import logger from '@main/logger'
@@ -23,6 +24,25 @@ const NFT_FILTER_NAT_TABLE = 'infinibay_dept_filter_nat'
 
 function slugifyDepartment (name: string): string {
   return name.toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '') || 'dept'
+}
+
+function isUdpPortAvailable (port: number): Promise<boolean> {
+  return new Promise((resolve) => {
+    const sock = dgram.createSocket('udp4')
+    sock.once('error', () => {
+      try { sock.close() } catch { /* ignore */ }
+      resolve(false)
+    })
+    sock.once('listening', () => {
+      sock.close(() => resolve(true))
+    })
+    try {
+      sock.bind(port, '0.0.0.0')
+    } catch {
+      try { sock.close() } catch { /* ignore */ }
+      resolve(false)
+    }
+  })
 }
 
 function wgInterfaceName (departmentId: string): string {
@@ -353,6 +373,7 @@ export class DepartmentAdvancedNetworkService {
     let vpnPort = dept.vpnPort
     let vpnSubnet = dept.vpnSubnet
 
+    const iface = wgInterfaceName(departmentId)
     if (enabled) {
       if (!vpnPrivateKey || !vpnPublicKey) {
         const keys = await generateWgKeypair()
@@ -361,6 +382,22 @@ export class DepartmentAdvancedNetworkService {
       }
       if (!vpnPort) {
         vpnPort = await this.allocateNextVpnPort()
+      } else {
+        // Verify saved port is not occupied by an unrelated host service (e.g. host wg0 on 51820).
+        // If our own interface isn't already UP on this port and the UDP port is busy, pick a free one.
+        let ownedBySelf = false
+        try {
+          const { stdout } = await execFileAsync('wg', ['show', iface, 'listen-port'])
+          const linkOut = await execFileAsync('ip', ['link', 'show', 'dev', iface])
+          ownedBySelf = stdout.trim() === String(vpnPort) && linkOut.stdout.includes('UP')
+        } catch {
+          ownedBySelf = false
+        }
+        if (!ownedBySelf && !(await isUdpPortAvailable(vpnPort))) {
+          const replacement = await this.allocateNextVpnPort(vpnPort)
+          debug.warn(`WireGuard UDP port ${vpnPort} is already in use on the host; reallocating ${iface} to UDP:${replacement}`)
+          vpnPort = replacement
+        }
       }
       if (!vpnSubnet) {
         vpnSubnet = await this.allocateNextVpnSubnet()
@@ -379,9 +416,14 @@ export class DepartmentAdvancedNetworkService {
       include: { vpnPeers: true }
     })
 
-    const iface = wgInterfaceName(departmentId)
     if (enabled && updated.vpnPrivateKey && updated.vpnPort && updated.vpnSubnet) {
-      await this.bringUpWireGuard(iface, updated.vpnPrivateKey, updated.vpnPort, updated.vpnSubnet, updated.vpnPeers, updated.bridgeName)
+      try {
+        await this.bringUpWireGuard(iface, updated.vpnPrivateKey, updated.vpnPort, updated.vpnSubnet, updated.vpnPeers, updated.bridgeName)
+      } catch (err) {
+        await this.prisma.department.update({ where: { id: departmentId }, data: { vpnEnabled: false } }).catch(() => {})
+        await this.tearDownWireGuard(iface).catch(() => {})
+        throw err
+      }
     } else {
       await this.tearDownWireGuard(iface)
     }
@@ -609,7 +651,7 @@ export class DepartmentAdvancedNetworkService {
   }
 
   private async applyFilterEnforcement (departmentId: string, domainChanged: boolean, ipChanged: boolean): Promise<void> {
-    if (ipChanged) {
+    if (ipChanged || domainChanged) {
       await this.syncNetworkFiltersNft()
     }
     if (domainChanged) {
@@ -805,16 +847,26 @@ export class DepartmentAdvancedNetworkService {
 
   async syncNetworkFiltersNft (): Promise<void> {
     try {
-      const rules = await this.prisma.departmentNetworkFilter.findMany({
-        where: {
-          enabled: true,
-          targetType: 'IP',
-          department: { bridgeName: { not: null } }
-        },
-        include: {
-          department: { select: { bridgeName: true } }
-        }
-      })
+      const [ipRules, domainDepts] = await Promise.all([
+        this.prisma.departmentNetworkFilter.findMany({
+          where: {
+            enabled: true,
+            targetType: 'IP',
+            department: { bridgeName: { not: null } }
+          },
+          include: {
+            department: { select: { bridgeName: true } }
+          }
+        }),
+        this.prisma.department.findMany({
+          where: {
+            bridgeName: { not: null },
+            ipSubnet: { not: null },
+            networkFilters: { some: { enabled: true, targetType: 'DOMAIN' } }
+          },
+          select: { bridgeName: true, ipSubnet: true }
+        })
+      ])
 
       const lines: string[] = [
         `add table inet ${NFT_FILTER_TABLE}`,
@@ -825,7 +877,7 @@ export class DepartmentAdvancedNetworkService {
         `flush chain ip ${NFT_FILTER_NAT_TABLE} prerouting`
       ]
 
-      for (const rule of rules) {
+      for (const rule of ipRules) {
         const bridge = rule.department?.bridgeName
         if (!bridge || !/^[a-zA-Z0-9_-]{1,15}$/.test(bridge)) continue
         if (!isValidIPv4OrCidr(rule.target)) continue
@@ -842,10 +894,29 @@ export class DepartmentAdvancedNetworkService {
         }
       }
 
+      // Enforce domain filters even when guests override static DNS (e.g. 8.8.8.8 / 1.1.1.1)
+      // or attempt DNS-over-TLS (port 853): transparently DNAT UDP/TCP 53 to department dnsmasq.
+      for (const dept of domainDepts) {
+        const bridge = dept.bridgeName
+        const subnet = dept.ipSubnet
+        if (!bridge || !subnet || !/^[a-zA-Z0-9_-]{1,15}$/.test(bridge)) continue
+        const m = subnet.split('/')[0]?.match(/^(\d+)\.(\d+)\.(\d+)\.\d+$/)
+        if (!m) continue
+        const gatewayIp = `${m[1]}.${m[2]}.${m[3]}.1`
+        if (!isValidIPv4(gatewayIp)) continue
+
+        lines.push(
+          `add rule ip ${NFT_FILTER_NAT_TABLE} prerouting iifname "${bridge}" ip daddr != ${gatewayIp} udp dport 53 dnat to ${gatewayIp}:53`,
+          `add rule ip ${NFT_FILTER_NAT_TABLE} prerouting iifname "${bridge}" ip daddr != ${gatewayIp} tcp dport 53 dnat to ${gatewayIp}:53`,
+          `add rule inet ${NFT_FILTER_TABLE} forward iifname "${bridge}" tcp dport 853 drop`,
+          `add rule inet ${NFT_FILTER_TABLE} forward iifname "${bridge}" udp dport 853 drop`
+        )
+      }
+
       await execNftStdin(`${lines.join('\n')}\n`)
-      debug.info(`Synced ${rules.length} active IP network filter rule(s) to nftables`)
+      debug.info(`Synced ${ipRules.length} IP filter(s) and ${domainDepts.length} DNS-enforced dept(s) to nftables`)
     } catch (err) {
-      debug.warn('Could not sync IP network filters to nftables:', err)
+      debug.warn('Could not sync IP/DNS network filters to nftables:', err)
     }
   }
 
@@ -898,40 +969,145 @@ export class DepartmentAdvancedNetworkService {
     return map
   }
 
-  private async applyNftPolicies (bridgeName: string, vmIsolation: boolean, airGapped: boolean): Promise<void> {
+  private async syncBridgePortIsolation (bridgeName: string, isolated: boolean): Promise<void> {
     try {
-      // Ensure base table & forward chain exist
-      await execFileAsync('nft', ['add', 'table', 'inet', NFT_POLICY_TABLE])
-      await execFileAsync('nft', [
-        'add', 'chain', 'inet', NFT_POLICY_TABLE, 'forward',
-        '{ type filter hook forward priority -5; policy accept; }'
-      ])
+      const { stdout } = await execFileAsync('ip', ['-o', 'link', 'show', 'master', bridgeName])
+      const mode = isolated ? 'on' : 'off'
+      for (const line of stdout.split('\n')) {
+        const m = line.match(/^\d+:\s+([^:@]+)[@:]/)
+        if (!m) continue
+        const iface = m[1].trim()
+        if (!iface) continue
+        await execFileAsync('bridge', ['link', 'set', 'dev', iface, 'isolated', mode]).catch(() => {})
+      }
+    } catch {
+      // Bridge may have no ports attached yet
+    }
+  }
 
-      // Flush and re-apply rules for ALL departments cleanly so it's idempotent
-      await execFileAsync('nft', ['flush', 'chain', 'inet', NFT_POLICY_TABLE, 'forward'])
+  async syncAllNftPolicies (): Promise<void> {
+    try {
       const depts = await this.prisma.department.findMany({
         where: { bridgeName: { not: null } },
-        select: { bridgeName: true, vmIsolationEnabled: true, airGappedEnabled: true }
+        select: {
+          id: true,
+          bridgeName: true,
+          vmIsolationEnabled: true,
+          airGappedEnabled: true,
+          vpnEnabled: true
+        }
       })
+
+      const lines: string[] = [
+        `add table inet ${NFT_POLICY_TABLE}`,
+        `add chain inet ${NFT_POLICY_TABLE} forward { type filter hook forward priority -5; policy accept; }`,
+        `flush chain inet ${NFT_POLICY_TABLE} forward`
+      ]
+
       for (const d of depts) {
-        if (!d.bridgeName) continue
+        if (!d.bridgeName || !/^[a-zA-Z0-9_-]{1,15}$/.test(d.bridgeName)) continue
+
+        // Real L2 VM-to-VM isolation on Linux bridge slave ports (works even with bridge-nf-call-iptables=0)
+        await this.syncBridgePortIsolation(d.bridgeName, Boolean(d.vmIsolationEnabled))
+
         if (d.vmIsolationEnabled) {
-          await execFileAsync('nft', [
-            'add', 'rule', 'inet', NFT_POLICY_TABLE, 'forward',
-            'iifname', d.bridgeName, 'oifname', d.bridgeName, 'drop'
-          ])
+          lines.push(
+            `add rule inet ${NFT_POLICY_TABLE} forward iifname "${d.bridgeName}" oifname "${d.bridgeName}" drop`
+          )
         }
         if (d.airGappedEnabled) {
-          await execFileAsync('nft', [
-            'add', 'rule', 'inet', NFT_POLICY_TABLE, 'forward',
-            'iifname', d.bridgeName, 'oifname', '!=', d.bridgeName, 'drop'
-          ])
+          // Permit authorized WireGuard VPN traffic even on air-gapped departments
+          const vpnIface = wgInterfaceName(d.id)
+          if (d.vpnEnabled && /^[a-zA-Z0-9_-]{1,15}$/.test(vpnIface)) {
+            lines.push(
+              `add rule inet ${NFT_POLICY_TABLE} forward iifname "${d.bridgeName}" oifname "${vpnIface}" accept`,
+              `add rule inet ${NFT_POLICY_TABLE} forward iifname "${vpnIface}" oifname "${d.bridgeName}" accept`
+            )
+          }
+          lines.push(
+            `add rule inet ${NFT_POLICY_TABLE} forward iifname "${d.bridgeName}" oifname != "${d.bridgeName}" drop`
+          )
         }
       }
-      debug.info(`Applied nftables policies for ${bridgeName} (isolation=${vmIsolation}, airGapped=${airGapped})`)
+
+      await execNftStdin(`${lines.join('\n')}\n`)
+      debug.info(`Synced nftables & L2 bridge isolation policies for ${depts.length} department(s)`)
     } catch (err) {
-      debug.warn(`Could not apply nftables policies for ${bridgeName}:`, err)
+      debug.warn('Could not sync department nftables policies:', err)
     }
+  }
+
+  private async applyNftPolicies (bridgeName: string, vmIsolation: boolean, airGapped: boolean): Promise<void> {
+    await this.syncAllNftPolicies()
+    debug.info(`Applied nftables policies for ${bridgeName} (isolation=${vmIsolation}, airGapped=${airGapped})`)
+  }
+
+  async syncVpnNftRules (): Promise<void> {
+    try {
+      const vpnDepts = await this.prisma.department.findMany({
+        where: { vpnEnabled: true, bridgeName: { not: null } },
+        select: { id: true, bridgeName: true }
+      })
+
+      const lines: string[] = [
+        'add table inet infinibay_dept_vpn',
+        'add chain inet infinibay_dept_vpn forward { type filter hook forward priority -6; policy accept; }',
+        'flush chain inet infinibay_dept_vpn forward',
+        'add table ip infinibay_dept_vpn_nat',
+        'add chain ip infinibay_dept_vpn_nat postrouting { type nat hook postrouting priority 100; policy accept; }',
+        'flush chain ip infinibay_dept_vpn_nat postrouting'
+      ]
+
+      for (const d of vpnDepts) {
+        if (!d.bridgeName) continue
+        const vpnIface = wgInterfaceName(d.id)
+        if (!/^[a-zA-Z0-9_-]{1,15}$/.test(vpnIface) || !/^[a-zA-Z0-9_-]{1,15}$/.test(d.bridgeName)) continue
+        lines.push(
+          `add rule inet infinibay_dept_vpn forward iifname "${vpnIface}" oifname "${d.bridgeName}" accept`,
+          `add rule inet infinibay_dept_vpn forward iifname "${d.bridgeName}" oifname "${vpnIface}" ct state established,related accept`,
+          `add rule ip infinibay_dept_vpn_nat postrouting iifname "${vpnIface}" oifname "${d.bridgeName}" masquerade`
+        )
+      }
+
+      await execNftStdin(`${lines.join('\n')}\n`)
+    } catch (err) {
+      debug.warn('Could not sync WireGuard VPN nftables rules:', err)
+    }
+  }
+
+  /**
+   * Restores all department advanced networking state after container/host restart:
+   * IP/DNS filters, port forwards, L2/L3 isolation & air-gap policies, and WireGuard VPNs.
+   */
+  async restoreAllAdvancedNetworking (): Promise<void> {
+    debug.info('Restoring department advanced networking (filters, port forwards, policies, VPN)...')
+    await this.syncNetworkFiltersNft()
+    await this.syncPortForwardsNft()
+
+    const vpnDepts = await this.prisma.department.findMany({
+      where: { vpnEnabled: true, vpnPrivateKey: { not: null } },
+      include: { vpnPeers: true }
+    })
+    for (const dept of vpnDepts) {
+      if (!dept.vpnPrivateKey || !dept.vpnPort || !dept.vpnSubnet) continue
+      const iface = wgInterfaceName(dept.id)
+      try {
+        await this.bringUpWireGuard(
+          iface,
+          dept.vpnPrivateKey,
+          dept.vpnPort,
+          dept.vpnSubnet,
+          dept.vpnPeers.map(p => ({ publicKey: p.publicKey, allowedIp: p.allowedIp })),
+          dept.bridgeName
+        )
+      } catch (err) {
+        debug.warn(`Failed to restore WireGuard VPN for department ${dept.name}:`, err)
+      }
+    }
+
+    await this.syncAllNftPolicies()
+    await this.syncVpnNftRules()
+    debug.info('Finished restoring department advanced networking')
   }
 
   async syncPortForwardsNft (): Promise<void> {
@@ -995,11 +1171,14 @@ export class DepartmentAdvancedNetworkService {
         // Ignore if already assigned
       }
       await execFileAsync('ip', ['link', 'set', 'up', 'dev', iface])
+      await this.syncVpnNftRules()
+      await this.syncAllNftPolicies()
       if (bridgeName) {
         debug.info(`WireGuard VPN ${iface} UP on UDP:${port} (${serverIp}) routing to ${bridgeName}`)
       }
     } catch (err) {
       debug.warn(`Could not bring up WireGuard interface ${iface}:`, err)
+      throw err
     } finally {
       await fs.unlink(tmpKeyFile).catch(() => {})
     }
@@ -1011,18 +1190,22 @@ export class DepartmentAdvancedNetworkService {
     } catch {
       // Already removed
     }
+    await this.syncVpnNftRules()
+    await this.syncAllNftPolicies()
   }
 
-  private async allocateNextVpnPort (): Promise<number> {
+  private async allocateNextVpnPort (excludePort?: number): Promise<number> {
     const used = await this.prisma.department.findMany({
       where: { vpnPort: { not: null } },
       select: { vpnPort: true }
     })
     const usedSet = new Set(used.map(u => u.vpnPort!))
-    for (let port = 51820; port < 52000; port++) {
-      if (!usedSet.has(port)) return port
+    if (excludePort) usedSet.add(excludePort)
+    for (let port = 51820; port < 52100; port++) {
+      if (usedSet.has(port)) continue
+      if (await isUdpPortAvailable(port)) return port
     }
-    throw new UserInputError('No available WireGuard ports')
+    throw new UserInputError('No available WireGuard UDP ports on this host')
   }
 
   private async allocateNextVpnSubnet (): Promise<string> {

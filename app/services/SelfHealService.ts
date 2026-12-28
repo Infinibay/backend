@@ -291,6 +291,14 @@ export class SelfHealService {
             }
           }
 
+          // Clean up any lingering hypervisor process / TAP before resetting DB state
+          try {
+            const { VMOperationsService } = await import('./VMOperationsService')
+            await new VMOperationsService(prisma).forcePowerOff(targetId)
+          } catch (cleanupErr) {
+            logger.warn(`SelfHealService: forcePowerOff cleanup warning for ${targetId}:`, cleanupErr)
+          }
+
           await prisma.machine.update({
             where: { id: targetId },
             data: { status: 'off' }
@@ -298,7 +306,7 @@ export class SelfHealService {
 
           return {
             success: true,
-            message: `Reset desktop "${vm.name}" to off.`,
+            message: `Cleaned up runtime state and reset desktop "${vm.name}" to off.`,
             fixedCount: 1
           }
         }

@@ -24,11 +24,13 @@ import { AuthenticationError, ForbiddenError } from '@utils/errors'
 import { clampTake } from '@utils/pagination'
 import { pubsub, TOPICS } from '@utils/pubsub'
 import {
+  AuditChainVerificationType,
   AuditCursorInput,
   AuditEventConnection,
   AuditEventFilterInput,
   AuditEventType
 } from '../types/AuditTypes'
+import { verifyAuditChain } from '@main/audit/verifyAuditChain'
 
 const DEFAULT_AUDIT_LIMIT = 50
 const MAX_AUDIT_LIMIT = 200
@@ -333,6 +335,23 @@ export class AuditResolver {
   @Can('audit:view')
   auditActionCatalog (): string[] {
     return ALL_AUDIT_ACTIONS
+  }
+
+  @Query(() => AuditChainVerificationType, {
+    description: 'Verify SHA-256 hash-chain integrity across persisted audit events.'
+  })
+  @Can('audit:view')
+  async verifyAuditChain (@Ctx() ctx: InfinibayContext): Promise<AuditChainVerificationType> {
+    requireUser(ctx)
+    const result = await verifyAuditChain(ctx.prisma)
+    return {
+      ok: result.ok,
+      checkedRows: result.checkedRows,
+      firstSeq: result.firstSeq,
+      lastSeq: result.lastSeq,
+      firstBrokenSeq: result.firstBrokenSeq,
+      reason: result.reason ?? null
+    }
   }
 
   @Subscription(() => AuditEventType, {

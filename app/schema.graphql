@@ -137,6 +137,16 @@ enum AuditActorType {
   USER
 }
 
+"""Cryptographic SHA-256 hash-chain integrity verification result."""
+type AuditChainVerificationType {
+  checkedRows: Int!
+  firstBrokenSeq: String
+  firstSeq: String
+  lastSeq: String
+  ok: Boolean!
+  reason: String
+}
+
 type AuditCursor {
   id: ID!
   timestamp: DateTimeISO!
@@ -2762,6 +2772,9 @@ type Query {
   userPermissionOverrides(userId: String!): [UserPermissionOverrideType!]!
   users(orderBy: UserOrderByInputType, pagination: PaginationInputType): [UserType!]!
   validateFirewallRule(input: CreateFirewallRuleInput!): ValidationResultType!
+
+  """Verify SHA-256 hash-chain integrity across persisted audit events."""
+  verifyAuditChain: AuditChainVerificationType!
   vmHealthCheckQueue(limit: Int = 20, machineId: ID, offset: Int = 0, status: String): [VMHealthCheckQueueType!]!
   vmHealthHistory(limit: Int = 20, machineId: ID!, offset: Int = 0): [VMHealthSnapshotType!]!
   vmHealthStats(machineId: ID!): VMHealthStatsType!
@@ -3197,6 +3210,7 @@ input SetUserPermissionOverrideInput {
 }
 
 type SetupStatusType {
+  accessToken: String
   completed: Boolean!
   devModeAdmin: Boolean!
   phase: String!

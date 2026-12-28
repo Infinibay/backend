@@ -335,8 +335,8 @@ export class PoolService {
     if (!pool) throw new Error(`Pool not found: ${poolId}`)
     if (pool.draining) throw new Error('Pool is draining — no new connections')
 
-    const { machine, outcome } = await this.acquireDesktop(pool, userId)
-    return await this.ensureBooted(machine, outcome)
+    const { machine, outcome, previousStatus } = await this.acquireDesktop(pool, userId)
+    return await this.ensureBooted(machine, outcome, previousStatus)
   }
 
   /**
@@ -355,10 +355,10 @@ export class PoolService {
   private async acquireDesktop (
     pool: Pool,
     userId: string
-  ): Promise<{ machine: Machine, outcome: 'assigned' | 'claimed' | 'spawned' }> {
+  ): Promise<{ machine: Machine, outcome: 'assigned' | 'claimed' | 'spawned', previousStatus?: string }> {
     const idleWhere: Prisma.MachineWhereInput = {
       poolId: pool.id,
-      status: { in: ['off', 'stopped', 'paused'] },
+      status: { in: ['off', 'stopped', 'paused', 'suspended'] },
       ...(pool.type === 'persistent' ? { userId: null } : {})
     }
     for (let attempt = 0; attempt < 5; attempt++) {
@@ -368,7 +368,7 @@ export class PoolService {
         const assigned = await this.prisma.machine.findFirst({
           where: { poolId: pool.id, userId, status: { not: 'archived' } }
         })
-        if (assigned) return { machine: assigned, outcome: 'assigned' }
+        if (assigned) return { machine: assigned, outcome: 'assigned', previousStatus: assigned.status }
       }
 
       const candidate = await this.prisma.machine.findFirst({
@@ -386,7 +386,7 @@ export class PoolService {
       })
       if (claim.count === 1) {
         const machine = await this.prisma.machine.findUnique({ where: { id: candidate.id } })
-        if (machine) return { machine, outcome: 'claimed' }
+        if (machine) return { machine, outcome: 'claimed', previousStatus: candidate.status }
       }
       // Lost to a concurrent checkout — loop and try another candidate.
     }
@@ -425,15 +425,27 @@ export class PoolService {
    */
   private async ensureBooted (
     machine: Machine,
-    outcome: 'assigned' | 'claimed' | 'spawned'
+    outcome: 'assigned' | 'claimed' | 'spawned',
+    previousStatus?: string
   ): Promise<Machine> {
     if (outcome === 'spawned') return machine
     if (machine.status === 'running') return machine
 
-    // A crash between the acquireDesktop claim ('starting') and a successful start
-    // strands the desktop in 'starting'. That is recovered at the next boot by
-    // reconcilePoolStatusesOnStartup (stale 'starting' past STARTING_TTL -> 'off').
-    const result = await new VMOperationsService(this.prisma).startMachine(machine.id)
+    const vmOps = new VMOperationsService(this.prisma)
+    const wasSuspended = previousStatus === 'suspended' || previousStatus === 'paused' ||
+      machine.status === 'suspended' || machine.status === 'paused'
+
+    // Wake suspended/paused VMs via resumeMachine (falls back to startMachine if VM process exited).
+    let result = wasSuspended
+      ? await vmOps.resumeMachine(machine.id)
+      : await vmOps.startMachine(machine.id)
+
+    if (!result.success && wasSuspended) {
+      this.debug.warn(`resumeMachine failed for pooled VM ${machine.id} (${result.error}); falling back to startMachine`)
+      await this.prisma.machine.update({ where: { id: machine.id }, data: { status: 'off' } }).catch(() => {})
+      result = await vmOps.startMachine(machine.id)
+    }
+
     if (!result.success) {
       if (outcome === 'claimed') {
         await this.prisma.machine
@@ -444,8 +456,6 @@ export class PoolService {
       }
       throw new Error(`Failed to start pooled desktop ${machine.id}: ${result.error ?? 'unknown error'}`)
     }
-    // The successful start emits its own vms:power_on event via infinization's
-    // QMP handler, so there's nothing to broadcast here.
     return machine
   }
 
@@ -553,7 +563,14 @@ function generatePlaceholderPassword (): string {
   return out
 }
 
-function inferOsEnumFromTemplate (t: { name: string | null; description: string | null }): OsEnum | null {
+function inferOsEnumFromTemplate (t: { osType?: string | null; name: string | null; description: string | null }): OsEnum | null {
+  const explicit = (t.osType ?? '').trim().toLowerCase()
+  if (explicit === 'windows11' || explicit === 'win11') return OsEnum.WINDOWS11
+  if (explicit === 'windows10' || explicit === 'win10') return OsEnum.WINDOWS10
+  if (explicit === 'ubuntu' || explicit.startsWith('ubuntu-')) return OsEnum.UBUNTU
+  if (explicit === 'fedora' || explicit.startsWith('fedora-')) return OsEnum.FEDORA
+  if (explicit === 'rhel' || explicit === 'rocky' || explicit === 'alma') return OsEnum.FEDORA
+
   const s = `${t.name ?? ''} ${t.description ?? ''}`.toLowerCase()
   if (s.includes('windows 11') || s.includes('windows11') || s.includes('win11')) return OsEnum.WINDOWS11
   if (s.includes('windows 10') || s.includes('windows10') || s.includes('win10')) return OsEnum.WINDOWS10

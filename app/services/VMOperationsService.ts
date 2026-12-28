@@ -293,12 +293,21 @@ export class VMOperationsService {
       }
     }
     const startConfig = Object.keys(startConfigObj).length > 0 ? startConfigObj : undefined
-    return this.runOperation(
+    const res = await this.runOperation(
       machineId, 'Starting', 'Machine started successfully', 'Failed to start machine',
       // Only pass a config when there is one, so the default call shape (and the
       // single-node behavior) is byte-for-byte unchanged when the opt-out is unset.
       (infinization) => startConfig ? infinization.startVM(machineId, startConfig) : infinization.startVM(machineId)
     )
+    if (res.success && placement?.departmentId) {
+      // Ensure newly attached TAP inherits department L2 bridge port isolation if enabled
+      import('./network/DepartmentAdvancedNetworkService')
+        .then(({ DepartmentAdvancedNetworkService }) =>
+          new DepartmentAdvancedNetworkService(this.prisma).syncAllNftPolicies()
+        )
+        .catch(() => {})
+    }
+    return res
   }
 
   /**

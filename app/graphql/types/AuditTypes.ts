@@ -180,3 +180,24 @@ export class AuditEventConnection {
   @Field(() => Int, { nullable: true, description: 'Exact matching event count.' })
     totalCount?: number | null
 }
+
+@ObjectType({ description: 'Cryptographic SHA-256 hash-chain integrity verification result.' })
+export class AuditChainVerificationType {
+  @Field(() => Boolean)
+    ok!: boolean
+
+  @Field(() => Int)
+    checkedRows!: number
+
+  @Field(() => String, { nullable: true })
+    firstSeq?: string | null
+
+  @Field(() => String, { nullable: true })
+    lastSeq?: string | null
+
+  @Field(() => String, { nullable: true })
+    firstBrokenSeq?: string | null
+
+  @Field(() => String, { nullable: true })
+    reason?: string | null
+}

@@ -481,8 +481,11 @@ export class SnapshotServiceV2 {
   private getDiskPath (internalName: string): string {
     const diskDir = getCoreDiskDir('/var/lib/infinibay/disks')
 
-    // Try common naming patterns
+    // Try Hyperion .hdi first (current default) then legacy .qcow2 patterns
     const patterns = [
+      `${internalName}.hdi`,
+      `${internalName}-main.hdi`,
+      `${internalName}-0.hdi`,
       `${internalName}.qcow2`,
       `${internalName}-main.qcow2`,
       `${internalName}-0.qcow2`
@@ -495,8 +498,8 @@ export class SnapshotServiceV2 {
       }
     }
 
-    // Default to the base pattern
-    return path.join(diskDir, `${internalName}.qcow2`)
+    // Default to the base .hdi pattern
+    return path.join(diskDir, `${internalName}.hdi`)
   }
 
   // NOTE: there is intentionally no snapshot-metadata store. qemu-img internal

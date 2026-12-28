@@ -7,11 +7,13 @@ import {
   , Ctx
 } from 'type-graphql'
 import bcrypt from 'bcrypt'
+import jwt from 'jsonwebtoken'
 import { InfinibayContext, requireUser } from '@utils/context'
 import { ForbiddenError, UserInputError } from '@utils/errors'
 import { invalidateSetupCache } from '@utils/setupState'
+import { getJWTSecret, setAuthCookies } from '@utils/jwtAuth'
 import { LocalNodeRegistrationService } from '@services/node/LocalNodeRegistrationService'
-import { revokeAllForUser } from '@services/auth/RefreshTokenService'
+import { ACCESS_TOKEN_TTL_SECONDS, issueRefreshToken, REFRESH_TOKEN_TTL_DAYS, revokeAllForUser } from '@services/auth/RefreshTokenService'
 
 import { DyummyType, SetupStatusType, SetupStepType } from './type'
 
@@ -160,16 +162,42 @@ export class SetupResolver implements SetupResolverInterface {
 
     const hashed = await bcrypt.hash(newPassword, parseInt(process.env.BCRYPT_ROUNDS || '10', 10))
 
+    // Truncate revocation timestamp to the previous whole second so a freshly
+    // signed JWT issued right after (whose `iat` has 1-second resolution) is
+    // strictly newer than `tokenInvalidatedAt`, while all prior tokens are revoked.
+    const revokedAt = new Date(Math.floor(Date.now() / 1000) * 1000 - 1000)
+
     await ctx.prisma.$transaction([
       ctx.prisma.user.update({
         where: { id: user.id },
-        data: { password: hashed, tokenInvalidatedAt: new Date() }
+        data: { password: hashed, tokenInvalidatedAt: revokedAt }
       }),
       ctx.prisma.appSettings.update({ where: { id: APP_SETTINGS_ID }, data: { devModeAdmin: false } })
     ])
     await revokeAllForUser(ctx.prisma, user.id)
 
-    return await buildSetupStatus(ctx.prisma, true)
+    // Re-issue fresh access + refresh tokens so Steps 1-5 of /setup stay authenticated.
+    const freshToken = jwt.sign(
+      { userId: user.id, userRole: user.role },
+      getJWTSecret(),
+      { expiresIn: ACCESS_TOKEN_TTL_SECONDS }
+    )
+    const refresh = await issueRefreshToken(ctx.prisma, user.id)
+    if (ctx.res) {
+      setAuthCookies(
+        ctx.res,
+        {
+          accessToken: freshToken,
+          refreshToken: refresh.token,
+          accessTokenMaxAgeSeconds: ACCESS_TOKEN_TTL_SECONDS,
+          refreshTokenMaxAgeSeconds: REFRESH_TOKEN_TTL_DAYS * 24 * 60 * 60
+        },
+        ctx.req
+      )
+    }
+
+    const status = await buildSetupStatus(ctx.prisma, true)
+    return { ...status, accessToken: freshToken }
   }
 }
 

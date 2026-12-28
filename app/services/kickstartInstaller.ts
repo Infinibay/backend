@@ -32,6 +32,7 @@ export class KickstartInstaller extends UnattendedManagerBase {
   private username: string
   private password: string
   private applications: Application[]
+  private scripts: any[] = []
   private vmId: string = ''
   private locale: string
   private keyboard: string
@@ -48,7 +49,7 @@ export class KickstartInstaller extends UnattendedManagerBase {
     locale?: string,
     keyboard?: string,
     timezone?: string,
-    opts: { osProfile?: OsProfile } = {}
+    opts: { osProfile?: OsProfile; scripts?: any[] } = {}
   ) {
     super()
     this.debug.debug('Initializing KickstartInstaller')
@@ -57,6 +58,7 @@ export class KickstartInstaller extends UnattendedManagerBase {
       throw new Error('Username and password are required')
     }
     this.osProfile = opts.osProfile
+    this.scripts = Array.isArray(opts.scripts) ? opts.scripts : []
     // RHEL-family ISO (fedora / rhel / rocky / alma / centos): name by family.
     const family = opts.osProfile?.family === 'rhel' ? 'rhel' : 'fedora'
     this.isoPath = path.join(path.join(process.env.INFINIBAY_BASE_DIR ?? '/opt/infinibay', 'iso'), `${family}.iso`)
@@ -163,21 +165,27 @@ export class KickstartInstaller extends UnattendedManagerBase {
   }
 
   public async generateApplicationsConfig (): Promise<string> {
-    if (!this.applications || this.applications.length === 0) {
+    const hasApps = Array.isArray(this.applications) && this.applications.length > 0
+    const hasScripts = Array.isArray(this.scripts) && this.scripts.length > 0
+    if (!hasApps && !hasScripts) {
       return ''
     }
 
     // Filter applications compatible with RedHat/Fedora
-    const redHatApps = this.applications.filter(app =>
+    const redHatApps = (this.applications || []).filter(app =>
       app.os.includes('redhat') || app.os.includes('fedora')
     )
+    const linuxScripts = (this.scripts || []).filter((s: any) => {
+      const target = String(s?.targetOs || s?.os || 'linux').toLowerCase()
+      return !target.includes('windows') && typeof s?.content === 'string' && s.content.trim().length > 0
+    })
 
-    if (redHatApps.length === 0) {
+    if (redHatApps.length === 0 && linuxScripts.length === 0) {
       return ''
     }
 
     let postInstallScript = '%post --log=/root/ks-post-apps.log\n'
-    postInstallScript += 'echo "Starting application installation..."\n\n'
+    postInstallScript += 'echo "Starting application & first-boot script provisioning..."\n\n'
 
     let hasCommands = false
 
@@ -193,11 +201,23 @@ export class KickstartInstaller extends UnattendedManagerBase {
       }
     })
 
+    if (linuxScripts.length > 0) {
+      hasCommands = true
+      postInstallScript += 'mkdir -p /opt/infinibay/firstboot-scripts\n'
+      linuxScripts.forEach((script: any, idx: number) => {
+        const safeName = String(script.name || `script-${idx}`).replace(/[^a-zA-Z0-9._-]/g, '_')
+        const b64 = Buffer.from(String(script.content), 'utf8').toString('base64')
+        const dest = `/opt/infinibay/firstboot-scripts/${String(idx).padStart(2, '0')}-${safeName}.sh`
+        postInstallScript += `echo "Running first-boot script ${safeName}..."\n`
+        postInstallScript += `echo "${b64}" | base64 -d > "${dest}" && chmod +x "${dest}" && bash "${dest}" || echo "Script ${safeName} exited non-zero"\n\n`
+      })
+    }
+
     if (!hasCommands) {
       postInstallScript += 'echo "No compatible applications found or install commands missing."\n'
     }
 
-    postInstallScript += 'echo "Application installation finished."\n'
+    postInstallScript += 'echo "Application & script provisioning finished."\n'
     postInstallScript += '%end\n'
 
     return postInstallScript

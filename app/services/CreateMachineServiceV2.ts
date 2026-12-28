@@ -864,7 +864,7 @@ export class CreateMachineServiceV2 {
       case 'cloud-init':
         return new CloudInitInstaller(safeUsername, password, applications, machine.id, scripts, { osProfile: profile, locale, keyboard, timezone })
       case 'kickstart':
-        return new KickstartInstaller(safeUsername, password, applications, machine.id, locale, keyboard, timezone, { osProfile: profile })
+        return new KickstartInstaller(safeUsername, password, applications, machine.id, locale, keyboard, timezone, { osProfile: profile, scripts })
       default:
         this.debug.warn(`Unsupported install mechanism for OS: ${effectiveOs}`)
         return null

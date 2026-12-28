@@ -809,6 +809,14 @@ export class DepartmentNetworkService {
       }
     }
 
+    // Restore IP/DNS filters, port forwards, L2/L3 isolation, air-gap policies, and WireGuard VPNs
+    try {
+      const { DepartmentAdvancedNetworkService } = await import('./DepartmentAdvancedNetworkService')
+      await new DepartmentAdvancedNetworkService(this.prisma).restoreAllAdvancedNetworking()
+    } catch (error) {
+      debug.error(`Failed to restore department advanced networking: ${error}`)
+    }
+
     debug.info('Finished restoring department networks')
   }
 
