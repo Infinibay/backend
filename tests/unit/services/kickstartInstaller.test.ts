@@ -403,6 +403,81 @@ menuentry "Fedora" {
         'utf-8'
       )
     })
+
+    it('should force default="0" and use hd:LABEL when volumeId is provided', async () => {
+      const grubCfgContent = [
+        'set default="1"',
+        'set timeout=60',
+        'menuentry "Install Fedora 45" {',
+        '  linux /images/pxeboot/vmlinuz inst.stage2=hd:LABEL=Fedora-S-dvd-x86_64-45 rd.live.check quiet',
+        '}'
+      ].join('\n')
+      mockReadFile.mockResolvedValue(grubCfgContent)
+
+      const testManager = new KickstartInstaller('user', 'pass', [])
+      await testManager['modifyGrubConfigForKickstart']('/EFI/BOOT/grub.cfg', 'Fedora-S-dvd-x86_64-45')
+
+      const written = mockWriteFile.mock.calls[0][1] as string
+      expect(written).toContain('set default="0"')
+      expect(written).toContain('set timeout=3')
+      expect(written).not.toContain('rd.live.check')
+      expect(written).toContain('inst.ks=hd:LABEL=Fedora-S-dvd-x86_64-45:/ks.cfg')
+      expect(written).toContain('inst.stage2=hd:LABEL=Fedora-S-dvd-x86_64-45')
+    })
+  })
+
+  describe('generateHeliosLinuxConfig', () => {
+    it('should include Helios first-boot installer, hwdb branding, and infinigpu-smi', () => {
+      const cfg = manager['generateHeliosLinuxConfig']('http://10.0.0.1:4000/install-logs')
+      expect(cfg).toContain('%post --log=/root/helios-setup.log')
+      expect(cfg).toContain('0x1110')
+      expect(cfg).toContain('/helios/guest-linux/helios-guest-linux.tar.gz')
+      expect(cfg).toContain("--user 'testuser' --global-zink")
+      expect(cfg).toContain('helios-guest-install.service')
+      expect(cfg).toContain('99-infinigpu.hwdb')
+      expect(cfg).toContain('/usr/local/bin/infinigpu-smi')
+      expect(cfg).toContain('%end')
+    })
+  })
+
+  describe('patchFatFilesInPlace', () => {
+    it('should patch EFI/BOOT/grub.cfg inside a FAT16 partition image in place', () => {
+      // Minimal valid FAT16 image: 1 reserved sector, 1 FAT (1 sector), 1 root dir sector (16 entries),
+      // cluster size = 1 sector (512 bytes).
+      const bytesPerSector = 512
+      const fat = Buffer.alloc(16 * bytesPerSector)
+      fat.writeUInt16LE(bytesPerSector, 11) // bytesPerSector
+      fat.writeUInt8(1, 13)                 // sectorsPerCluster
+      fat.writeUInt16LE(1, 14)              // reservedSectors
+      fat.writeUInt8(1, 16)                 // numFats
+      fat.writeUInt16LE(16, 17)             // rootEntryCount (1 sector)
+      fat.writeUInt16LE(1, 22)              // fatSize16
+
+      // First data sector = 1 + 1 + 1 = 3. Cluster N -> sector 3 + (N - 2).
+      const writeEntry = (dirOff: number, name83: string, attr: number, cluster: number, size: number) => {
+        fat.write(name83.padEnd(11, ' '), dirOff, 11, 'ascii')
+        fat.writeUInt8(attr, dirOff + 11)
+        fat.writeUInt16LE(cluster, dirOff + 26)
+        fat.writeUInt32LE(size, dirOff + 28)
+      }
+
+      // Root dir at sector 2: EFI -> cluster 2 (sector 3)
+      writeEntry(2 * bytesPerSector, 'EFI        ', 0x10, 2, 0)
+      // EFI dir at cluster 2 (sector 3): BOOT -> cluster 3 (sector 4)
+      writeEntry(3 * bytesPerSector, 'BOOT       ', 0x10, 3, 0)
+      // BOOT dir at cluster 3 (sector 4): GRUB.CFG -> cluster 4 (sector 5), orig size 200
+      writeEntry(4 * bytesPerSector, 'GRUB    CFG', 0x20, 4, 200)
+      fat.write('set timeout=60\n', 5 * bytesPerSector, 'utf8')
+
+      const stub = Buffer.from("search --no-floppy --set=root -l 'Fedora-S-dvd-x86_64-45'\nconfigfile /EFI/BOOT/grub.cfg\n", 'utf8')
+      const count = (manager as any).patchFatFilesInPlace(fat, ['EFI/BOOT/grub.cfg'], stub)
+
+      expect(count).toBe(1)
+      const patched = fat.subarray(5 * bytesPerSector, 5 * bytesPerSector + 200).toString('utf8')
+      expect(patched).toContain("search --no-floppy --set=root -l 'Fedora-S-dvd-x86_64-45'")
+      expect(patched).toContain('configfile /EFI/BOOT/grub.cfg')
+      expect(patched).not.toContain('set timeout=60')
+    })
   })
 
   describe('modifyIsolinuxConfigForKickstart', () => {
@@ -569,16 +644,13 @@ fedoraVersion: ${data.fedoraVersion}
       expect(mockLog).toHaveBeenCalledWith(expect.stringContaining('Invalid keyboard'))
     })
 
-    it('should use default timezone when empty', async () => {
-      // Constructor defaults empty string to 'America/New_York', so timezone is never empty in generateConfig
-      // Instead, verify the constructor handles the default correctly
+    it('should use default timezone UTC when empty', async () => {
       const testManager = new KickstartInstaller('user', 'pass', [], 'vm-123', 'en_US', 'us', '')
       jest.spyOn(testManager as any, 'extractFedoraVersionFromISO').mockResolvedValue('43')
 
       await testManager.generateConfig()
 
-      // The constructor replaces empty timezone with 'America/New_York'
-      expect(testManager['timezone']).toBe('America/New_York')
+      expect(testManager['timezone']).toBe('UTC')
     })
 
     it('should throw error when template file is missing', async () => {

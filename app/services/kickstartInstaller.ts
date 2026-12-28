@@ -124,8 +124,9 @@ export class KickstartInstaller extends UnattendedManagerBase {
     const installLogUrl = this.vmId ? buildInstallLogUrl(this.vmId) : ''
     const applicationsPostCommands = await this.generateApplicationsConfig()
     const infiniServicePostCommands = this.generateInfiniServiceConfig(installLogUrl)
+    const heliosPostCommands = this.generateHeliosLinuxConfig(installLogUrl)
     const fedoraVersion = await this.extractFedoraVersionFromISO()
-    this.debug.debug(`Applications and InfiniService post commands generated (Fedora ${fedoraVersion})`)
+    this.debug.debug(`Applications, InfiniService, and Helios post commands generated (Fedora ${fedoraVersion})`)
 
     // Initialize Eta template engine
     // IMPORTANT: autoEscape must be false for shell scripts (we don't want HTML escaping)
@@ -149,6 +150,7 @@ export class KickstartInstaller extends UnattendedManagerBase {
         fedoraVersion,
         applicationsPostCommands,
         infiniServicePostCommands,
+        heliosPostCommands,
         installLogUrl
       })
 
@@ -232,7 +234,8 @@ export class KickstartInstaller extends UnattendedManagerBase {
 }`
       : 'report_install_log() { :; }'
 
-    // Build a robust post-install script with network waiting and retries
+    // Build a robust post-install script that installs a reusable bootstrap script +
+    // first-boot systemd retry unit, then runs it immediately in %post as a fast path.
     const postInstallScript = `%post --log=/root/infiniservice-install.log
 ${reportHelper}
 report_install_log "infiniservice" "Starting InfiniService installation" "info"
@@ -240,125 +243,293 @@ echo "=== Starting InfiniService Installation ==="
 echo "Timestamp: $(date)"
 echo "VM ID: ${this.vmId}"
 
-# Resolve the backend at runtime from the VM's DEFAULT GATEWAY (= the department
-# bridge IP, where the backend binds :${backendPort}); it is on the same L2 segment
-# and always reachable, unlike APP_HOST (the host LAN IP) which is NOT routable
-# from the VM's isolated department network. Fall back to the configured host only
-# when there is no default route.
-GW="\$(ip route 2>/dev/null | awk '/^default/{print \$3; exit}')"
+cat > /usr/local/bin/infinibay-install-infiniservice.sh << 'INFINISERVICE_BOOTSTRAP_EOF'
+#!/bin/bash
+set -o pipefail
+
+LOG_FILE="/var/log/infiniservice_install.log"
+log_msg() {
+    echo "$(date '+%Y-%m-%d %H:%M:%S') - $1" | tee -a "$LOG_FILE"
+}
+
+if [ -x /opt/infiniservice/infiniservice ] && [ -f /etc/systemd/system/infiniservice.service ]; then
+    log_msg "InfiniService already installed; ensuring service is enabled/active"
+    systemctl enable infiniservice.service 2>/dev/null || true
+    if [ -d /run/systemd/system ]; then
+        systemctl start infiniservice.service 2>/dev/null || true
+        systemctl disable infiniservice-install.service 2>/dev/null || true
+    fi
+    exit 0
+fi
+
+GW="$(ip route 2>/dev/null | awk '/^default/{print $3; exit}')"
 BACKEND_HOST="\${GW:-${fallbackHost}}"
 BASE_URL="http://\${BACKEND_HOST}:${backendPort}"
-echo "Backend URL: \$BASE_URL (gateway=\${GW:-none})"
+log_msg "Backend URL: $BASE_URL (gateway=\${GW:-none})"
 
-# Function to wait for network connectivity
 wait_for_network() {
     local max_attempts=\${1:-30}
     local delay=\${2:-2}
-
-    echo "Waiting for network connectivity..."
     for attempt in $(seq 1 $max_attempts); do
-        echo "Network check attempt $attempt/$max_attempts"
-
-        # Check if we have an IP address (non-loopback)
         if ip -4 addr show scope global | grep -q "inet "; then
-            echo "IP address assigned"
-
-            # Test DNS resolution
-            if getent hosts \$BACKEND_HOST >/dev/null 2>&1 || ping -c 1 -W 2 8.8.8.8 >/dev/null 2>&1; then
-                echo "Network connectivity confirmed"
+            if getent hosts "$BACKEND_HOST" >/dev/null 2>&1 || ping -c 1 -W 2 "$BACKEND_HOST" >/dev/null 2>&1 || ping -c 1 -W 2 8.8.8.8 >/dev/null 2>&1; then
+                log_msg "Network connectivity confirmed (attempt $attempt)"
                 return 0
             fi
         fi
-
-        sleep $delay
+        sleep "$delay"
     done
-
-    echo "Network connectivity check failed after $max_attempts attempts"
+    log_msg "Network connectivity check failed after $max_attempts attempts"
     return 1
 }
 
-# Function to download with retries
 download_with_retry() {
-    local url="\$1"
-    local output="\$2"
-    local description="\$3"
+    local url="$1"
+    local output="$2"
+    local description="$3"
     local max_retries=5
     local retry_delay=3
-
     for attempt in $(seq 1 $max_retries); do
-        echo "Downloading $description (attempt $attempt/$max_retries)..."
-        if curl -f -s --connect-timeout 10 --max-time 120 -o "\$output" "\$url"; then
-            echo "[OK] Downloaded $description successfully"
+        log_msg "Downloading $description (attempt $attempt/$max_retries)..."
+        if curl -f -s --connect-timeout 10 --max-time 120 -o "$output" "$url"; then
+            log_msg "[OK] Downloaded $description"
             return 0
         fi
-        echo "Download failed, retrying in \${retry_delay}s..."
-        sleep \$retry_delay
+        sleep "$retry_delay"
     done
-
-    echo "[FAIL] Failed to download $description after $max_retries attempts"
+    log_msg "[FAIL] Failed to download $description"
     return 1
 }
 
-# Wait for network
 if ! wait_for_network 30 2; then
-    echo "[FAIL] Network not available, skipping InfiniService installation"
-    echo "InfiniService can be installed manually later"
-    exit 0
+    exit 1
 fi
 
-# Log network state
-echo "=== Network State ==="
-ip addr show
-ip route show
-cat /etc/resolv.conf
-echo "===================="
-
-# Create temp directory
 mkdir -p /tmp/infiniservice
-cd /tmp/infiniservice
+cd /tmp/infiniservice || exit 1
 
-# Download InfiniService binary with retry
 if ! download_with_retry "\${BASE_URL}/infiniservice/linux/binary" "infiniservice" "InfiniService binary"; then
-    echo "[FAIL] Could not download InfiniService binary"
-    echo "InfiniService can be installed manually later"
     cd / && rm -rf /tmp/infiniservice
-    exit 0
+    exit 1
 fi
 
-# Download installation script with retry
 if ! download_with_retry "\${BASE_URL}/infiniservice/linux/script" "install-linux.sh" "InfiniService installation script"; then
-    echo "[FAIL] Could not download installation script"
-    echo "InfiniService can be installed manually later"
     cd / && rm -rf /tmp/infiniservice
-    exit 0
+    exit 1
 fi
 
-# Make files executable
 chmod +x infiniservice install-linux.sh
 
-# Provide the per-VM HMAC secret to the installer (root-only EnvironmentFile).
 ${agentSecretExport}
 
-# Run installation script with VM ID
-echo "Installing InfiniService with VM ID: ${this.vmId}"
-if ./install-linux.sh normal "${this.vmId}"; then
-    echo "[OK] InfiniService installed successfully"
+log_msg "Installing InfiniService with VM ID: ${this.vmId}"
+if ./install-linux.sh normal "${this.vmId}" >>"$LOG_FILE" 2>&1; then
+    log_msg "[OK] InfiniService installed successfully"
+    cd / && rm -rf /tmp/infiniservice
+    if [ -d /run/systemd/system ]; then
+        systemctl disable infiniservice-install.service 2>/dev/null || true
+    fi
+    exit 0
+else
+    log_msg "[FAIL] install-linux.sh returned non-zero"
+    cd / && rm -rf /tmp/infiniservice
+    exit 1
+fi
+INFINISERVICE_BOOTSTRAP_EOF
+chmod 700 /usr/local/bin/infinibay-install-infiniservice.sh
+
+cat > /etc/systemd/system/infiniservice-install.service << 'INFINISERVICE_UNIT_EOF'
+[Unit]
+Description=Install Infinibay InfiniService agent (first boot fallback)
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/usr/local/bin/infinibay-install-infiniservice.sh
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/infinibay-install-infiniservice.sh
+TimeoutStartSec=300
+
+[Install]
+WantedBy=multi-user.target
+INFINISERVICE_UNIT_EOF
+
+restorecon -F /usr/local/bin/infinibay-install-infiniservice.sh /etc/systemd/system/infiniservice-install.service 2>/dev/null || true
+systemctl enable infiniservice-install.service || true
+
+# Fast path: attempt install right now inside Anaconda %post (non-fatal; first-boot unit retries on failure).
+if /usr/local/bin/infinibay-install-infiniservice.sh; then
+    echo "[OK] InfiniService installed in %post"
+    systemctl disable infiniservice-install.service 2>/dev/null || true
+    rm -f /usr/local/bin/infinibay-install-infiniservice.sh
     report_install_log "infiniservice" "InfiniService installed successfully" "info"
 else
-    echo "[WARN] InfiniService installation script returned non-zero"
-    echo "Check /var/log for more details"
-    report_install_log "infiniservice" "InfiniService installation script returned non-zero" "warn"
+    echo "[WARN] InfiniService install in %post failed; first-boot service will retry"
+    report_install_log "infiniservice" "InfiniService install deferred to first boot" "warn"
 fi
 
-# Clean up temp files
-cd /
-rm -rf /tmp/infiniservice
-
-echo "=== InfiniService Installation Completed ==="
+echo "=== InfiniService Installation Section Completed ==="
 %end
 `
 
     return postInstallScript
+  }
+
+  /**
+   * Generates a Kickstart %post section that installs InfiniGPU branding/CLI
+   * (`99-infinigpu.hwdb`, `/usr/local/bin/infinigpu-smi`) and a first-boot systemd
+   * oneshot (`helios-guest-install.service`) that detects an attached Helios ivshmem
+   * BAR2 device (`1af4:1110`), downloads `helios-guest-linux.tar.gz` from the backend,
+   * and runs `install-helios-guest.sh --user <username> --global-zink`.
+   *
+   * Running Helios installation on first boot (rather than inside the Anaconda chroot)
+   * ensures `uname -r` matches the installed Fedora kernel so DKMS builds `helios_shm.ko`
+   * against the exact running kernel headers and `helios-guest-agent.service` starts live.
+   */
+  private generateHeliosLinuxConfig (installLogUrl: string = ''): string {
+    const backendPort = process.env.PORT || '4000'
+    const fallbackHost = process.env.APP_HOST || 'localhost'
+    const safeUser = this.username.replace(/'/g, "'\\''")
+
+    const reportHelper = installLogUrl
+      ? `report_install_log() {
+    local phase="\$1"
+    local message="\$2"
+    local level="\${3:-info}"
+    curl -fsS --connect-timeout 3 --max-time 5 -X POST -H "Content-Type: application/json" \\
+      -d "{\\"phase\\":\\"\${phase}\\",\\"level\\":\\"\${level}\\",\\"source\\":\\"fedora\\",\\"message\\":\\"\${message}\\"}" \\
+      "${installLogUrl}" >/dev/null 2>&1 || true
+}`
+      : 'report_install_log() { :; }'
+
+    return `%post --log=/root/helios-setup.log
+echo "=== Configuring InfiniGPU branding & Helios Linux first-boot installer ==="
+
+# InfiniGPU PCI hwdb branding & infinigpu-smi CLI (parity with Ubuntu post_install)
+mkdir -p /etc/udev/hwdb.d
+cat > /etc/udev/hwdb.d/99-infinigpu.hwdb << 'HWDB_EOF'
+# Infinibay InfiniGPU PCI branding override
+pci:v00001AF4d00001050*
+ ID_VENDOR_FROM_DATABASE=Infinibay
+ ID_MODEL_FROM_DATABASE=InfiniGPU Shared Accelerator
+HWDB_EOF
+systemd-hwdb update 2>/dev/null || udevadm hwdb --update 2>/dev/null || true
+
+cat > /usr/local/bin/infinigpu-smi << 'SMI_EOF'
+#!/usr/bin/env python3
+import json, os, subprocess, sys, urllib.request
+def gw():
+    try:
+        out = subprocess.check_output(["ip", "route", "show", "default"], text=True)
+        p = out.split()
+        return p[p.index("via") + 1] if "via" in p else "127.0.0.1"
+    except Exception:
+        return "127.0.0.1"
+url = os.environ.get("INFINIGPU_HOST_HTTP_URL", "").strip()
+if not url:
+    h = os.environ.get("INFINIGPU_HOST", "").split(":")[0] or gw()
+    url = f"http://{h}:9444/telemetry"
+elif not url.endswith("/telemetry"):
+    url = url.rstrip("/") + "/telemetry"
+data = json.loads(urllib.request.urlopen(url, timeout=3).read().decode())
+if "--json" in sys.argv:
+    print(json.dumps(data, indent=2)); sys.exit(0)
+print("ID | GPU Model                | VRAM Used / Usable   | Util | Temp | VMs")
+for g in data.get("gpus", []):
+    u = g.get("vram_usable_mb") or g.get("vram_total_mb", 0)
+    print(f"{g.get('gpu_index',0):<2} | {str(g.get('name','InfiniGPU'))[:24]:<24} | {g.get('vram_used_mb',0)/1024:.1f} / {u/1024:.1f} GiB      | {g.get('utilization_pct',0):>3}% | {g.get('temperature_c',0):>3}C | {g.get('active_vms',0)}/{g.get('max_vms',0)}")
+SMI_EOF
+chmod 755 /usr/local/bin/infinigpu-smi
+
+cat > /usr/local/bin/infinibay-install-helios.sh << 'HELIOS_INSTALL_EOF'
+#!/bin/bash
+set -o pipefail
+
+LOG_FILE="/var/log/helios_guest_install.log"
+log_message() {
+    echo "$(date '+%Y-%m-%d %H:%M:%S') - $1" | tee -a "$LOG_FILE"
+}
+${reportHelper}
+
+# Only install when a Helios ivshmem BAR2 device (PCI 1af4:1110) is present, so
+# non-GPU VMs skip cleanly without altering their Vulkan/GL stack.
+if ! grep -rqi "0x1110" /sys/bus/pci/devices/*/device 2>/dev/null; then
+    log_message "No Helios ivshmem device (1af4:1110) detected; skipping Helios guest install"
+    systemctl disable helios-guest-install.service 2>/dev/null || true
+    exit 0
+fi
+
+GW="$(ip route 2>/dev/null | awk '/^default/{print $3; exit}')"
+BACKEND_HOST="\${GW:-${fallbackHost}}"
+BASE_URL="http://\${BACKEND_HOST}:${backendPort}"
+URL="\${BASE_URL}/helios/guest-linux/helios-guest-linux.tar.gz"
+log_message "=== Starting Helios Linux guest installation from $URL ==="
+report_install_log "gpu" "Installing Helios Linux GPU guest stack" "info"
+
+mkdir -p /tmp/helios-guest-install
+cd /tmp/helios-guest-install || exit 1
+
+DOWNLOADED=0
+for attempt in 1 2 3 4 5; do
+    if curl -fsS --connect-timeout 10 --max-time 180 -o helios-guest-linux.tar.gz "$URL" 2>>"$LOG_FILE"; then
+        DOWNLOADED=1
+        break
+    fi
+    log_message "[WARN] download attempt $attempt failed; retrying..."
+    sleep $((attempt * 3))
+done
+
+if [ "$DOWNLOADED" -ne 1 ]; then
+    log_message "[FAIL] could not download helios-guest-linux.tar.gz"
+    report_install_log "gpu" "Failed to download Helios Linux guest bundle" "warn"
+    exit 1
+fi
+
+tar -xzf helios-guest-linux.tar.gz >>"$LOG_FILE" 2>&1 || exit 1
+INSTALLER="$(find . -maxdepth 3 -name install-helios-guest.sh | head -n 1)"
+if [ -z "$INSTALLER" ]; then
+    log_message "[FAIL] install-helios-guest.sh not found in bundle"
+    exit 1
+fi
+chmod +x "$INSTALLER"
+
+if "$INSTALLER" --user '${safeUser}' --global-zink >>"$LOG_FILE" 2>&1; then
+    log_message "[OK] Helios Linux guest stack installed"
+    report_install_log "gpu" "Helios Linux GPU guest stack installed successfully" "info"
+else
+    log_message "[FAIL] install-helios-guest.sh failed"
+    report_install_log "gpu" "Helios Linux GPU guest installation failed" "warn"
+    exit 1
+fi
+
+cd /
+rm -rf /tmp/helios-guest-install
+systemctl disable helios-guest-install.service 2>/dev/null || true
+log_message "=== Helios Linux guest installation completed ==="
+HELIOS_INSTALL_EOF
+chmod 755 /usr/local/bin/infinibay-install-helios.sh
+
+cat > /etc/systemd/system/helios-guest-install.service << 'HELIOS_UNIT_EOF'
+[Unit]
+Description=Install Infinibay Helios Linux GPU guest stack (first boot)
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/usr/local/bin/infinibay-install-helios.sh
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/infinibay-install-helios.sh
+TimeoutStartSec=900
+
+[Install]
+WantedBy=multi-user.target
+HELIOS_UNIT_EOF
+
+restorecon -F /usr/local/bin/infinigpu-smi /usr/local/bin/infinibay-install-helios.sh /etc/systemd/system/helios-guest-install.service 2>/dev/null || true
+systemctl enable helios-guest-install.service || true
+echo "=== Helios first-boot installer configured ==="
+%end
+`
   }
 
   /**
@@ -407,15 +578,32 @@ echo "=== InfiniService Installation Completed ==="
   }
 
   /**
-   * Modifies the GRUB configuration file to add Kickstart parameters.
-   * Uses inst.ks=cdrom:/ks.cfg for reliable detection - explicit path to kickstart file.
+   * Builds the Anaconda kernel boot arguments for locating ks.cfg and stage2.
+   * Prefers `hd:LABEL=<escapedVolumeId>` when a Volume ID is known (matching Fedora's
+   * native grub.cfg and working regardless of whether the ISO is attached as /dev/sr0
+   * or a block device), falling back to `cdrom` when no Volume ID is provided.
+   */
+  private buildKickstartBootArgs (volumeId?: string): string {
+    const trimmed = volumeId?.trim()
+    if (trimmed) {
+      const escapedLabel = trimmed.replace(/ /g, '\\x20')
+      return `inst.ks=hd:LABEL=${escapedLabel}:/ks.cfg inst.stage2=hd:LABEL=${escapedLabel}`
+    }
+    return 'inst.ks=cdrom:/ks.cfg inst.stage2=cdrom'
+  }
+
+  /**
+   * Modifies the GRUB configuration file to add Kickstart parameters, force default entry 0,
+   * and lower timeout to 3s for automatic boot.
    *
    * @param grubCfgPath - Path to the grub.cfg file.
+   * @param volumeId - Optional ISO Volume ID for hd:LABEL= boot arguments.
    */
-  private async modifyGrubConfigForKickstart (grubCfgPath: string): Promise<void> {
+  private async modifyGrubConfigForKickstart (grubCfgPath: string, volumeId?: string): Promise<void> {
     this.debug.debug(`Attempting to modify GRUB config for Kickstart: ${grubCfgPath}`)
     try {
       let content = await fs.promises.readFile(grubCfgPath, 'utf-8')
+      const ksBootArgs = this.buildKickstartBootArgs(volumeId)
 
       // Add inst.ks parameter to linux/linuxefi lines
       // Regex to find linux/linuxefi lines, capturing indentation and the rest of the line
@@ -432,14 +620,22 @@ echo "=== InfiniService Installation Completed ==="
         // Clean up any double spaces
         cleanedArgs = cleanedArgs.replace(/\s+/g, ' ').trimEnd()
 
-        // Build the modified line for netinstall/Everything ISO kickstart:
-        // - inst.ks=cdrom:/ks.cfg tells Anaconda where to find the kickstart file
-        // - inst.stage2=cdrom tells Anaconda to use the CDROM as installation source
-        const modifiedLine = `${indent}${command}${cleanedArgs} inst.ks=cdrom:/ks.cfg inst.stage2=cdrom`
+        const modifiedLine = `${indent}${command}${cleanedArgs} ${ksBootArgs}`
         this.debug.debug(`[GRUB] Modifying line: ${match.trim()} -> ${modifiedLine.trim()}`)
         modified = true
         return modifiedLine
       })
+
+      // Force default="0" ("Install Fedora") instead of Fedora's default "1" ("Test this media & install")
+      const defaultRegex = /^\s*set\s+default\s*=\s*["']?\d+["']?\s*$/gm
+      if (defaultRegex.test(content)) {
+        content = content.replace(defaultRegex, (match) => {
+          const indent = match.match(/^\s*/)?.[0] || ''
+          this.debug.debug(`Changing GRUB default: ${match.trim()} -> ${indent}set default="0"`)
+          modified = true
+          return `${indent}set default="0"`
+        })
+      }
 
       // Set GRUB timeout to 3 seconds for automatic boot
       const timeoutRegex = /^\s*set\s+timeout\s*=\s*\d+\s*$/gm
@@ -453,11 +649,9 @@ echo "=== InfiniService Installation Completed ==="
         })
       } else {
         // Add timeout setting if not found
-        // Look for a good place to insert it - typically after the first few lines
         const lines = content.split('\n')
         let insertIndex = 0
 
-        // Find a good insertion point - after initial comments and set commands
         for (let i = 0; i < Math.min(10, lines.length); i++) {
           if (lines[i].trim().startsWith('set ')) {
             insertIndex = i + 1
@@ -476,7 +670,7 @@ echo "=== InfiniService Installation Completed ==="
 
         // Log modified lines for debugging
         const modifiedLines = content.split('\n').filter(line =>
-          line.includes('inst.ks=cdrom:/ks.cfg') || line.includes('inst.stage2=cdrom')
+          line.includes('inst.ks=') || line.includes('inst.stage2=')
         )
         this.debug.debug(`[GRUB] Modified ${modifiedLines.length} boot entries with kickstart parameters`)
         modifiedLines.forEach((line, idx) => {
@@ -487,24 +681,22 @@ echo "=== InfiniService Installation Completed ==="
       }
     } catch (error) {
       this.debug.error(`Failed to modify GRUB config ${grubCfgPath}: ${error}`)
-      // Decide if this should be a fatal error or just a warning
-      // For now, log as error but don't throw, ISO creation might still work if user manually specifies ks
     }
   }
 
   /**
    * Modifies the isolinux configuration file to add Kickstart parameters for BIOS boot.
-   * Uses inst.ks=cdrom:/ks.cfg for reliable detection - explicit path to kickstart file.
    *
    * @param isolinuxCfgPath - Path to the isolinux.cfg file.
+   * @param volumeId - Optional ISO Volume ID for hd:LABEL= boot arguments.
    */
-  private async modifyIsolinuxConfigForKickstart (isolinuxCfgPath: string): Promise<void> {
+  private async modifyIsolinuxConfigForKickstart (isolinuxCfgPath: string, volumeId?: string): Promise<void> {
     this.debug.debug(`[ISOLINUX] Attempting to modify isolinux config: ${isolinuxCfgPath}`)
     try {
       let content = await fs.promises.readFile(isolinuxCfgPath, 'utf-8')
+      const ksBootArgs = this.buildKickstartBootArgs(volumeId)
 
       // Add ks parameter to append lines
-      // Regex to find append lines, capturing indentation and the rest of the line
       const appendLineRegex = /^(\s*)(append)(\s+.*)$/gm
       let modified = false
 
@@ -519,10 +711,7 @@ echo "=== InfiniService Installation Completed ==="
         // Clean up any double spaces
         cleanedArgs = cleanedArgs.replace(/\s+/g, ' ').trimEnd()
 
-        // Build the modified line for netinstall/Everything ISO kickstart:
-        // - inst.ks=cdrom:/ks.cfg tells Anaconda where to find the kickstart file
-        // - inst.stage2=cdrom tells Anaconda to use the CDROM as installation source
-        const modifiedLine = `${indent}${command}${cleanedArgs} inst.ks=cdrom:/ks.cfg inst.stage2=cdrom`
+        const modifiedLine = `${indent}${command}${cleanedArgs} ${ksBootArgs}`
         this.debug.debug(`[ISOLINUX] Modifying line: ${match.trim()} -> ${modifiedLine.trim()}`)
         modified = true
         return modifiedLine
@@ -532,9 +721,8 @@ echo "=== InfiniService Installation Completed ==="
         await fs.promises.writeFile(isolinuxCfgPath, content, 'utf-8')
         this.debug.debug(`[ISOLINUX] Successfully modified isolinux config: ${isolinuxCfgPath}`)
 
-        // Log modified lines for debugging
         const modifiedLines = content.split('\n').filter(line =>
-          line.includes('inst.ks=cdrom:/ks.cfg') || line.includes('inst.stage2=cdrom')
+          line.includes('inst.ks=') || line.includes('inst.stage2=')
         )
         this.debug.debug(`[ISOLINUX] Modified ${modifiedLines.length} boot entries with kickstart parameters`)
         modifiedLines.forEach((line, idx) => {
@@ -668,18 +856,38 @@ echo "=== InfiniService Installation Completed ==="
     const kickstartPreview = config.split('\n').slice(0, 10).join('\n')
     this.debug.debug(`[KICKSTART] Preview:\n${kickstartPreview}`)
 
+    // Extract the original Volume ID from the source ISO BEFORE modifying GRUB configs
+    // so both ISO9660 grub.cfg and the appended FAT EFI partition chainload stub use
+    // the exact Volume ID (`hd:LABEL=<volumeId>`).
+    let volumeId: string | undefined
+    try {
+      this.debug.debug(`[ISO] Extracting Volume ID using isoinfo from: ${this.isoPath}`)
+      const volIdOutput = await this.executeCommand(['isoinfo', '-d', '-i', this.isoPath as string]) as string
+      const match = volIdOutput.match(/^Volume id:\s*(.*)$/m)
+      if (match && match[1]?.trim()) {
+        volumeId = match[1].trim()
+        this.debug.debug(`[ISO] Extracted original volume ID: ${volumeId}`)
+      } else {
+        this.debug.debug('warning', '[ISO] Could not parse volume ID from isoinfo output; falling back to cdrom boot args')
+      }
+    } catch (error) {
+      const errorMsg = error instanceof Error ? error.message : String(error)
+      this.debug.debug('warning', `[ISO] Failed to extract volume ID from ${this.isoPath}: ${errorMsg}`)
+    }
+
     // Find and modify GRUB configurations
     // Common paths for GRUB config in Fedora/RHEL ISOs
     const potentialGrubPaths = [
-      path.join(extractDir, 'boot/grub2/grub.cfg'), // Non-EFI boot
-      path.join(extractDir, 'EFI/BOOT/grub.cfg') // EFI boot
+      path.join(extractDir, 'boot/grub2/grub.cfg'), // BIOS GRUB2
+      path.join(extractDir, 'EFI/BOOT/grub.cfg'),   // UEFI GRUB2
+      path.join(extractDir, 'EFI/BOOT/BOOT.conf')   // UEFI Mac/fallback GRUB2
     ]
 
     let grubModified = false
     for (const grubPath of potentialGrubPaths) {
       if (fs.existsSync(grubPath)) {
         this.debug.debug(`[GRUB] Modifying GRUB configuration at ${grubPath}`)
-        await this.modifyGrubConfigForKickstart(grubPath)
+        await this.modifyGrubConfigForKickstart(grubPath, volumeId)
         grubModified = true
       }
     }
@@ -698,32 +906,13 @@ echo "=== InfiniService Installation Completed ==="
     for (const isolinuxPath of potentialIsolinuxPaths) {
       if (fs.existsSync(isolinuxPath)) {
         this.debug.debug(`[ISOLINUX] Modifying isolinux configuration at ${isolinuxPath}`)
-        await this.modifyIsolinuxConfigForKickstart(isolinuxPath)
+        await this.modifyIsolinuxConfigForKickstart(isolinuxPath, volumeId)
         isolinuxModified = true
       }
     }
 
     if (!isolinuxModified) {
       this.debug.debug('warning', '[ISOLINUX] Could not find isolinux.cfg (BIOS boot may not work)')
-    }
-
-    // Extract the original Volume ID from the source ISO (used for xorriso)
-    let volumeId = 'INFINIBAY-FEDORA' // Default fallback
-    try {
-      this.debug.debug(`[ISO] Extracting Volume ID using isoinfo from: ${this.isoPath}`)
-      const volIdOutput = await this.executeCommand(['isoinfo', '-d', '-i', this.isoPath as string]) as string
-
-      // Match 'Volume id: VALUE' from isoinfo output
-      const match = volIdOutput.match(/^Volume id:\s*(.*)$/m)
-      if (match && match[1]) {
-        volumeId = match[1].trim()
-        this.debug.debug(`[ISO] Extracted original volume ID: ${volumeId}`)
-      } else {
-        this.debug.debug('warning', `[ISO] Could not parse volume ID from isoinfo output. Using default: ${volumeId}`)
-      }
-    } catch (error) {
-      const errorMsg = error instanceof Error ? error.message : String(error)
-      this.debug.debug('warning', `[ISO] Failed to extract volume ID from ${this.isoPath}: ${errorMsg}. Using default: ${volumeId}`)
     }
 
     this.debug.debug('[ISO] Checking necessary files for ISO recreation...')
@@ -739,58 +928,38 @@ echo "=== InfiniService Installation Completed ==="
     }
 
     // Get dynamic xorriso parameters from the original ISO
-    const dynamicParams = await this.getXorrisoParamsFromISO(this.isoPath as string)
+    const rawDynamicParams = await this.getXorrisoParamsFromISO(this.isoPath as string)
+    const hasBootAnchors = rawDynamicParams.length > 0 &&
+      (rawDynamicParams.includes('-b') || rawDynamicParams.includes('-e')) &&
+      rawDynamicParams.includes('-append_partition')
 
-    let isoCreationCommandParts: string[]
-
-    if (dynamicParams.length > 0) {
-      // Use dynamic parameters from the original ISO
-      this.debug.debug('[XORRISO] Using dynamic parameters extracted from original ISO')
-
-      isoCreationCommandParts = [
-        'xorriso',
-        '-as', 'mkisofs',
-        ...dynamicParams.map(param => {
-          // Keep references to original ISO for interval reads
-          if (param.includes(this.isoPath as string)) {
-            return param
-          }
-          return param
-        }),
-        '-o', newIsoPath,
-        extractDir
-      ]
-    } else {
-      // Fallback to default parameters if extraction failed
-      this.debug.debug('[XORRISO] Using fallback parameters (extraction failed)')
-
-      isoCreationCommandParts = [
-        'xorriso',
-        '-as', 'mkisofs',
-        '-V', volumeId,
-        '--grub2-mbr', `--interval:local_fs:0s-15s:zero_mbrpt,zero_gpt:${this.isoPath}`,
-        '--protective-msdos-label',
-        '-partition_cyl_align', 'off',
-        '-partition_offset', '16',
-        '-partition_hd_cyl', '64',
-        '-partition_sec_hd', '32',
-        '-append_partition', '2', '28732ac11ff8d211ba4b00a0c93ec93b', `--interval:local_fs:1819116d-1844979d::${this.isoPath}`,
-        '-appended_part_as_gpt',
-        '-iso_mbr_part_type', 'a2a0d0ebe5b9334487c068b6b72699c7',
-        '--boot-catalog-hide',
-        '-b', 'images/eltorito.img',
-        '-no-emul-boot',
-        '-boot-load-size', '4',
-        '-boot-info-table',
-        '--grub2-boot-info',
-        '-eltorito-alt-boot',
-        '-e', '--interval:appended_partition_2_start_454779s_size_25864d:all::',
-        '-no-emul-boot',
-        '-boot-load-size', '25864',
-        '-o', newIsoPath,
-        extractDir
-      ]
+    if (!hasBootAnchors) {
+      throw new Error(
+        `Failed to extract El Torito boot parameters from base ISO '${this.isoPath}' ` +
+        '(xorriso -report_el_torito produced no usable -b/-e/-append_partition anchors). ' +
+        'Refusing to fabricate boot geometry, which would silently produce a non-bootable ISO.'
+      )
     }
+
+    // Patch the appended FAT EFI System Partition image so UEFI OVMF boots our modified
+    // ISO9660 `/EFI/BOOT/grub.cfg` (with inst.ks=...) instead of the unmodified grub.cfg
+    // embedded inside the original ISO's appended EFI partition.
+    let patchedEfiPath: string | null = null
+    let dynamicParams = rawDynamicParams
+    if (volumeId) {
+      const patched = await this.patchAppendedEfiPartition(rawDynamicParams, `${extractDir}.efi.img`, volumeId)
+      dynamicParams = patched.params
+      patchedEfiPath = patched.efiImagePath
+    }
+
+    this.debug.debug('[XORRISO] Using dynamic parameters extracted from original ISO')
+    const isoCreationCommandParts: string[] = [
+      'xorriso',
+      '-as', 'mkisofs',
+      ...dynamicParams,
+      '-o', newIsoPath,
+      extractDir
+    ]
 
     // Execute the command
     try {
@@ -817,7 +986,224 @@ echo "=== InfiniService Installation Completed ==="
         this.debug.error(`[ISO] Failed to cleanup temporary directory ${extractDir} after error: ${cleanupError}`)
       }
       throw error
+    } finally {
+      if (patchedEfiPath) {
+        await fs.promises.rm(patchedEfiPath, { force: true }).catch(() => {})
+      }
     }
+  }
+
+  /**
+   * Extracts the appended FAT EFI System Partition referenced by xorriso's
+   * `-append_partition 2 <type> --interval:local_fs:<start>-<end>::<isoPath>`,
+   * patches `EFI/BOOT/grub.cfg` and `EFI/BOOT/BOOT.conf` inside the FAT image
+   * to chainload our modified ISO9660 `/EFI/BOOT/grub.cfg`, and rewrites the
+   * xorriso argument to point at the patched FAT image file.
+   */
+  private async patchAppendedEfiPartition (
+    params: string[],
+    efiOutputPath: string,
+    volumeId: string
+  ): Promise<{ params: string[]; efiImagePath: string | null }> {
+    const outParams = params.slice()
+    const idx = outParams.indexOf('-append_partition')
+    if (idx === -1 || idx + 3 >= outParams.length) {
+      return { params: outParams, efiImagePath: null }
+    }
+
+    const intervalArg = outParams[idx + 3]
+    // Matches: --interval:local_fs:2457716d-2484259d::/opt/infinibay/iso/fedora.iso
+    const m = intervalArg.match(/^--interval:local_fs:(\d+)([ds])-(\d+)([ds]):[^:]*:(.+)$/)
+    if (!m) {
+      this.debug.warn(`[EFI] Unrecognized -append_partition interval format: ${intervalArg}`)
+      return { params: outParams, efiImagePath: null }
+    }
+
+    const unitBytes = (u: string): number => (u === 's' ? 2048 : 512)
+    const startOffset = Number(m[1]) * unitBytes(m[2])
+    const endInclusive = Number(m[3]) * unitBytes(m[4]) + unitBytes(m[4])
+    const length = endInclusive - startOffset
+    const sourceIso = m[5]
+
+    if (!Number.isFinite(startOffset) || length <= 0 || length > 128 * 1024 * 1024) {
+      this.debug.warn(`[EFI] Implausible appended EFI partition bounds (start=${startOffset}, len=${length})`)
+      return { params: outParams, efiImagePath: null }
+    }
+
+    const fh = await fs.promises.open(sourceIso, 'r')
+    const buf = Buffer.alloc(length)
+    try {
+      const { bytesRead } = await fh.read(buf, 0, length, startOffset)
+      if (bytesRead !== length) {
+        throw new Error(`Short read extracting EFI partition (${bytesRead}/${length} bytes)`)
+      }
+    } finally {
+      await fh.close()
+    }
+
+    const safeLabel = volumeId.replace(/'/g, "'\\''")
+    const stubText =
+      `search --no-floppy --set=root -l '${safeLabel}'\n` +
+      'configfile /EFI/BOOT/grub.cfg\n'
+
+    const patchedCount = this.patchFatFilesInPlace(
+      buf,
+      ['EFI/BOOT/grub.cfg', 'EFI/BOOT/BOOT.conf'],
+      Buffer.from(stubText, 'utf8')
+    )
+
+    if (patchedCount === 0) {
+      this.debug.warn('[EFI] No EFI/BOOT/grub.cfg or BOOT.conf entries found inside appended FAT partition; leaving original partition intact')
+      return { params: outParams, efiImagePath: null }
+    }
+
+    await fs.promises.writeFile(efiOutputPath, buf)
+    outParams[idx + 3] = efiOutputPath
+    this.debug.info(`[EFI] Patched ${patchedCount} GRUB config file(s) inside appended FAT EFI partition (${efiOutputPath})`)
+    return { params: outParams, efiImagePath: efiOutputPath }
+  }
+
+  /**
+   * Minimal pure-TS FAT12/FAT16/FAT32 in-place file patcher. Replaces existing file
+   * contents at their first cluster with `replacement` (which must fit in 1 cluster)
+   * without altering the FAT allocation table.
+   */
+  private patchFatFilesInPlace (fat: Buffer, targetPaths: string[], replacement: Buffer): number {
+    if (fat.length < 512) return 0
+    const bytesPerSector = fat.readUInt16LE(11)
+    const sectorsPerCluster = fat.readUInt8(13)
+    const reservedSectors = fat.readUInt16LE(14)
+    const numFats = fat.readUInt8(16)
+    const rootEntryCount = fat.readUInt16LE(17)
+    const fatSize16 = fat.readUInt16LE(22)
+    const fatSize32 = fat.readUInt32LE(36)
+    const fatSize = fatSize16 !== 0 ? fatSize16 : fatSize32
+    if (bytesPerSector < 512 || sectorsPerCluster === 0 || numFats === 0 || fatSize === 0) {
+      return 0
+    }
+
+    const clusterSize = bytesPerSector * sectorsPerCluster
+    if (replacement.length > clusterSize) {
+      throw new Error(`FAT replacement payload (${replacement.length}B) exceeds cluster size (${clusterSize}B)`)
+    }
+
+    const rootDirSectors = Math.ceil((rootEntryCount * 32) / bytesPerSector)
+    const rootDirOffset = (reservedSectors + numFats * fatSize) * bytesPerSector
+    const firstDataSector = reservedSectors + numFats * fatSize + rootDirSectors
+    const clusterToOffset = (cluster: number): number =>
+      (firstDataSector + (cluster - 2) * sectorsPerCluster) * bytesPerSector
+
+    const readDirEntries = (dirOffset: number, byteLen: number): Array<{
+      name: string
+      shortName: string
+      isDir: boolean
+      cluster: number
+      fileSize: number
+      entryOffset: number
+    }> => {
+      const results: Array<{
+        name: string
+        shortName: string
+        isDir: boolean
+        cluster: number
+        fileSize: number
+        entryOffset: number
+      }> = []
+      let lfnParts: string[] = []
+      for (let off = dirOffset; off + 32 <= dirOffset + byteLen && off + 32 <= fat.length; off += 32) {
+        const firstByte = fat[off]
+        if (firstByte === 0x00) break
+        if (firstByte === 0xe5) {
+          lfnParts = []
+          continue
+        }
+        const attr = fat[off + 11]
+        if (attr === 0x0f) {
+          // Long File Name (VFAT) entry — collect UTF-16LE characters
+          const chars: number[] = []
+          for (const [s, e] of [[1, 11], [14, 26], [28, 32]]) {
+            for (let p = s; p < e; p += 2) {
+              const code = fat.readUInt16LE(off + p)
+              if (code === 0x0000 || code === 0xffff) break
+              chars.push(code)
+            }
+          }
+          lfnParts.unshift(String.fromCharCode(...chars))
+          continue
+        }
+        if (attr & 0x08) {
+          // Volume label
+          lfnParts = []
+          continue
+        }
+        const base = fat.subarray(off, off + 8).toString('ascii').trimEnd()
+        const ext = fat.subarray(off + 8, off + 11).toString('ascii').trimEnd()
+        const shortName = ext ? `${base}.${ext}` : base
+        const longName = lfnParts.join('')
+        lfnParts = []
+        const clusterHigh = rootEntryCount === 0 ? fat.readUInt16LE(off + 20) : 0
+        const clusterLow = fat.readUInt16LE(off + 26)
+        const cluster = (clusterHigh << 16) | clusterLow
+        const fileSize = fat.readUInt32LE(off + 28)
+        results.push({
+          name: longName || shortName,
+          shortName,
+          isDir: Boolean(attr & 0x10),
+          cluster,
+          fileSize,
+          entryOffset: off
+        })
+      }
+      return results
+    }
+
+    let patched = 0
+    for (const relPath of targetPaths) {
+      const segments = relPath.split('/').filter(Boolean)
+      let dirOffset = rootEntryCount > 0 ? rootDirOffset : clusterToOffset(fat.readUInt32LE(44))
+      let dirLen = rootEntryCount > 0 ? rootEntryCount * 32 : clusterSize
+      let targetEntry: ReturnType<typeof readDirEntries>[number] | undefined
+
+      for (let i = 0; i < segments.length; i++) {
+        const segLower = segments[i].toLowerCase()
+        const entries = readDirEntries(dirOffset, dirLen)
+        const found = entries.find(
+          (e) => e.name.toLowerCase() === segLower || e.shortName.toLowerCase() === segLower
+        )
+        if (!found) {
+          targetEntry = undefined
+          break
+        }
+        if (i === segments.length - 1) {
+          targetEntry = found
+        } else if (found.isDir && found.cluster >= 2) {
+          dirOffset = clusterToOffset(found.cluster)
+          dirLen = clusterSize
+        } else {
+          targetEntry = undefined
+          break
+        }
+      }
+
+      if (!targetEntry || targetEntry.isDir || targetEntry.cluster < 2) continue
+      const dataOff = clusterToOffset(targetEntry.cluster)
+      if (dataOff + clusterSize > fat.length) continue
+
+      if (replacement.length <= targetEntry.fileSize && targetEntry.fileSize <= clusterSize) {
+        // Keep exact original file size by padding with trailing newlines/spaces (leaves FAT metadata untouched)
+        replacement.copy(fat, dataOff)
+        fat.fill(0x20, dataOff + replacement.length, dataOff + targetEntry.fileSize)
+        if (targetEntry.fileSize > replacement.length) {
+          fat[dataOff + targetEntry.fileSize - 1] = 0x0a
+        }
+      } else {
+        replacement.copy(fat, dataOff)
+        fat.fill(0x00, dataOff + replacement.length, dataOff + clusterSize)
+        fat.writeUInt32LE(replacement.length, targetEntry.entryOffset + 28)
+      }
+      patched++
+    }
+    return patched
   }
 
   /**

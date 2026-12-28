@@ -5,10 +5,8 @@ text
 # Automatically agree to the EULA
 eula --agreed
 
-# Run the Setup Agent on first boot
-firstboot --enable
-# System services
-services --disabled="chronyd"
+# Disable Setup Agent on first boot for unattended VDI provisioning
+firstboot --disable
 # Keyboard layouts
 keyboard --xlayouts='<%= it.keyboard %>'
 # System language
@@ -49,9 +47,9 @@ bootloader --timeout=1
 zerombr
 
 # Partition clearing information
-# clearpart --all --initlabel --drives=vda
-clearpart --all --initlabel --disklabel=msdos
-ignoredisk --only-use=vda
+# Omit --disklabel=msdos so Anaconda automatically initializes GPT + EFI System
+# Partition (/boot/efi) under OVMF UEFI and MBR under legacy BIOS.
+clearpart --all --initlabel
 
 # Disk partitioning information
 autopart --type=lvm
@@ -115,7 +113,7 @@ flatpak
 
 %end
 
-%addon com_redhat_kdump --enable --reserve-mb='auto'
+%addon com_redhat_kdump --disable
 %end
 
 <% if (it.installLogUrl) { %>
@@ -134,6 +132,10 @@ report_install_log "pre_install" "Fedora Anaconda unattended installation starte
 
 <% if (it.infiniServicePostCommands && it.infiniServicePostCommands.trim()) { %>
 <%= it.infiniServicePostCommands %>
+<% } %>
+
+<% if (it.heliosPostCommands && it.heliosPostCommands.trim()) { %>
+<%= it.heliosPostCommands %>
 <% } %>
 
 <% if (it.applicationsPostCommands && it.applicationsPostCommands.trim()) { %>
@@ -158,28 +160,33 @@ echo "Configuring system for graphical boot..."
 # Set default target to graphical (GDM/GNOME desktop)
 systemctl set-default graphical.target
 
-echo "Setting up third-party repositories..."
+# Skip interactive GNOME Initial Setup wizard on first desktop login
+mkdir -p "/home/<%= it.username %>/.config"
+echo "yes" > "/home/<%= it.username %>/.config/gnome-initial-setup-done"
+chown -R "<%= it.username %>:<%= it.username %>" "/home/<%= it.username %>/.config" || true
 
-# Install RPM Fusion repositories
-dnf -y install https://mirrors.rpmfusion.org/free/fedora/rpmfusion-free-release-$(rpm -E %fedora).noarch.rpm
-dnf -y install https://mirrors.rpmfusion.org/nonfree/fedora/rpmfusion-nonfree-release-$(rpm -E %fedora).noarch.rpm
+echo "Setting up third-party repositories (best-effort)..."
+
+# Install RPM Fusion repositories (best-effort: bleeding-edge Fedora releases may lag)
+dnf -y install "https://mirrors.rpmfusion.org/free/fedora/rpmfusion-free-release-$(rpm -E %fedora).noarch.rpm" || echo "[WARN] RPM Fusion free repo unavailable"
+dnf -y install "https://mirrors.rpmfusion.org/nonfree/fedora/rpmfusion-nonfree-release-$(rpm -E %fedora).noarch.rpm" || echo "[WARN] RPM Fusion nonfree repo unavailable"
 
 # Set up Google Chrome repository
-rpm --import https://dl.google.com/linux/linux_signing_key.pub
+rpm --import https://dl.google.com/linux/linux_signing_key.pub || echo "[WARN] Google signing key import failed"
 
 # Set up VS Code repository
-rpm --import https://packages.microsoft.com/keys/microsoft.asc
+rpm --import https://packages.microsoft.com/keys/microsoft.asc || echo "[WARN] Microsoft signing key import failed"
 
 # Set up Docker repository. Write the .repo file directly rather than via
 # `dnf config-manager --add-repo`: dnf5 (Fedora 41+) removed the `--add-repo` flag,
 # and its replacement `addrepo --from-repofile` has a known bug with this exact repo
 # (dnf5 issue #1603). A plain download is version-agnostic — works on dnf4 and dnf5.
 curl -fsSL https://download.docker.com/linux/fedora/docker-ce.repo \
-  -o /etc/yum.repos.d/docker-ce.repo
+  -o /etc/yum.repos.d/docker-ce.repo || echo "[WARN] Docker repo download failed"
 
 # Set up Brave Browser repository (bare baseurl, no upstream .repo file → write it
 # directly, same dnf5 reason as Docker above).
-rpm --import https://brave-browser-rpm-release.s3.brave.com/brave-core.asc
+if rpm --import https://brave-browser-rpm-release.s3.brave.com/brave-core.asc; then
 cat > /etc/yum.repos.d/brave-browser.repo <<'BRAVE_REPO'
 [brave-browser]
 name=Brave Browser
@@ -188,9 +195,12 @@ enabled=1
 gpgcheck=1
 gpgkey=https://brave-browser-rpm-release.s3.brave.com/brave-core.asc
 BRAVE_REPO
+else
+  echo "[WARN] Brave signing key import failed"
+fi
 
 # Set up Flathub repository
-flatpak remote-add --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
+flatpak remote-add --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo || echo "[WARN] Flathub remote setup failed"
 
 # Enable third-party repositories in GNOME Software
 gsettings set org.gnome.software show-ratings true 2>/dev/null || true
@@ -198,7 +208,7 @@ gsettings set org.gnome.software allow-updates true 2>/dev/null || true
 gsettings set org.gnome.software download-updates true 2>/dev/null || true
 gsettings set org.gnome.software enable-repos true 2>/dev/null || true
 
-echo "Third-party repositories configured successfully"
+echo "Third-party repositories configured"
 
 # Install harmless, idempotent VirtIO-9p Department Shared Drive & InfiniGPU Client Share auto-mount hook
 cat > /usr/local/bin/infinibay-mount-shared.sh << 'SHARED_MOUNT_EOF'
@@ -285,6 +295,7 @@ RemainAfterExit=yes
 WantedBy=multi-user.target
 SHARED_UNIT_EOF
 systemctl enable infinibay-shared-mount.service || true
+restorecon -F /usr/local/bin/infinibay-mount-shared.sh /etc/systemd/system/infinibay-shared-mount.service 2>/dev/null || true
 
 <% if (it.installLogUrl) { %>
 report_install_log "complete" "Fedora post-installation completed; rebooting into installed system" "info"
