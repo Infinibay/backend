@@ -173,6 +173,20 @@ export class FirewallValidationService {
           continue
         }
 
+        // Rules targeting distinct source or destination IP/CIDR addresses do not conflict
+        if (
+          (rule1.dstIpAddr || rule2.dstIpAddr) &&
+          (rule1.dstIpAddr !== rule2.dstIpAddr || rule1.dstIpMask !== rule2.dstIpMask)
+        ) {
+          continue
+        }
+        if (
+          (rule1.srcIpAddr || rule2.srcIpAddr) &&
+          (rule1.srcIpAddr !== rule2.srcIpAddr || rule1.srcIpMask !== rule2.srcIpMask)
+        ) {
+          continue
+        }
+
         const overlapDetails = this.getPortOverlapDetails(rule1, rule2)
         if (overlapDetails) {
           conflicts.push({

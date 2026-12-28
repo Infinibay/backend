@@ -132,7 +132,7 @@ export class ScriptScheduler {
           if (!config.repeatIntervalMinutes || config.repeatIntervalMinutes <= 0) {
             throw new Error('repeatIntervalMinutes must be greater than 0 for periodic schedules');
           }
-          scheduledFor = new Date();
+          scheduledFor = config.scheduledFor ?? new Date();
           repeatIntervalMinutes = config.repeatIntervalMinutes;
           maxExecutions = config.maxExecutions || null;
           break;

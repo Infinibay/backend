@@ -378,6 +378,16 @@ export class MachineCleanupServiceV2 {
           this.debug.warn(`⚠ Could not remove disk file ${diskPath}: ${e.message}`)
         }
       }
+      // Also clean Hyperion HDI sidecar snapshot directory (<disk>.hdi.snapshots/) if present
+      if (diskPath.toLowerCase().endsWith('.hdi')) {
+        const snapDir = `${diskPath}.snapshots`
+        try {
+          const { rm } = await import('fs/promises')
+          await rm(snapDir, { recursive: true, force: true })
+        } catch {
+          // Best-effort cleanup
+        }
+      }
     }
 
     // Remote-node disk: when the VM is owned by another node, its qcow2 lives on

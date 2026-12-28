@@ -295,6 +295,19 @@ export class MaintenanceResolver {
         updateData.cronSchedule = input.cronSchedule
       }
       if (input.runAt !== undefined) updateData.runAt = input.runAt
+      // Recalculate nextRunAt whenever schedule fields change so ProcessMaintenanceQueue picks up the new schedule
+      if (input.cronSchedule !== undefined || input.isRecurring !== undefined || input.runAt !== undefined) {
+        const nextIsRecurring = input.isRecurring ?? existing.isRecurring
+        const nextCron = input.cronSchedule !== undefined ? input.cronSchedule : existing.cronSchedule
+        const nextRunAt = input.runAt !== undefined ? input.runAt : existing.runAt
+        if (nextIsRecurring && nextCron) {
+          updateData.nextRunAt = CronParser.getNextRunTime(nextCron)
+        } else if (!nextIsRecurring && nextRunAt) {
+          updateData.nextRunAt = nextRunAt
+        } else {
+          updateData.nextRunAt = null
+        }
+      }
       if (input.parameters !== undefined) {
         const maintenanceService = new MaintenanceService(ctx.prisma)
         maintenanceService.validateTaskParameters(existing.taskType, input.parameters as Prisma.JsonValue)
@@ -382,12 +395,11 @@ export class MaintenanceResolver {
         user.id
       )
 
-      // Create a mock MaintenanceHistory response for now
-      // In a real implementation, executeTask would return the history record
       return {
         success: result.success,
-        message: 'Maintenance task executed successfully',
-        execution: undefined // Will be implemented when executeTask returns proper history
+        message: result.success ? 'Maintenance task executed successfully' : (result.error || 'Maintenance task failed'),
+        error: result.success ? undefined : (result.error || 'Maintenance task failed'),
+        execution: undefined
       }
     } catch (error) {
       return {
@@ -420,11 +432,11 @@ export class MaintenanceResolver {
         user.id
       )
 
-      // Create a mock MaintenanceHistory response for now
       return {
         success: result.success,
-        message: 'Immediate maintenance executed successfully',
-        execution: undefined // Will be implemented when executeImmediate returns proper history
+        message: result.success ? 'Immediate maintenance executed successfully' : (result.error || 'Immediate maintenance failed'),
+        error: result.success ? undefined : (result.error || 'Immediate maintenance failed'),
+        execution: undefined
       }
     } catch (error) {
       return {

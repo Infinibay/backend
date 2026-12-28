@@ -71,7 +71,7 @@ const DepartmentAutoSleepJob = new CronJob('*/5 * * * *', async () => {
 
     // 2. Pool-level idleTimeoutMinutes enforcement
     const pools = await prisma.pool.findMany({
-      where: { idleTimeoutMinutes: { gt: 0 }, status: 'active' },
+      where: { idleTimeoutMinutes: { gt: 0 }, draining: false },
       select: { id: true, name: true, idleTimeoutMinutes: true }
     })
 

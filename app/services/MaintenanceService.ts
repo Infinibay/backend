@@ -355,8 +355,10 @@ export class MaintenanceService {
     // caller can never hold the pending guest command open beyond MAX_TIMEOUT_MS.
     const timeout = Math.min(customTimeout || TASK_TIMEOUTS[taskType] || 300000, MAX_TIMEOUT_MS)
 
-    // Wrap script with PowerShell invocation
-    const psCmd = `powershell -NoProfile -ExecutionPolicy Bypass -Command "${script}"`
+    // Use UTF-16LE Base64 -EncodedCommand so double quotes, $, backticks, and newlines in
+    // custom PowerShell scripts are never mangled or interpreted by the outer shell.
+    const encoded = Buffer.from(script, 'utf16le').toString('base64')
+    const psCmd = `powershell -NoProfile -ExecutionPolicy Bypass -EncodedCommand ${encoded}`
 
     try {
       const response = await this.virtioSocketService.sendUnsafeCommand(vmId, psCmd, { timeout })

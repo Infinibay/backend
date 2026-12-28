@@ -359,7 +359,7 @@ export class PoolService {
     const idleWhere: Prisma.MachineWhereInput = {
       poolId: pool.id,
       status: { in: ['off', 'stopped', 'paused', 'suspended'] },
-      ...(pool.type === 'persistent' ? { userId: null } : {})
+      userId: null
     }
     for (let attempt = 0; attempt < 5; attempt++) {
       // Re-check inside the loop: a concurrent checkout for THIS user on a
@@ -377,11 +377,15 @@ export class PoolService {
       })
       if (!candidate) break // nothing idle → fall through to on-demand spawn
 
+      const isSuspendedCandidate = candidate.status === 'suspended' || candidate.status === 'paused'
       const claim = await this.prisma.machine.updateMany({
         where: { id: candidate.id, ...idleWhere },
         data: {
-          status: 'starting',
-          ...(pool.type === 'persistent' ? { userId } : {})
+          // Keep suspended/paused status intact so VMLifecycle.resume() accepts it;
+          // claiming userId prevents concurrent checkouts on both persistent and non-persistent pools
+          // and lets @OWN-scoped USER callers view/connect to their checked-out desktop.
+          status: isSuspendedCandidate ? candidate.status : 'starting',
+          userId
         }
       })
       if (claim.count === 1) {
@@ -501,12 +505,12 @@ export class PoolService {
       timezone: null
     } as any)
 
-    // Bind the new Machine to the pool + optional user.
+    // Bind the new Machine to the pool + optional user (never inherit the operator's userId).
     await this.prisma.machine.update({
       where: { id: machine.id },
       data: {
         poolId: pool.id,
-        userId: assignedUserId ?? machine.userId ?? null
+        userId: assignedUserId ?? null
       }
     })
 

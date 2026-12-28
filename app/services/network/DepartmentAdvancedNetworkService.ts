@@ -26,6 +26,20 @@ function slugifyDepartment (name: string): string {
   return name.toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '') || 'dept'
 }
 
+function ipv4ToInt (ip: string): number {
+  const parts = ip.split('.').map(Number)
+  return (((parts[0] << 24) >>> 0) + (parts[1] << 16) + (parts[2] << 8) + parts[3]) >>> 0
+}
+
+function isIpInSubnet (ip: string, cidr: string): boolean {
+  const [net, prefixStr] = cidr.split('/')
+  if (!net || !isValidIPv4(net) || !isValidIPv4(ip)) return false
+  const prefix = Number(prefixStr)
+  if (!Number.isInteger(prefix) || prefix < 0 || prefix > 32) return false
+  const mask = prefix === 0 ? 0 : (~0 << (32 - prefix)) >>> 0
+  return ((ipv4ToInt(ip) & mask) >>> 0) === ((ipv4ToInt(net) & mask) >>> 0)
+}
+
 function isUdpPortAvailable (port: number): Promise<boolean> {
   return new Promise((resolve) => {
     const sock = dgram.createSocket('udp4')
@@ -531,6 +545,12 @@ export class DepartmentAdvancedNetworkService {
 
     const dept = await this.prisma.department.findUnique({ where: { id: departmentId } })
     if (!dept) throw new UserInputError('Department not found')
+    if (dept.ipSubnet && !isIpInSubnet(ip, dept.ipSubnet)) {
+      throw new UserInputError(`IP address ${ip} is outside department subnet ${dept.ipSubnet}`)
+    }
+    if (dept.gatewayIP && ip === dept.gatewayIP) {
+      throw new UserInputError(`IP address ${ip} is reserved for the department gateway`)
+    }
 
     await this.prisma.departmentDhcpReservation.upsert({
       where: { departmentId_macAddress: { departmentId, macAddress: mac } },
@@ -543,6 +563,14 @@ export class DepartmentAdvancedNetworkService {
         machineId: machineId || null
       }
     })
+
+    // Keep machine.localIP in sync so Hyperion's embedded DHCP & IPAM also serve the pinned IP
+    if (machineId) {
+      await this.prisma.machine.updateMany({
+        where: { id: machineId, departmentId },
+        data: { localIP: ip }
+      }).catch(() => {})
+    }
 
     if (dept.bridgeName && dept.ipSubnet) {
       try {
@@ -592,6 +620,12 @@ export class DepartmentAdvancedNetworkService {
     if (input.hostPort < 1024 || input.hostPort > 65535) throw new UserInputError('Host port must be 1024-65535')
     const protocol = (input.protocol || 'tcp').toLowerCase()
     if (!['tcp', 'udp'].includes(protocol)) throw new UserInputError('Protocol must be tcp or udp')
+
+    const dept = await this.prisma.department.findUnique({ where: { id: departmentId }, select: { ipSubnet: true } })
+    if (!dept) throw new UserInputError('Department not found')
+    if (dept.ipSubnet && !isIpInSubnet(targetIp, dept.ipSubnet)) {
+      throw new UserInputError(`Target IP ${targetIp} must belong to department subnet ${dept.ipSubnet}`)
+    }
 
     const existing = await this.prisma.departmentPortForward.findUnique({ where: { hostPort: input.hostPort } })
     if (existing) throw new UserInputError(`Host port ${input.hostPort} is already exposed`)
@@ -864,7 +898,7 @@ export class DepartmentAdvancedNetworkService {
             ipSubnet: { not: null },
             networkFilters: { some: { enabled: true, targetType: 'DOMAIN' } }
           },
-          select: { bridgeName: true, ipSubnet: true }
+          select: { bridgeName: true, ipSubnet: true, gatewayIP: true }
         })
       ])
 
@@ -874,7 +908,9 @@ export class DepartmentAdvancedNetworkService {
         `flush chain inet ${NFT_FILTER_TABLE} forward`,
         `add table ip ${NFT_FILTER_NAT_TABLE}`,
         `add chain ip ${NFT_FILTER_NAT_TABLE} prerouting { type nat hook prerouting priority -105; policy accept; }`,
-        `flush chain ip ${NFT_FILTER_NAT_TABLE} prerouting`
+        `flush chain ip ${NFT_FILTER_NAT_TABLE} prerouting`,
+        `add chain ip ${NFT_FILTER_NAT_TABLE} postrouting { type nat hook postrouting priority 105; policy accept; }`,
+        `flush chain ip ${NFT_FILTER_NAT_TABLE} postrouting`
       ]
 
       for (const rule of ipRules) {
@@ -884,7 +920,8 @@ export class DepartmentAdvancedNetworkService {
 
         if (rule.action === 'REDIRECT' && rule.redirectTo && isValidIPv4(rule.redirectTo)) {
           lines.push(
-            `add rule ip ${NFT_FILTER_NAT_TABLE} prerouting iifname "${bridge}" ip daddr ${rule.target} dnat to ${rule.redirectTo}`
+            `add rule ip ${NFT_FILTER_NAT_TABLE} prerouting iifname "${bridge}" ip daddr ${rule.target} dnat to ${rule.redirectTo}`,
+            `add rule ip ${NFT_FILTER_NAT_TABLE} postrouting oifname "${bridge}" ip daddr ${rule.redirectTo} masquerade`
           )
         } else if (rule.action === 'BLOCK') {
           lines.push(
@@ -900,10 +937,12 @@ export class DepartmentAdvancedNetworkService {
         const bridge = dept.bridgeName
         const subnet = dept.ipSubnet
         if (!bridge || !subnet || !/^[a-zA-Z0-9_-]{1,15}$/.test(bridge)) continue
-        const m = subnet.split('/')[0]?.match(/^(\d+)\.(\d+)\.(\d+)\.\d+$/)
-        if (!m) continue
-        const gatewayIp = `${m[1]}.${m[2]}.${m[3]}.1`
-        if (!isValidIPv4(gatewayIp)) continue
+        let gatewayIp = dept.gatewayIP && isValidIPv4(dept.gatewayIP) ? dept.gatewayIP : null
+        if (!gatewayIp) {
+          const m = subnet.split('/')[0]?.match(/^(\d+)\.(\d+)\.(\d+)\.\d+$/)
+          if (m) gatewayIp = `${m[1]}.${m[2]}.${m[3]}.1`
+        }
+        if (!gatewayIp || !isValidIPv4(gatewayIp)) continue
 
         lines.push(
           `add rule ip ${NFT_FILTER_NAT_TABLE} prerouting iifname "${bridge}" ip daddr != ${gatewayIp} udp dport 53 dnat to ${gatewayIp}:53`,
@@ -1112,32 +1151,29 @@ export class DepartmentAdvancedNetworkService {
 
   async syncPortForwardsNft (): Promise<void> {
     try {
-      await execFileAsync('nft', ['add', 'table', 'ip', NFT_PORTFWD_TABLE])
-      await execFileAsync('nft', [
-        'add', 'chain', 'ip', NFT_PORTFWD_TABLE, 'prerouting',
-        '{ type nat hook prerouting priority -100; policy accept; }'
-      ])
-      await execFileAsync('nft', [
-        'add', 'chain', 'ip', NFT_PORTFWD_TABLE, 'forward',
-        '{ type filter hook forward priority 0; policy accept; }'
-      ])
-      await execFileAsync('nft', ['flush', 'chain', 'ip', NFT_PORTFWD_TABLE, 'prerouting'])
-      await execFileAsync('nft', ['flush', 'chain', 'ip', NFT_PORTFWD_TABLE, 'forward'])
-
       const activeForwards = await this.prisma.departmentPortForward.findMany({
         where: { enabled: true }
       })
+      // Atomic nftables update: restrict prerouting DNAT to local host destinations
+      // (`fib daddr type local`) so outbound VM connections to external servers on the
+      // same port are NEVER hijacked, and allow established return traffic.
+      const lines: string[] = [
+        `add table ip ${NFT_PORTFWD_TABLE}`,
+        `add chain ip ${NFT_PORTFWD_TABLE} prerouting { type nat hook prerouting priority -100; policy accept; }`,
+        `add chain ip ${NFT_PORTFWD_TABLE} forward { type filter hook forward priority 0; policy accept; }`,
+        `flush chain ip ${NFT_PORTFWD_TABLE} prerouting`,
+        `flush chain ip ${NFT_PORTFWD_TABLE} forward`,
+        `add rule ip ${NFT_PORTFWD_TABLE} forward ct state established,related accept`
+      ]
       for (const pf of activeForwards) {
-        await execFileAsync('nft', [
-          'add', 'rule', 'ip', NFT_PORTFWD_TABLE, 'prerouting',
-          pf.protocol, 'dport', String(pf.hostPort),
-          'dnat', 'to', `${pf.targetIp}:${pf.targetPort}`
-        ])
-        await execFileAsync('nft', [
-          'add', 'rule', 'ip', NFT_PORTFWD_TABLE, 'forward',
-          'ip', 'daddr', pf.targetIp, pf.protocol, 'dport', String(pf.targetPort), 'accept'
-        ])
+        if (!isValidIPv4(pf.targetIp)) continue
+        const proto = pf.protocol === 'udp' ? 'udp' : 'tcp'
+        lines.push(
+          `add rule ip ${NFT_PORTFWD_TABLE} prerouting fib daddr type local ${proto} dport ${pf.hostPort} dnat to ${pf.targetIp}:${pf.targetPort}`,
+          `add rule ip ${NFT_PORTFWD_TABLE} forward ip daddr ${pf.targetIp} ${proto} dport ${pf.targetPort} accept`
+        )
       }
+      await execNftStdin(`${lines.join('\n')}\n`)
     } catch (err) {
       debug.warn('Could not sync port forwarding nftables rules:', err)
     }

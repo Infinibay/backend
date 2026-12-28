@@ -293,9 +293,12 @@ export function createAgentDiskRouter (opts: AgentDiskServerOptions): express.Ro
       // stream's own trailer hash, verified inside receiveSparse.
       if (truthyParam(req.query.sparse)) {
         const logicalSize = singlePositiveInt(req.query.size)
-        const dataSize = singlePositiveInt(req.query.dataSize)
+        const rawDataSize = typeof req.query.dataSize === 'string' && /^\d+$/.test(req.query.dataSize)
+          ? Number(req.query.dataSize)
+          : null
+        const dataSize = rawDataSize !== null && Number.isSafeInteger(rawDataSize) && rawDataSize >= 0 ? rawDataSize : null
         if (logicalSize == null) { res.status(400).json({ ok: false, error: 'size query param is required and must be a positive number' }); return }
-        if (dataSize == null) { res.status(400).json({ ok: false, error: 'dataSize query param is required and must be a positive number' }); return }
+        if (dataSize == null) { res.status(400).json({ ok: false, error: 'dataSize query param is required and must be a non-negative integer' }); return }
         const needBytes = Math.ceil(dataSize * 1.05)
         const free = store.freeBytes()
         if (free < needBytes) {

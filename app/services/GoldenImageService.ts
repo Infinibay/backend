@@ -285,10 +285,13 @@ export class GoldenImageService {
       this.emitProgress(imageId, 85, 'promoting_disk')
 
       await fs.mkdir(BASE_IMAGE_DIR, { recursive: true })
-      const finalPath = path.join(BASE_IMAGE_DIR, `${imageId}.qcow2`)
-
+      // Reload configuration from DB — tempMachine predates createService.create() writing diskPaths.
+      const freshTemp = await this.prisma.machine.findUnique({
+        where: { id: tempMachine.id },
+        include: { configuration: true }
+      })
       const diskPaths =
-        (tempMachine.configuration?.diskPaths as string[] | null) ?? []
+        ((freshTemp?.configuration?.diskPaths ?? tempMachine.configuration?.diskPaths) as string[] | null) ?? []
       const sourceDisk = diskPaths[0]
       if (!sourceDisk) {
         throw new Error(
@@ -296,17 +299,21 @@ export class GoldenImageService {
         )
       }
 
+      const isHdiSource = sourceDisk.toLowerCase().endsWith('.hdi')
+      const finalPath = path.join(BASE_IMAGE_DIR, `${imageId}.${isHdiSource ? 'hdi' : 'qcow2'}`)
       await this.convertDisk(sourceDisk, finalPath)
 
       // ------------------------------------------------------------------
       // 8. Update the GoldenImage row
       // ------------------------------------------------------------------
       const stat = await fs.stat(finalPath)
+      const dataStat = isHdiSource ? await fs.stat(`${finalPath}.data`).catch(() => null) : null
+      const totalBytes = BigInt(stat.size) + BigInt(dataStat?.size ?? 0)
       const updated = await this.prisma.goldenImage.update({
         where: { id: imageId },
         data: {
           baseDiskPath: finalPath,
-          sizeBytes: BigInt(stat.size),
+          sizeBytes: totalBytes,
           status: 'draft',
           sealedAt: new Date(),
           sourceMachineId: tempMachine.id
@@ -540,7 +547,7 @@ export class GoldenImageService {
     }
 
     this.emitProgress(imageId, 85, 'promoting_disk')
-    await fs.copyFile(sourceDisk, finalPath)
+    await this.convertDisk(sourceDisk, finalPath)
 
     await this.prisma.machine.update({
       where: { id: machineId },
@@ -949,18 +956,15 @@ export class GoldenImageService {
   }
 
   private async convertDisk (sourcePath: string, destPath: string): Promise<void> {
-    // Prefer infinization's QemuImgService.convertImage for consistency,
-    // but it's not currently exposed through getInfinization(). Shelling
-    // out to qemu-img directly is acceptable for this service and
-    // matches how BackupService does it.
-    const { execFile } = await import('child_process')
-    await new Promise<void>((resolve, reject) => {
-      execFile(
-        'qemu-img',
-        ['convert', '-O', 'qcow2', sourcePath, destPath],
-        { maxBuffer: 10 * 1024 * 1024 },
-        (err) => (err ? reject(err) : resolve())
-      )
+    const { QemuImgService } = await import('@infinibay/core')
+    const imgSvc = new QemuImgService()
+    const destFormat: 'hdi' | 'qcow2' | 'raw' = destPath.toLowerCase().endsWith('.hdi')
+      ? 'hdi'
+      : (destPath.toLowerCase().endsWith('.raw') ? 'raw' : 'qcow2')
+    await imgSvc.convertImage({
+      sourcePath,
+      destPath,
+      destFormat
     })
   }
 

@@ -422,8 +422,13 @@ export class FirewallResolver {
       })
       : []
 
-    // Build effective rules including the new rule
-    const effectiveRules = [...deptRules, ...existingVMRules, tempRule]
+    // Build effective rules including the new rule. When the new VM rule sets overridesDept=true,
+    // exclude department rules with matching protocol/direction from conflict checks so overriding
+    // a department rule works as advertised by the UI's "Override & retry" flow.
+    const filteredDeptRules = tempRule.overridesDept
+      ? deptRules.filter(dr => !(dr.protocol === tempRule.protocol && (dr.direction === tempRule.direction || String(dr.direction) === 'INOUT' || String(tempRule.direction) === 'INOUT')))
+      : deptRules
+    const effectiveRules = [...filteredDeptRules, ...existingVMRules, tempRule]
 
     // Validate effective rules for conflicts and overlaps
     const effectiveValidation = await validationService.validateRuleConflicts(effectiveRules)

@@ -600,6 +600,10 @@ export class BackupService {
       try {
         const st = await fs.stat(src)
         totalSourceBytes += st.size
+        if (src.toLowerCase().endsWith('.hdi')) {
+          const dataSt = await fs.stat(`${src}.data`).catch(() => null)
+          if (dataSt) totalSourceBytes += dataSt.size
+        }
       } catch { /* ignore — disk might not exist; poller will degrade */ }
     }
 
@@ -625,7 +629,7 @@ export class BackupService {
             try {
               const files = await fs.readdir(subPath)
               for (const f of files) {
-                if (!/^disk-\d+\.qcow2(\.gz)?$/.test(f)) continue
+                if (!/^disk-\d+\.(qcow2|hdi(\.data)?)(\.gz)?$/.test(f)) continue
                 try {
                   const fst = await fs.stat(path.join(subPath, f))
                   destBytes += fst.size

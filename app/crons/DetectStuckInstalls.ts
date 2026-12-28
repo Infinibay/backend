@@ -133,16 +133,27 @@ function resolveInstallDiskPath (vm: {
     return diskPaths[0]
   }
   if (vm.internalName) {
+    const hdiCandidate = path.join(getInfinizationConfig().diskDir, `${vm.internalName}.hdi`)
+    if (fs.existsSync(hdiCandidate)) return hdiCandidate
     return path.join(getInfinizationConfig().diskDir, `${vm.internalName}.qcow2`)
   }
   return null
 }
 
-/** fs.stat the disk into a DiskSample, or null on any error/missing path. */
+/** fs.stat the disk (and HDI `.data` plane if present) into a DiskSample, or null on error. */
 async function sampleDisk (diskPath: string | null): Promise<DiskSample | null> {
   if (!diskPath) return null
   try {
     const st = await fs.promises.stat(diskPath)
+    if (diskPath.toLowerCase().endsWith('.hdi')) {
+      const dataSt = await fs.promises.stat(`${diskPath}.data`).catch(() => null)
+      if (dataSt) {
+        return {
+          size: st.size + dataSt.size,
+          mtimeMs: Math.max(st.mtimeMs, dataSt.mtimeMs)
+        }
+      }
+    }
     return { size: st.size, mtimeMs: st.mtimeMs }
   } catch {
     return null

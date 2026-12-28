@@ -1268,6 +1268,7 @@ export class ScriptResolver {
         config.scheduledFor = input.scheduledFor;
       } else if (input.scheduleType === ScheduleType.PERIODIC) {
         config.scheduleType = 'periodic';
+        config.scheduledFor = input.scheduledFor;
         config.repeatIntervalMinutes = input.repeatIntervalMinutes;
         config.maxExecutions = input.maxExecutions;
       }

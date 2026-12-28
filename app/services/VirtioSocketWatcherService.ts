@@ -1243,7 +1243,9 @@ export class VirtioSocketWatcherService extends EventEmitter {
         const currentExecutionCount = execution.executionCount + 1
         const hasMoreExecutions = execution.maxExecutions === null || currentExecutionCount < execution.maxExecutions
 
-        if (isRepeating && status === 'SUCCESS' && hasMoreExecutions) {
+        // Always reschedule repeating scripts while executions remain (even after a transient failure),
+        // recording last exitCode/stderr/error so operators can inspect failures without killing the schedule.
+        if (isRepeating && hasMoreExecutions) {
           const nextScheduledFor = new Date(now.getTime() + execution.repeatIntervalMinutes! * 60 * 1000)
 
           await tx.scriptExecution.update({
@@ -1256,11 +1258,11 @@ export class VirtioSocketWatcherService extends EventEmitter {
               stdout: message.stdout,
               stderr: message.stderr,
               scheduledFor: nextScheduledFor,
-              error: null
+              error: status === 'SUCCESS' ? null : (message.stderr || execution.error || `Exited with status ${status}`)
             }
           })
 
-          this.debug.info(`Repeating script execution ${message.execution_id} completed (${currentExecutionCount}/${execution.maxExecutions || '∞'}), rescheduled for ${nextScheduledFor.toISOString()}`)
+          this.debug.info(`Repeating script execution ${message.execution_id} finished (${status}, ${currentExecutionCount}/${execution.maxExecutions || '∞'}), rescheduled for ${nextScheduledFor.toISOString()}`)
         } else {
           await tx.scriptExecution.update({
             where: { id: message.execution_id },

@@ -5,11 +5,25 @@ export class TemplateEngine {
    * Interpolate template variables in script content with input values
    * Template syntax: ${{ inputs.variableName }}
    */
-  interpolate(scriptContent: string, inputValues: Record<string, any>): string {
+  interpolate(scriptContent: string, inputValues: Record<string, any>, inputDefinitions?: ScriptInputDefinition[]): string {
+    const defsByName = new Map<string, ScriptInputDefinition>()
+    if (inputDefinitions) {
+      for (const def of inputDefinitions) defsByName.set(def.name, def)
+    }
+
     const regex = /\${{\s*inputs\.(\w+)\s*}}/g;
 
     return scriptContent.replace(regex, (match, variableName) => {
       if (!(variableName in inputValues)) {
+        const def = defsByName.get(variableName)
+        if (def && !def.required) {
+          return def.default !== undefined && def.default !== null ? String(def.default) : ''
+        }
+        // If no definition metadata was provided (or optional input omitted), fall back cleanly to ''
+        // rather than crashing optional templates; validateRequiredInputs() already enforces required fields.
+        if (!def || !def.required) {
+          return ''
+        }
         throw new Error(`Missing required input value for variable: ${variableName}`);
       }
 

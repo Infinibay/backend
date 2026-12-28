@@ -60,15 +60,21 @@ export class NonPersistentResetService {
       return
     }
 
-    // Belt-and-suspenders: make sure QEMU is really gone before touching
-    // disks. EventHandler 'vm:off' can fire briefly before the process
-    // actually releases the qcow2.
+    // Belt-and-suspenders: make sure Hyperion/QEMU is really gone before touching
+    // disks. EventHandler 'vm:off' can fire briefly before the process releases files,
+    // so retry briefly instead of silently abandoning the reset.
     try {
       const infinization = await getInfinization()
-      const status = await infinization.getVMStatus(machineId)
-      if (status.processAlive) {
+      let alive = false
+      for (let attempt = 0; attempt < 10; attempt++) {
+        const status = await infinization.getVMStatus(machineId)
+        alive = Boolean(status.processAlive)
+        if (!alive) break
+        await new Promise(resolve => setTimeout(resolve, 500))
+      }
+      if (alive) {
         this.debug.warn(
-          `machine=${machineId} still alive at reset time — skipping`
+          `machine=${machineId} still alive after 5s wait at reset time — skipping`
         )
         return
       }
@@ -126,27 +132,36 @@ export class NonPersistentResetService {
     // and tmpPath shares deltaPath's directory). Crash recovery: the row stays
     // 'rebuilding', startup reconcile parks it 'error', and a later shutdown
     // re-runs the rebuild cleanly.
-    const tmpPath = `${deltaPath}.rebuild-${process.pid}-${Date.now()}.tmp`
+    const isHdiDelta = deltaPath.toLowerCase().endsWith('.hdi')
+    const tmpPath = `${deltaPath}.rebuild-${process.pid}-${Date.now()}${isHdiDelta ? '.hdi' : '.tmp'}`
     try {
-      // Clean any leftover temp from a prior crashed attempt first.
       await fs.unlink(tmpPath).catch((err) => {
         if (err?.code !== 'ENOENT') this.debug.warn(`unlink stale tmp failed: ${err.message}`)
       })
-      await qemuImgCreateBacked(backingPath, tmpPath)
+      await fs.unlink(`${tmpPath}.data`).catch(() => {})
+
+      await createBackedBaseline(backingPath, tmpPath, isHdiDelta ? 'hdi' : 'qcow2', machine.diskSizeGB || 60)
+
+      // Swap companion .data plane BEFORE metadata for HDI so a crash never split-brains them.
+      if (isHdiDelta) {
+        try {
+          await fs.stat(`${tmpPath}.data`)
+          await fs.rename(`${tmpPath}.data`, `${deltaPath}.data`)
+        } catch {
+          // If no .data plane was emitted, continue
+        }
+      }
       await fs.rename(tmpPath, deltaPath)
 
-      // Release the lock — the desktop is clean and can be handed out again.
+      // Release the lock and clear previous user assignment so the clean desktop can be claimed.
       await this.prisma.machine.update({
         where: { id: machineId },
-        data: { status: OFF_STATUS }
+        data: { status: OFF_STATUS, userId: null }
       })
       this.debug.info(`machine=${machineId} reset to golden-image baseline`)
     } catch (err) {
-      // The new delta failed to build. The live delta is untouched (temp+rename),
-      // but the machine is still parked in 'error' so it stays out of the checkout
-      // pool until an operator — or a later shutdown event — recovers it. Clean up
-      // the orphan temp file first.
       await fs.unlink(tmpPath).catch(() => {})
+      await fs.unlink(`${tmpPath}.data`).catch(() => {})
       this.debug.error(
         `machine=${machineId} reset failed: ${(err as Error).message} — parking in error`
       )
@@ -160,14 +175,23 @@ export class NonPersistentResetService {
   }
 }
 
-function qemuImgCreateBacked (backing: string, dest: string): Promise<void> {
-  return new Promise((resolve, reject) => {
-    execFile(
-      'qemu-img',
-      ['create', '-f', 'qcow2', '-F', 'qcow2', '-b', backing, dest],
-      { maxBuffer: 1024 * 1024 },
-      (err) => (err ? reject(err) : resolve())
-    )
+async function createBackedBaseline (
+  backing: string,
+  dest: string,
+  targetFormat: 'hdi' | 'qcow2',
+  sizeGB: number
+): Promise<void> {
+  const { QemuImgService } = await import('@infinibay/core')
+  const imgSvc = new QemuImgService()
+  if (targetFormat === 'hdi' && !backing.toLowerCase().endsWith('.hdi')) {
+    await imgSvc.convertImage({ sourcePath: backing, destPath: dest, destFormat: 'hdi' })
+    return
+  }
+  await imgSvc.createImage({
+    path: dest,
+    sizeGB,
+    format: targetFormat,
+    backingFile: backing
   })
 }
 

@@ -49,6 +49,9 @@ const USER_GRANTS: Array<{ permission: string, scope: Scope }> = [
   // self-service profile
   { permission: 'user:view', scope: 'OWN' },
   { permission: 'user:edit', scope: 'OWN' },
+  // self-service desktop pools
+  { permission: 'pool:view', scope: 'ANY' },
+  { permission: 'pool:connect', scope: 'ANY' },
   // read-only context the workspace needs
   { permission: 'department:view', scope: 'ANY' },
   { permission: 'network:view', scope: 'ANY' },

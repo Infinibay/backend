@@ -111,8 +111,13 @@ export class AgentStorageMigrationAdapter implements VMStorageMigrationAdapter {
     const useSparse = await this.negotiateSparse(legs)
     logger.info(`Migration ${machineId}: disk transfer mode = ${useSparse ? 'sparse (allocated-only)' : 'raw (full image)'}`)
 
-    // 1+2+3: transfer every disk and prove its integrity on the target BEFORE any deletion.
-    for (const p of diskPaths) {
+    // Expand Hyperion HDI disks to include their companion `.data` plane (transferred BEFORE metadata).
+    const expandedPaths = diskPaths.flatMap((p) =>
+      p.toLowerCase().endsWith('.hdi') ? [`${p}.data`, p] : [p]
+    )
+
+    // 1+2+3: transfer every disk file and prove its integrity on the target BEFORE any deletion.
+    for (const p of expandedPaths) {
       if (useSparse) {
         await this.transferOneSparse(machineId, p, legs, onBytes)
       } else {
@@ -122,13 +127,9 @@ export class AgentStorageMigrationAdapter implements VMStorageMigrationAdapter {
     }
 
     // 4: reclaiming the source is the ONLY destructive step (invariant I2 — never
-    // before every disk is checksum-proven on the target). With deferReclaim the
-    // caller (migrateStoppedMachineToNode) runs it via reclaimSourceStorage strictly
-    // AFTER the Machine.nodeId commit is durable, so an interrupted commit can never
-    // strand the VM pointing at a node whose disk was already deleted. Legacy callers
-    // (deferReclaim unset) keep the pre-commit delete here for backward compatibility.
+    // before every disk is checksum-proven on the target).
     if (this.deleteSourceAfter && !deferReclaim) {
-      await this.deleteSources(machineId, diskPaths, legs)
+      await this.deleteSources(machineId, expandedPaths, legs)
     }
   }
 
@@ -150,7 +151,10 @@ export class AgentStorageMigrationAdapter implements VMStorageMigrationAdapter {
     if (sourceNodeId === targetNodeId || diskPaths.length === 0) return
     const legs = await this.resolveLegs(sourceNodeId, targetNodeId)
     if (legs.samePhysicalStore) return
-    await this.deleteSources(machineId, diskPaths, legs)
+    const expandedPaths = diskPaths.flatMap((p) =>
+      p.toLowerCase().endsWith('.hdi') ? [p, `${p}.data`] : [p]
+    )
+    await this.deleteSources(machineId, expandedPaths, legs)
   }
 
   /**

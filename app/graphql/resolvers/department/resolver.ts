@@ -850,9 +850,12 @@ export class DepartmentResolver {
   @Can('department:edit')
   async removeDepartmentVpnPeer (
     @Arg('peerId') peerId: string,
-    @Ctx() { prisma }: InfinibayContext
+    @Ctx() ctx: InfinibayContext
   ): Promise<boolean> {
-    const svc = new DepartmentAdvancedNetworkService(prisma)
+    const peer = await ctx.prisma.departmentVpnPeer.findUnique({ where: { id: peerId }, select: { departmentId: true } })
+    if (!peer) throw new UserInputError('VPN device not found')
+    if (ctx.assertCan) await ctx.assertCan('department:edit', { departmentId: peer.departmentId })
+    const svc = new DepartmentAdvancedNetworkService(ctx.prisma)
     return await svc.removeVpnPeer(peerId)
   }
 
@@ -875,10 +878,13 @@ export class DepartmentResolver {
   @Can('department:edit')
   async unpinDepartmentDhcpLease (
     @Arg('reservationId') reservationId: string,
-    @Ctx() { prisma, req }: InfinibayContext
+    @Ctx() ctx: InfinibayContext
   ): Promise<DepartmentNetworkConfigType> {
-    const requestHost = hostFromHeader(req?.headers['x-forwarded-host'] ?? req?.headers.host)
-    const svc = new DepartmentAdvancedNetworkService(prisma, requestHost)
+    const res = await ctx.prisma.departmentDhcpReservation.findUnique({ where: { id: reservationId }, select: { departmentId: true } })
+    if (!res) throw new UserInputError('DHCP reservation not found')
+    if (ctx.assertCan) await ctx.assertCan('department:edit', { departmentId: res.departmentId })
+    const requestHost = hostFromHeader(ctx.req?.headers['x-forwarded-host'] ?? ctx.req?.headers.host)
+    const svc = new DepartmentAdvancedNetworkService(ctx.prisma, requestHost)
     return await svc.unpinDhcpLease(reservationId)
   }
 
@@ -898,10 +904,13 @@ export class DepartmentResolver {
   @Can('department:edit')
   async removeDepartmentPortForward (
     @Arg('id') id: string,
-    @Ctx() { prisma, req }: InfinibayContext
+    @Ctx() ctx: InfinibayContext
   ): Promise<DepartmentNetworkConfigType> {
-    const requestHost = hostFromHeader(req?.headers['x-forwarded-host'] ?? req?.headers.host)
-    const svc = new DepartmentAdvancedNetworkService(prisma, requestHost)
+    const pf = await ctx.prisma.departmentPortForward.findUnique({ where: { id }, select: { departmentId: true } })
+    if (!pf) throw new UserInputError('Port forward rule not found')
+    if (ctx.assertCan) await ctx.assertCan('department:edit', { departmentId: pf.departmentId })
+    const requestHost = hostFromHeader(ctx.req?.headers['x-forwarded-host'] ?? ctx.req?.headers.host)
+    const svc = new DepartmentAdvancedNetworkService(ctx.prisma, requestHost)
     return await svc.removePortForward(id)
   }
 
