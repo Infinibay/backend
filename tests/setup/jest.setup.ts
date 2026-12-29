@@ -81,7 +81,9 @@ jest.mock('socket.io', () => ({
 jest.mock('systeminformation', () => ({
   graphics: jest.fn(() => ({ controllers: [] })),
   cpu: jest.fn(() => ({ cores: 8 })),
-  mem: jest.fn(() => ({ total: 16000000000 }))
+  currentLoad: jest.fn(() => ({ currentLoad: 15 })),
+  mem: jest.fn(() => ({ total: 16000000000, available: 8000000000 })),
+  fsSize: jest.fn(() => [{ mount: '/', size: 500 * 1024 ** 3, used: 100 * 1024 ** 3, available: 400 * 1024 ** 3 }])
 }))
 
 // ── Environment variables for testing ─────────────────────────────────────────
@@ -93,6 +95,7 @@ process.env.FRONTEND_URL = 'http://localhost:3000'
 process.env.APP_HOST = '192.168.1.100'
 process.env.GRAPHIC_HOST = '192.168.1.100'
 process.env.INFINIBAY_BASE_DIR = '/tmp/infinibay-test'
+process.env.INFINIBAY_CERT_DIR = '/tmp/infinibay-test/certs'
 process.env.VIRTIO_WIN_ISO_PATH = '/tmp/virtio-win.iso'
 
 // ── Lifecycle hooks ────────────────────────────────────────────────────────────

@@ -12,16 +12,22 @@ jest.mock('@services/InfinizationService', () => ({
 
 // Disk side effects are mocked so we assert on intent, not on a real qcow2.
 jest.mock('fs/promises', () => ({ __esModule: true, default: { unlink: jest.fn(), rename: jest.fn() } }))
-jest.mock('child_process', () => ({ __esModule: true, execFile: jest.fn() }))
+const mockCreateImage = jest.fn<(...args: any[]) => Promise<void>>()
+const mockConvertImage = jest.fn<(...args: any[]) => Promise<void>>()
+jest.mock('@infinibay/core', () => ({
+  __esModule: true,
+  QemuImgService: jest.fn(() => ({
+    createImage: mockCreateImage,
+    convertImage: mockConvertImage
+  }))
+}))
 
 import fs from 'fs/promises'
-import { execFile } from 'child_process'
 import { getInfinization } from '@services/InfinizationService'
 import { NonPersistentResetService } from '@services/pool/NonPersistentResetService'
 
 const mockedUnlink = fs.unlink as unknown as jest.Mock<(...args: any[]) => any>
 const mockedRename = fs.rename as unknown as jest.Mock<(...args: any[]) => any>
-const mockedExecFile = execFile as unknown as jest.Mock<(...args: any[]) => any>
 const mockedGetInfinization = getInfinization as unknown as jest.Mock<(...args: any[]) => any>
 
 // A pool-owned, non-persistent machine that is eligible for reset.
@@ -48,8 +54,8 @@ describe('NonPersistentResetService.handleShutdown', () => {
 
     mockedUnlink.mockResolvedValue(undefined)
     mockedRename.mockResolvedValue(undefined)
-    // qemu-img create: invoke the trailing callback with no error (success).
-    mockedExecFile.mockImplementation((...args: any[]) => args[args.length - 1](null))
+    mockCreateImage.mockResolvedValue(undefined)
+    mockConvertImage.mockResolvedValue(undefined)
     mockedGetInfinization.mockResolvedValue({
       getVMStatus: jest.fn(async () => ({ processAlive: false }))
     })
@@ -73,14 +79,15 @@ describe('NonPersistentResetService.handleShutdown', () => {
     // delta. unlink is the stale-temp pre-clean; qemu-img targets the temp path.
     const tmpMatch = expect.stringMatching(/\/disks\/vm-1\.qcow2\.rebuild-.*\.tmp$/)
     expect(mockedUnlink).toHaveBeenCalledWith(tmpMatch)
-    expect(mockedExecFile).toHaveBeenCalledWith(
-      'qemu-img',
-      expect.arrayContaining(['-b', '/disks/base/golden.qcow2']),
-      expect.anything(),
-      expect.any(Function)
+    expect(mockCreateImage).toHaveBeenCalledWith(
+      expect.objectContaining({
+        path: tmpMatch,
+        backingFile: '/disks/base/golden.qcow2',
+        format: 'qcow2'
+      })
     )
     expect(mockedRename).toHaveBeenCalledWith(tmpMatch, '/disks/vm-1.qcow2')
-    expect(prisma.machine.update).toHaveBeenCalledWith({ where: { id: 'vm-1' }, data: { status: 'off' } })
+    expect(prisma.machine.update).toHaveBeenCalledWith({ where: { id: 'vm-1' }, data: { status: 'off', userId: null } })
   })
 
   it('skips disk work and does not release when the claim is lost (count 0)', async () => {
@@ -90,14 +97,14 @@ describe('NonPersistentResetService.handleShutdown', () => {
     await service.handleShutdown('vm-1')
 
     expect(mockedUnlink).not.toHaveBeenCalled()
-    expect(mockedExecFile).not.toHaveBeenCalled()
+    expect(mockCreateImage).not.toHaveBeenCalled()
     expect(prisma.machine.update).not.toHaveBeenCalled()
   })
 
   it('parks the machine in error (never off) when the rebuild fails', async () => {
     prisma.machine.findUnique.mockResolvedValue(eligibleMachine() as any)
     prisma.machine.updateMany.mockResolvedValue({ count: 1 })
-    mockedExecFile.mockImplementation((...args: any[]) => args[args.length - 1](new Error('qemu-img boom')))
+    mockCreateImage.mockRejectedValueOnce(new Error('qemu-img boom'))
 
     await service.handleShutdown('vm-1')
 

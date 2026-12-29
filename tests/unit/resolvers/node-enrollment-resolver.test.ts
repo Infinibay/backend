@@ -69,9 +69,11 @@ describe('NodeResolver — enrollment admin ops', () => {
   })
 
   it('rejectNode marks the node rejected and returns true', async () => {
+    mockPrisma.node.findUnique.mockResolvedValue({ id: 'n1', role: 'compute' } as never)
+    mockPrisma.machine.findMany.mockResolvedValue([] as never)
     mockPrisma.node.update.mockResolvedValue({ id: 'n1' } as never)
 
-    const ok = await resolver.rejectNode('n1', ctx)
+    const ok = await resolver.rejectNode('n1', null, ctx)
 
     expect(ok).toBe(true)
     expect(mockPrisma.node.update).toHaveBeenCalledWith(

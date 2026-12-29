@@ -509,7 +509,7 @@ describe('VMRecommendationService', () => {
             machineId,
             timestamp: expect.any(Object)
           },
-          orderBy: { timestamp: 'desc' },
+          orderBy: { timestamp: 'asc' },
           take: expect.any(Number)
         })
       })
@@ -785,7 +785,7 @@ describe('VMRecommendationService', () => {
           machineId,
           timestamp: expect.any(Object)
         },
-        orderBy: { timestamp: 'desc' },
+        orderBy: { timestamp: 'asc' },
         take: expect.any(Number)
       })
 

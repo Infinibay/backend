@@ -93,7 +93,13 @@ describe('VMHealthQueueManager', () => {
     publicIP: null,
     nodeId: null,
     firewallRuleSetId: null,
-    poolId: null
+    poolId: null,
+    dnsHostname: null,
+    haEnabled: false,
+    haStranded: false,
+    haLastFailoverAt: null,
+    migrationJobId: null,
+    goldenImageBuildId: null
   })
 
   describe('queueHealthCheck', () => {

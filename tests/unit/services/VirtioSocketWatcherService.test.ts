@@ -630,7 +630,15 @@ describe('VirtioSocketWatcherService', () => {
   })
 
   describe('Command Execution', () => {
+    const parseSentEnvelope = (raw: string): any => {
+      const parsed = JSON.parse(raw.replace('\n', ''))
+      return parsed?.type === 'signed' && typeof parsed.payload === 'string'
+        ? JSON.parse(parsed.payload)
+        : parsed
+    }
+
     beforeEach(async () => {
+      process.env.INFINIBAY_AGENT_HMAC_SECRET = 'test-agent-hmac-secret-for-unit-tests'
       await service.start()
 
       // Setup VM in database
@@ -644,6 +652,7 @@ describe('VirtioSocketWatcherService', () => {
       await new Promise(resolve => setTimeout(resolve, 100))
       mockSocket.emit('connect')
       await new Promise(resolve => setTimeout(resolve, 100))
+      mockSocket.write.mockClear()
     })
 
     describe('Safe Command Format Tests', () => {
@@ -661,7 +670,7 @@ describe('VirtioSocketWatcherService', () => {
 
         // Extract and parse the sent message
         const sentMessage = mockSocket.write.mock.calls[0][0] as string
-        const commandData = JSON.parse(sentMessage.replace('\n', ''))
+        const commandData = parseSentEnvelope(sentMessage)
 
         // Verify the exact structure matches InfiniService serde expectations
         expect(commandData).toMatchObject({
@@ -717,7 +726,7 @@ describe('VirtioSocketWatcherService', () => {
         await new Promise(resolve => setTimeout(resolve, 50))
 
         const sentMessage = mockSocket.write.mock.calls[0][0] as string
-        const commandData = JSON.parse(sentMessage.replace('\n', ''))
+        const commandData = parseSentEnvelope(sentMessage)
 
         expect(commandData).toMatchObject({
           type: 'SafeCommand',
@@ -750,7 +759,7 @@ describe('VirtioSocketWatcherService', () => {
         await new Promise(resolve => setTimeout(resolve, 50))
 
         const sentMessage = mockSocket.write.mock.calls[0][0] as string
-        const commandData = JSON.parse(sentMessage.replace('\n', ''))
+        const commandData = parseSentEnvelope(sentMessage)
 
         expect(commandData).toMatchObject({
           type: 'SafeCommand',
@@ -783,7 +792,7 @@ describe('VirtioSocketWatcherService', () => {
         await new Promise(resolve => setTimeout(resolve, 50))
 
         const sentMessage = mockSocket.write.mock.calls[0][0] as string
-        const commandData = JSON.parse(sentMessage.replace('\n', ''))
+        const commandData = parseSentEnvelope(sentMessage)
 
         expect(commandData).toMatchObject({
           type: 'SafeCommand',
@@ -816,7 +825,7 @@ describe('VirtioSocketWatcherService', () => {
         await new Promise(resolve => setTimeout(resolve, 50))
 
         const sentMessage = mockSocket.write.mock.calls[0][0] as string
-        const commandData = JSON.parse(sentMessage.replace('\n', ''))
+        const commandData = parseSentEnvelope(sentMessage)
 
         expect(commandData).toMatchObject({
           type: 'SafeCommand',
@@ -857,7 +866,7 @@ describe('VirtioSocketWatcherService', () => {
         await new Promise(resolve => setTimeout(resolve, 50))
 
         const sentMessage = mockSocket.write.mock.calls[0][0] as string
-        const commandData = JSON.parse(sentMessage.replace('\n', ''))
+        const commandData = parseSentEnvelope(sentMessage)
 
         expect(commandData).toMatchObject({
           type: 'SafeCommand',
@@ -899,7 +908,7 @@ describe('VirtioSocketWatcherService', () => {
         await new Promise(resolve => setTimeout(resolve, 50))
 
         const sentMessage = mockSocket.write.mock.calls[0][0] as string
-        const commandData = JSON.parse(sentMessage.replace('\n', ''))
+        const commandData = parseSentEnvelope(sentMessage)
 
         expect(commandData.command_type).toMatchObject({
           action: 'ExecutePowerShellScript',
@@ -936,7 +945,7 @@ describe('VirtioSocketWatcherService', () => {
         await new Promise(resolve => setTimeout(resolve, 50))
 
         const sentMessage = mockSocket.write.mock.calls[0][0] as string
-        const commandData = JSON.parse(sentMessage.replace('\n', ''))
+        const commandData = parseSentEnvelope(sentMessage)
 
         // With ?? operator, 0 should be preserved
         expect(commandData.command_type.timeout_seconds).toBe(0)
@@ -969,7 +978,7 @@ describe('VirtioSocketWatcherService', () => {
         await new Promise(resolve => setTimeout(resolve, 50))
 
         const sentMessage = mockSocket.write.mock.calls[0][0] as string
-        const commandData = JSON.parse(sentMessage.replace('\n', ''))
+        const commandData = parseSentEnvelope(sentMessage)
 
         // Verify the exact structure matches InfiniService serde expectations
         expect(commandData).toMatchObject({
@@ -1010,7 +1019,7 @@ describe('VirtioSocketWatcherService', () => {
         await new Promise(resolve => setTimeout(resolve, 50))
 
         const sentMessage = mockSocket.write.mock.calls[0][0] as string
-        const commandData = JSON.parse(sentMessage.replace('\n', ''))
+        const commandData = parseSentEnvelope(sentMessage)
 
         // JSON serialization omits undefined values, so they won't be in the message
         expect(commandData).toMatchObject({
@@ -1044,7 +1053,7 @@ describe('VirtioSocketWatcherService', () => {
         await new Promise(resolve => setTimeout(resolve, 50))
 
         const sentMessage = mockSocket.write.mock.calls[0][0] as string
-        const commandData = JSON.parse(sentMessage.replace('\n', ''))
+        const commandData = parseSentEnvelope(sentMessage)
 
         expect(commandData.timeout).toBe(45) // 45000ms = 45s
 

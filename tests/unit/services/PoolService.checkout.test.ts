@@ -69,7 +69,7 @@ describe('PoolService.checkOutDesktopForUser', () => {
     expect(result.id).toBe('m-1')
     expect(prisma.machine.updateMany).toHaveBeenCalledWith(
       expect.objectContaining({
-        where: expect.objectContaining({ id: 'm-1', status: { in: ['off', 'stopped', 'paused'] } }),
+        where: expect.objectContaining({ id: 'm-1', status: { in: ['off', 'stopped', 'paused', 'suspended'] } }),
         data: expect.objectContaining({ status: 'starting' })
       })
     )

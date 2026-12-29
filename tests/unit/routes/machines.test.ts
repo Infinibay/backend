@@ -193,7 +193,7 @@ describe('GET /api/machines/:id/connection-file', () => {
     )
     expect(res.headers['x-content-type-options']).toBe('nosniff')
     expect(res.headers['cache-control']).toBe('no-store')
-    expect(notifyHostDaemonAttach).toHaveBeenCalledWith('vm-1', 5901, '/dev/dri/renderD128')
+    expect(notifyHostDaemonAttach).toHaveBeenCalledWith('vm-1', 5901, '/dev/dri/renderD128', null)
 
     expect(JSON.parse(res.text)).toEqual({
       version: 1,

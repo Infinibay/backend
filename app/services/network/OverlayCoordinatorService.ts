@@ -145,12 +145,16 @@ export class OverlayCoordinatorService {
     if (!dept || !dept.bridgeName) return
     const localNodeId = await resolveLocalNodeId()
 
+    let stillMember = false
     await segmentLock.runExclusive(`${deptId}:${nodeId}`, async () => {
       // Re-read INSIDE the lock: a concurrent placement may have re-populated the node.
       // Include the master (gateway owner, may host 0 dept VMs) so tearing down the
       // MASTER's own segment is impossible (it is always a member).
       const members = await this.computeMembersWithMaster(deptId, localNodeId)
-      if (members.some(m => m.nodeId === nodeId)) return
+      if (members.some(m => m.nodeId === nodeId)) {
+        stillMember = true
+        return
+      }
 
       try {
         const executor = await this.dispatcher.executorForNode(nodeId)
@@ -159,6 +163,7 @@ export class OverlayCoordinatorService {
         debug.warn(`Overlay: destroySegment on ${nodeId} for dept ${deptId} failed: ${String(err)}`)
       }
     })
+    if (stillMember) return
 
     // Recompute survivors (WITH the master) and, if the departed node owned the
     // gateway, hand off. Force-adding the master keeps every survivor's peer set/FDB

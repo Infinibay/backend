@@ -1,5 +1,5 @@
 import 'reflect-metadata'
-import { describe, it, expect, beforeEach, jest, afterEach } from '@jest/globals'
+import { describe, it, expect, beforeEach, afterEach } from '@jest/globals'
 import { ISO as PrismaISO } from '@prisma/client'
 
 // Mock PrismaClient at module level since ISOService instantiates its own
@@ -22,6 +22,10 @@ jest.mock('@prisma/client', () => {
     PrismaClient: jest.fn(() => mockPrismaInstance)
   }
 })
+jest.mock('@utils/database', () => ({
+  __esModule: true,
+  default: mockPrismaInstance
+}))
 
 // Mock fs/promises
 jest.mock('fs/promises', () => {

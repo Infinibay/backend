@@ -18,7 +18,11 @@ import { createUser, createAdmin } from '../../setup/db-factories'
  * the test DB — the same one `testPrisma.prisma` is talking to. We seed
  * through testPrisma and read results back through the resolver.
  */
-describe('UserResolver — real database', () => {
+const describeDb = (process.env.SKIP_TEST_DB === '1' || process.env.SKIP_TEST_DB === 'true')
+  ? describe.skip
+  : describe
+
+describeDb('UserResolver — real database', () => {
   const prisma = testPrisma.prisma
   let resolver: UserResolver
   let adminContext: InfinibayContext

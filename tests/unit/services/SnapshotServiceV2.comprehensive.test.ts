@@ -18,6 +18,7 @@ const mockSnapshotManager = {
 jest.mock('@infinibay/core', () => {
   const actual = jest.requireActual('@infinibay/core') as any
   return {
+    ...actual,
     SnapshotManager: jest.fn(() => mockSnapshotManager),
     StorageError: actual.StorageError,
     StorageErrorCode: actual.StorageErrorCode
@@ -26,6 +27,7 @@ jest.mock('@infinibay/core', () => {
 
 // Mock fs
 jest.mock('fs', () => ({
+  ...jest.requireActual('fs'),
   existsSync: jest.fn(() => true)
 }))
 

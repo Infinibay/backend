@@ -101,6 +101,12 @@ function makeMachine(overrides?: Partial<Machine>): Machine {
     version: 1,
     poolId: null,
     nodeId: null,
+    dnsHostname: null,
+    haEnabled: false,
+    haStranded: false,
+    haLastFailoverAt: null,
+    migrationJobId: null,
+    goldenImageBuildId: null,
     ...overrides,
   }
 
@@ -108,6 +114,8 @@ function makeMachine(overrides?: Partial<Machine>): Machine {
     ...machine,
     nodeId: machine.nodeId ?? null,
     migrationJobId: machine.migrationJobId ?? null,
+    dnsHostname: machine.dnsHostname ?? null,
+    goldenImageBuildId: machine.goldenImageBuildId ?? null,
   }
 }
 
@@ -209,7 +217,7 @@ describe('CreateMachineServiceV2', () => {
 
   describe('validatePreconditions', () => {
     it('throws if machine has no department assigned', async () => {
-      const machine = makeMachine({ departmentId: null })
+      const machine = makeMachine({ departmentId: null, templateId: null })
       await expect(
         service.create(machine, 'user', 'pass', undefined, null, 'en_US.UTF-8', 'us', 'America/New_York'),
       ).rejects.toThrow('has no department assigned')
@@ -502,13 +510,15 @@ describe('CreateMachineServiceV2', () => {
           { vendor: 'NVIDIA Corporation', name: 'RTX 3080' },
           { vendor: 'Intel Corporation', name: 'UHD 630' },
           { vendor: 'Advanced Micro Devices, Inc. [AMD/ATI]', name: 'RX 6800' },
+          { vendor: 'VMware', name: 'SVGA II' },
         ],
       })
 
       const result = await service.getGraphicsInfo()
-      expect(result).toHaveLength(2)
+      expect(result).toHaveLength(3)
       expect(result[0].vendor).toBe('NVIDIA Corporation')
-      expect(result[1].vendor).toBe('Advanced Micro Devices, Inc. [AMD/ATI]')
+      expect(result[1].vendor).toBe('Intel Corporation')
+      expect(result[2].vendor).toBe('Advanced Micro Devices, Inc. [AMD/ATI]')
     })
 
     it('returns empty array on error', async () => {

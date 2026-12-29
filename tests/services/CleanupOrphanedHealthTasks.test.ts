@@ -39,6 +39,7 @@ describe('CleanupOrphanedHealthTasksJob', () => {
     jest.clearAllMocks()
 
     mockPrisma = mockDeep<PrismaClient>()
+    mockPrisma.vMHealthCheckQueue.deleteMany.mockResolvedValue({ count: 0 })
     job = new CleanupOrphanedHealthTasksJob(mockPrisma)
   })
 

@@ -54,6 +54,7 @@ describe('MachineCleanupService - Comprehensive Tests', () => {
     prisma.scriptExecution.deleteMany.mockResolvedValue({ count: 0 })
     prisma.firewallRule.deleteMany.mockResolvedValue({ count: 0 })
     prisma.firewallRuleSet.deleteMany.mockResolvedValue({ count: 0 })
+    prisma.departmentPortForward.deleteMany.mockResolvedValue({ count: 0 })
     prisma.firewallRuleSet.findFirst.mockResolvedValue(null)
     prisma.machine.delete.mockResolvedValue({} as any)
     prisma.$transaction.mockImplementation(async (fn: any) => {

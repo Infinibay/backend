@@ -44,9 +44,10 @@ describe('VMMigrationService — migration safety', () => {
       data: { status: 'moving' }
     }))
     expect(a.prepareMachineStorage).toHaveBeenCalledTimes(1)
-    // Committed: nodeId flipped to target AND status restored to the prior 'off'.
-    expect(mockPrisma.machine.update).toHaveBeenCalledWith(expect.objectContaining({
-      where: { id: 'vm-1' }, data: { nodeId: 'node-B', status: 'off' }
+    // Committed: guarded updateMany flips nodeId to target AND restores prior 'off'.
+    expect(mockPrisma.machine.updateMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: { id: 'vm-1', status: 'moving', nodeId: 'node-A' },
+      data: { nodeId: 'node-B', status: 'off' }
     }))
   })
 

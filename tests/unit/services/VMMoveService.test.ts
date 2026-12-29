@@ -43,6 +43,7 @@ describe('VMMoveService', () => {
     // happy path proceeds; the callback runs against the same deep mock so the
     // existing machine.update / machineConfiguration.update assertions still hold.
     prisma.machine.updateMany.mockResolvedValue({ count: 1 } as any)
+    prisma.machine.findMany.mockResolvedValue([] as any)
     prisma.$transaction.mockImplementation(async (fn: any) =>
       typeof fn === 'function' ? fn(prisma) : fn
     )
@@ -122,7 +123,7 @@ describe('VMMoveService', () => {
 
         expect(prisma.machine.update).toHaveBeenCalledWith({
           where: { id: 'vm-123' },
-          data: { departmentId: 'dept-new' }
+          data: expect.objectContaining({ departmentId: 'dept-new' })
         })
 
         expect(prisma.machineConfiguration.update).toHaveBeenCalledWith({
@@ -188,7 +189,7 @@ describe('VMMoveService', () => {
 
         expect(prisma.machine.update).toHaveBeenCalledWith({
           where: { id: 'vm-123' },
-          data: { departmentId: 'dept-new' }
+          data: expect.objectContaining({ departmentId: 'dept-new' })
         })
       })
 

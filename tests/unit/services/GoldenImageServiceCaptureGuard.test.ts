@@ -58,7 +58,11 @@ describe('GoldenImageService — SF-2 capture disk-op (CAPTURING) guard', () => 
   let prisma: DeepMockProxy<PrismaClient>
   let service: GoldenImageService
   // A no-op virtio watcher; sealing is stubbed below.
-  const virtioWatcher = { sendSafeCommand: jest.fn() } as any
+  const virtioWatcher = {
+    sendSafeCommand: jest.fn(),
+    isVmConnected: jest.fn().mockReturnValue(true),
+    getVmClockOffset: jest.fn().mockReturnValue(0)
+  } as any
 
   const machine: MachineWithConfig = {
     id: 'vm-1',
@@ -153,7 +157,7 @@ describe('GoldenImageService — SF-2 capture disk-op (CAPTURING) guard', () => 
     await runCapture({ destroySource: false })
 
     // The boot goes through the guarded service, NOT infinization.startVM.
-    expect(startMachineMock).toHaveBeenCalledWith('vm-1')
+    expect(startMachineMock).toHaveBeenCalledWith('vm-1', { allowGoldenImageBuild: true })
     // A release must precede the first start.
     const firstStart = calls.indexOf('start')
     const firstRelease = calls.indexOf('release')
@@ -173,7 +177,7 @@ describe('GoldenImageService — SF-2 capture disk-op (CAPTURING) guard', () => 
 
     await runCapture({ destroySource: true })
 
-    expect(startMachineMock).toHaveBeenCalledWith('vm-1')
+    expect(startMachineMock).toHaveBeenCalledWith('vm-1', { allowGoldenImageBuild: true })
     expect(order.indexOf('release')).toBeGreaterThanOrEqual(0)
     expect(order.indexOf('start')).toBeGreaterThan(order.indexOf('release'))
   })

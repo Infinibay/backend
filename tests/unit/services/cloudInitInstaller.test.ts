@@ -403,7 +403,7 @@ describe('CloudInitInstaller', () => {
       const joined = commands.join('\n')
       expect(joined).toContain('curl')
       expect(joined).toContain('wget')
-      expect(joined).toContain('qemu-guest-agent')
+      expect(joined).toContain('spice-vdagent')
     })
 
     it('should create cloud scripts directory', async () => {

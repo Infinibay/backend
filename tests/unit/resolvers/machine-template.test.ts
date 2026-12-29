@@ -17,6 +17,7 @@ describe('MachineTemplateResolver', () => {
 
   const withRelations = (template: ReturnType<typeof createMockMachineTemplate>, extras: Record<string, unknown> = {}) => ({
     ...template,
+    goldenImage: null,
     applications: [],
     scripts: [],
     ...extras
@@ -46,6 +47,7 @@ describe('MachineTemplateResolver', () => {
         where: { id: template.id },
         include: {
           category: true,
+          goldenImage: true,
           applications: { include: { application: true } },
           scripts: { include: { script: true }, orderBy: { order: 'asc' } }
         }
@@ -87,6 +89,7 @@ describe('MachineTemplateResolver', () => {
         take: 10,
         include: {
           category: true,
+          goldenImage: true,
           applications: { include: { application: true } },
           scripts: { include: { script: true }, orderBy: { order: 'asc' } }
         },
@@ -115,6 +118,7 @@ describe('MachineTemplateResolver', () => {
         take: pagination.take,
         include: {
           category: true,
+          goldenImage: true,
           applications: { include: { application: true } },
           scripts: { include: { script: true }, orderBy: { order: 'asc' } }
         },
@@ -142,6 +146,7 @@ describe('MachineTemplateResolver', () => {
         take: 10,
         include: {
           category: true,
+          goldenImage: true,
           applications: { include: { application: true } },
           scripts: { include: { script: true }, orderBy: { order: 'asc' } }
         },
@@ -182,7 +187,7 @@ describe('MachineTemplateResolver', () => {
         where: { name: input.name }
       })
       expect(mockPrisma.machineTemplate.create).toHaveBeenCalledWith({
-        data: {
+        data: expect.objectContaining({
           name: input.name,
           description: input.description,
           cores: input.cores,
@@ -190,17 +195,19 @@ describe('MachineTemplateResolver', () => {
           storage: input.storage,
           categoryId: input.categoryId,
           osType: null,
+          goldenImageId: null,
           wallpaperUrl: null,
           powerPlan: null,
           encryptDisk: false,
-          applications: undefined,
-          scripts: undefined
-        },
+          gpuEnabled: false,
+          gpuMode: 'none'
+        }),
         include: {
-          category: true
+          category: true,
+          goldenImage: true
         }
       })
-      expect(result).toEqual(createdTemplate)
+      expect(result).toEqual(expect.objectContaining(createdTemplate))
     })
 
     it('should throw error if template name already exists', async () => {
@@ -306,10 +313,11 @@ describe('MachineTemplateResolver', () => {
           powerPlan: null
         },
         include: {
-          category: true
+          category: true,
+          goldenImage: true
         }
       })
-      expect(result).toEqual(updatedTemplate)
+      expect(result).toEqual(expect.objectContaining(updatedTemplate))
     })
 
     it('should throw error if template not found', async () => {

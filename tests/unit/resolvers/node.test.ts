@@ -15,12 +15,19 @@ type NodeWithInventory = Node & {
 
 const nodeInclude = {
   disks: true,
+  gatewayForDepartments: {
+    select: {
+      name: true
+    }
+  },
   machines: {
     select: {
       status: true,
       cpuCores: true,
       ramGB: true,
-      diskSizeGB: true
+      diskSizeGB: true,
+      gpuPciAddress: true,
+      haStranded: true
     }
   }
 }
@@ -194,9 +201,9 @@ describe('NodeResolver', () => {
       totalNodes: 2,
       onlineNodes: 1,
       staleNodes: 1,
-      totalCores: 24,
-      totalRam: 49152,
-      totalDisks: 3
+      totalCores: 16,
+      totalRam: 32768,
+      totalDisks: 1
     })
   })
 })

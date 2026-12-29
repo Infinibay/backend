@@ -118,7 +118,7 @@ describe('SocketService', () => {
 
       expect(SocketIOServer).toHaveBeenCalledWith(mockHttpServer, {
         cors: {
-          origin: process.env.FRONTEND_URL || 'http://localhost:3000',
+          origin: [process.env.FRONTEND_URL || 'http://localhost:3000'],
           methods: ['GET', 'POST'],
           credentials: true
         },
@@ -153,7 +153,11 @@ describe('SocketService', () => {
 
       // Set up mocks before initialization
       ;(jwt.verify as jest.Mock).mockClear()
-      ;(jwt.verify as jest.Mock).mockReturnValue({ userId: 'user-123' })
+      ;(jwt.verify as jest.Mock).mockReturnValue({
+        userId: 'user-123',
+        role: 'USER',
+        exp: Math.floor(Date.now() / 1000) + 3600
+      })
       mockPrisma.user.findUnique.mockResolvedValue(mockUser)
 
       // Initialize after mocks are set
@@ -169,10 +173,6 @@ describe('SocketService', () => {
         await authMiddleware(mockSocket, next)
       }
 
-      // For now, skip checking next() call - focus on other assertions
-      // The issue is that the mock isn't being properly injected into the SocketService
-      // TODO: Fix the mock injection issue
-
       expect(jwt.verify).toHaveBeenCalledWith('test-token', 'test-secret-key')
       expect(mockPrisma.user.findUnique).toHaveBeenCalledWith({
         where: { id: 'user-123' },
@@ -181,12 +181,21 @@ describe('SocketService', () => {
           email: true,
           firstName: true,
           lastName: true,
-          role: true
+          role: true,
+          deleted: true,
+          tokenInvalidatedAt: true,
+          identityProviderId: true
         }
       })
       expect(mockSocket.userId).toBe('user-123')
       expect(mockSocket.userRole).toBe('USER')
-      expect(mockSocket.user).toEqual(mockUser)
+      expect(mockSocket.user).toEqual({
+        id: mockUser.id,
+        email: mockUser.email,
+        firstName: mockUser.firstName,
+        lastName: mockUser.lastName,
+        role: mockUser.role
+      })
       expect(next).toHaveBeenCalledWith()
     })
 
@@ -222,7 +231,11 @@ describe('SocketService', () => {
     })
 
     it('should reject if user not found', async () => {
-      (jwt.verify as jest.Mock).mockReturnValue({ userId: 'user-123' })
+      (jwt.verify as jest.Mock).mockReturnValue({
+        userId: 'user-123',
+        role: 'USER',
+        exp: Math.floor(Date.now() / 1000) + 3600
+      })
       mockPrisma.user.findUnique.mockResolvedValue(null)
 
       socketService.initialize(mockHttpServer)

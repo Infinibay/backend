@@ -80,14 +80,15 @@ describe('MachineLifecycleService', () => {
     service = new MachineLifecycleService(mockPrisma, mockUser)
   })
 
-  function createMockTx (overrides: Record<string, unknown> = {}) {
-    return {
+  function createMockTx (overrides: Record<string, any> = {}) {
+    const base = {
       department: {
         findUnique: jest.fn().mockResolvedValue(null as never),
         findFirst: jest.fn().mockResolvedValue(null as never)
       },
       machine: {
-        create: jest.fn().mockResolvedValue(null as never)
+        create: jest.fn().mockResolvedValue(null as never),
+        findMany: jest.fn().mockResolvedValue([] as never)
       },
       node: {
         findMany: jest.fn().mockResolvedValue([] as never)
@@ -109,8 +110,15 @@ describe('MachineLifecycleService', () => {
       },
       scriptExecution: {
         create: jest.fn().mockResolvedValue(null as never)
-      },
-      ...overrides
+      }
+    }
+    return {
+      ...base,
+      ...overrides,
+      machine: {
+        ...base.machine,
+        ...(overrides.machine ?? {})
+      }
     }
   }
 
@@ -234,23 +242,21 @@ describe('MachineLifecycleService', () => {
       expect(tx).toBeDefined()
       const capturedTx = tx as ReturnType<typeof createMockTx>
 
-      expect(capturedTx.node.findMany).toHaveBeenCalledWith({
-        select: {
+      expect(capturedTx.node.findMany).toHaveBeenCalledWith(expect.objectContaining({
+        where: {
+          maintenanceMode: false,
+          status: { in: ['online', 'approved'] }
+        },
+        select: expect.objectContaining({
           id: true,
           name: true,
+          role: true,
           cores: true,
           ram: true,
           updatedAt: true,
-          maintenanceMode: true,
-          machines: {
-            select: {
-              cpuCores: true,
-              ramGB: true,
-              diskSizeGB: true
-            }
-          }
-        }
-      })
+          maintenanceMode: true
+        })
+      }))
       expect(capturedTx.machine.create).toHaveBeenCalledWith(expect.objectContaining({
         data: expect.objectContaining({
           nodeId: 'node-123'
@@ -512,7 +518,14 @@ describe('MachineLifecycleService', () => {
       })
       // The claim flips the row to 'deleting' within the authorized scope.
       expect(mockPrisma.machine.updateMany).toHaveBeenCalledWith({
-        where: { id: 'machine-123', userId: mockUser?.id, status: { notIn: ['deleting', 'rebuilding'] } },
+        where: {
+          id: 'machine-123',
+          userId: mockUser?.id,
+          goldenImageBuildId: null,
+          status: {
+            notIn: ['deleting', 'rebuilding', 'moving', 'backing_up', 'restoring', 'snapshotting', 'capturing']
+          }
+        },
         data: { status: 'deleting' }
       })
       expect(mockCleanupVM).toHaveBeenCalledWith('machine-123')

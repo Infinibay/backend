@@ -108,7 +108,13 @@ describe('BackgroundHealthService', () => {
         localIP: null,
         publicIP: null,
         nodeId: null,
-        poolId: null
+        poolId: null,
+        dnsHostname: null,
+        haEnabled: false,
+        haStranded: false,
+        haLastFailoverAt: null,
+        migrationJobId: null,
+        goldenImageBuildId: null
       }
     ])
 
@@ -145,7 +151,7 @@ describe('BackgroundHealthService', () => {
 
       const { CronJob } = require('cron')
       expect(CronJob).toHaveBeenCalledWith(
-        '*/1 * * * *',
+        '0 2 * * *',
         expect.any(Function)
       )
     })
@@ -322,7 +328,13 @@ describe('BackgroundHealthService', () => {
           localIP: null,
           publicIP: null,
           nodeId: null,
-          poolId: null
+          poolId: null,
+          dnsHostname: null,
+          haEnabled: false,
+          haStranded: false,
+          haLastFailoverAt: null,
+          migrationJobId: null,
+          goldenImageBuildId: null
         },
         {
           id: 'vm-2',
@@ -344,7 +356,13 @@ describe('BackgroundHealthService', () => {
           localIP: null,
           publicIP: null,
           nodeId: null,
-          poolId: null
+          poolId: null,
+          dnsHostname: null,
+          haEnabled: false,
+          haStranded: false,
+          haLastFailoverAt: null,
+          migrationJobId: null,
+          goldenImageBuildId: null
         }
       ])
 
@@ -501,7 +519,13 @@ describe('BackgroundHealthService', () => {
           localIP: null,
           publicIP: null,
           nodeId: null,
-          poolId: null
+          poolId: null,
+          dnsHostname: null,
+          haEnabled: false,
+          haStranded: false,
+          haLastFailoverAt: null,
+          migrationJobId: null,
+          goldenImageBuildId: null
         }
       ])
 
@@ -594,7 +618,13 @@ describe('BackgroundHealthService', () => {
           localIP: null,
           publicIP: null,
           nodeId: null,
-          poolId: null
+          poolId: null,
+          dnsHostname: null,
+          haEnabled: false,
+          haStranded: false,
+          haLastFailoverAt: null,
+          migrationJobId: null,
+          goldenImageBuildId: null
         },
         {
           id: 'vm-running-2',
@@ -616,7 +646,13 @@ describe('BackgroundHealthService', () => {
           localIP: null,
           publicIP: null,
           nodeId: null,
-          poolId: null
+          poolId: null,
+          dnsHostname: null,
+          haEnabled: false,
+          haStranded: false,
+          haLastFailoverAt: null,
+          migrationJobId: null,
+          goldenImageBuildId: null
         }
       ])
 

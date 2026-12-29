@@ -1,5 +1,5 @@
 import 'reflect-metadata'
-import { describe, it, expect, beforeEach, jest } from '@jest/globals'
+import { describe, it, expect, beforeEach } from '@jest/globals'
 import { DirectPackageManager, PackageAction } from '../../../app/services/DirectPackageManager'
 import { PrismaClient } from '@prisma/client'
 

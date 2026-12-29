@@ -88,7 +88,21 @@ describe('DepartmentResolver', () => {
       totalMachines,
       firewallPolicy: dept.firewallPolicy,
       firewallDefaultConfig: dept.firewallDefaultConfig || undefined,
-      firewallCustomRules: dept.firewallCustomRules || undefined
+      firewallCustomRules: dept.firewallCustomRules || undefined,
+      maxVcpus: dept.maxVcpus ?? undefined,
+      maxRamGB: dept.maxRamGB ?? undefined,
+      maxVramGB: dept.maxVramGB ?? undefined,
+      maxStorageGB: dept.maxStorageGB ?? undefined,
+      maxDesktops: dept.maxDesktops ?? undefined,
+      autoSleepEnabled: dept.autoSleepEnabled ?? false,
+      autoSleepIdleMinutes: dept.autoSleepIdleMinutes ?? 30,
+      privateDnsEnabled: dept.privateDnsEnabled ?? true,
+      privateDnsDomain: dept.privateDnsDomain ?? undefined,
+      vmIsolationEnabled: dept.vmIsolationEnabled ?? false,
+      airGappedEnabled: dept.airGappedEnabled ?? false,
+      vpnEnabled: dept.vpnEnabled ?? false,
+      sharedStorageEnabled: dept.sharedStorageEnabled ?? false,
+      sharedStorageQuotaGB: dept.sharedStorageQuotaGB ?? 100
     }
   }
 

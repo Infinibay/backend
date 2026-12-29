@@ -27,6 +27,7 @@ module.exports = {
     '^@infinibay/libvirt-node$': '<rootDir>/__mocks__/libvirt-node.js'
   },
   rootDir: '',
+  moduleFileExtensions: ['ts', 'tsx', 'js', 'mjs', 'cjs', 'jsx', 'json', 'node'],
   testMatch: [
     '**/tests/**/*.test.ts',
     '**/tests/**/*.spec.ts'

@@ -153,10 +153,12 @@ async function main (): Promise<void> {
   if (TOKEN.length === 0) {
     console.error('[join] FATAL: INFINIBAY_CLUSTER_TOKEN is required')
     process.exit(1)
+    return
   }
   if (fs.existsSync(CERT_PATH)) {
     console.log(`[join] already enrolled (${CERT_PATH} exists) — nothing to do`)
     process.exit(0)
+    return
   }
   fs.mkdirSync(CERT_DIR, { recursive: true, mode: 0o700 })
 
@@ -180,7 +182,7 @@ async function main (): Promise<void> {
     // Resume by polling first; if the master has no record, re-enroll below.
     try {
       const cert = await pollOnce(csrPem)
-      if (cert) { console.log(`✅ Already approved. Cert at ${CERT_PATH}`); process.exit(0) }
+      if (cert) { console.log(`✅ Already approved. Cert at ${CERT_PATH}`); process.exit(0); return }
       printSas(csrPem, state)
       pollUntilIssued(csrPem)
       return
@@ -208,4 +210,7 @@ async function main (): Promise<void> {
   pollUntilIssued(csrPem)
 }
 
-void main()
+main().catch((err) => {
+  console.error(`[join] ${String(err)}`)
+  process.exit(1)
+})

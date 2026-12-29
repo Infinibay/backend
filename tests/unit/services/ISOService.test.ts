@@ -12,11 +12,15 @@ const mockISO = {
   delete: jest.fn<any, any[]>()
 } as { findFirst: jest.Mock; findUnique: jest.Mock; findMany: jest.Mock; create: jest.Mock; upsert: jest.Mock; update: jest.Mock; delete: jest.Mock }
 
-// Mock @prisma/client BEFORE ISOService imports it
+// Mock @prisma/client and @utils/database BEFORE ISOService imports it
 jest.mock('@prisma/client', () => ({
   __esModule: true,
   PrismaClient: jest.fn().mockReturnValue({ iSO: mockISO }),
   Prisma: {}
+}))
+jest.mock('@utils/database', () => ({
+  __esModule: true,
+  default: { iSO: mockISO }
 }))
 const mockPrismaISO = mockISO
 

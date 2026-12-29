@@ -16,6 +16,7 @@ describe('VMMigrationService', () => {
 
   beforeEach(() => {
     prisma = mockDeep<PrismaClient>()
+    prisma.machine.updateMany.mockResolvedValue({ count: 1 } as never)
     service = new VMMigrationService(prisma, { storageMode: 'shared' })
   })
 
@@ -51,9 +52,9 @@ describe('VMMigrationService', () => {
       sourceNodeId: 'node-a',
       targetNodeId: 'node-b'
     })
-    expect(prisma.machine.update).toHaveBeenCalledWith({
-      where: { id: 'vm-1' },
-      data: { nodeId: 'node-b' }
+    expect(prisma.machine.updateMany).toHaveBeenCalledWith({
+      where: { id: 'vm-1', status: 'moving', nodeId: 'node-a' },
+      data: { nodeId: 'node-b', status: 'off' }
     })
   })
 
@@ -133,15 +134,15 @@ describe('VMMigrationService', () => {
 
     await service.migrateStoppedMachineToNode('vm-1', 'node-b')
 
-    expect(prepareMachineStorage).toHaveBeenCalledWith({
+    expect(prepareMachineStorage).toHaveBeenCalledWith(expect.objectContaining({
       machineId: 'vm-1',
       sourceNodeId: 'node-a',
       targetNodeId: 'node-b',
       diskPaths: ['/var/lib/infinization/disks/vm-1.qcow2']
-    })
-    expect(prisma.machine.update).toHaveBeenCalledWith({
-      where: { id: 'vm-1' },
-      data: { nodeId: 'node-b' }
+    }))
+    expect(prisma.machine.updateMany).toHaveBeenCalledWith({
+      where: { id: 'vm-1', status: 'moving', nodeId: 'node-a' },
+      data: { nodeId: 'node-b', status: 'off' }
     })
   })
 

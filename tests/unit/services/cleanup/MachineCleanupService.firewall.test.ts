@@ -37,6 +37,7 @@ describe('MachineCleanupServiceV2 - Firewall Cleanup', () => {
     mockPrisma.pendingCommand.deleteMany.mockResolvedValue({ count: 0 })
     mockPrisma.scriptExecution.deleteMany.mockResolvedValue({ count: 0 })
     mockPrisma.firewallRule.deleteMany.mockResolvedValue({ count: 0 })
+    mockPrisma.departmentPortForward.deleteMany.mockResolvedValue({ count: 0 })
     mockPrisma.$transaction.mockImplementation(async (callback: any) => callback(mockPrisma))
 
     service = new MachineCleanupServiceV2(mockPrisma)
