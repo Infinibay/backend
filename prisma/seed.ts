@@ -259,7 +259,8 @@ async function createDefaultAppSettings (prisma: Prisma.TransactionClient | Pris
   // change. The setup fields are only written on CREATE — an existing row (an
   // install already past setup) is left untouched so a re-seed never re-opens
   // /setup or clobbers a completed state.
-  const devModeAdmin = process.env.INFINIBAY_DEV_MODE_ADMIN === '1' || DEFAULT_ADMIN_PASSWORD === 'password'
+  const skipAdminSeed = process.env.SKIP_ADMIN_SEED === '1'
+  const devModeAdmin = !skipAdminSeed && (process.env.INFINIBAY_DEV_MODE_ADMIN === '1' || DEFAULT_ADMIN_PASSWORD === 'password')
   try {
     await prisma.appSettings.upsert({
       where: {
@@ -295,8 +296,12 @@ async function main () {
     // Callbacks will be triggered during seeding, but they gracefully handle errors without failing the seed
     installCallbacks(prisma)
     await prisma.$transaction(async (transactionPrisma) => {
-      // Create admin user and departments
-      await createAdminUser()
+      // Create admin user unless deferred to first-run browser /setup wizard
+      if (process.env.SKIP_ADMIN_SEED === '1') {
+        console.log('Skipping CLI admin seed (SKIP_ADMIN_SEED=1) — initial Super Admin will be created at /setup')
+      } else {
+        await createAdminUser()
+      }
       // Seed system roles (SUPER_ADMIN/ADMIN/USER) + their verb grants, and
       // backfill roleId for the admin (and any pre-existing users).
       await applyRolePresets(prisma)

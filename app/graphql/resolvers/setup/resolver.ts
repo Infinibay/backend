@@ -14,6 +14,7 @@ import { invalidateSetupCache } from '@utils/setupState'
 import { getJWTSecret, setAuthCookies } from '@utils/jwtAuth'
 import { LocalNodeRegistrationService } from '@services/node/LocalNodeRegistrationService'
 import { ACCESS_TOKEN_TTL_SECONDS, issueRefreshToken, REFRESH_TOKEN_TTL_DAYS, revokeAllForUser } from '@services/auth/RefreshTokenService'
+import { applyRolePresets } from '@main/permissions/presets'
 
 import { DyummyType, SetupStatusType, SetupStepType } from './type'
 
@@ -26,6 +27,14 @@ export interface SetupResolverInterface {
   checkSetupStatus(ctx: InfinibayContext): Promise<DyummyType>
   setupStatus(ctx: InfinibayContext): Promise<SetupStatusType>
   completeSetup(ctx: InfinibayContext): Promise<SetupStatusType>
+  setupCreateInitialAdmin(
+    email: string,
+    firstName: string,
+    lastName: string,
+    password: string,
+    allowWeak: boolean | undefined,
+    ctx: InfinibayContext
+  ): Promise<SetupStatusType>
   setupChangeAdminPassword(newPassword: string, allowWeak: boolean | undefined, ctx: InfinibayContext): Promise<SetupStatusType>
 }
 
@@ -199,6 +208,118 @@ export class SetupResolver implements SetupResolverInterface {
     const status = await buildSetupStatus(ctx.prisma, true)
     return { ...status, accessToken: freshToken }
   }
+
+  /**
+   * Create the initial Super Admin account during first-run browser /setup.
+   * Strictly fail-closed: only succeeds when setup is still open AND zero users exist.
+   * Immediately signs the new Super Admin in (JWT + HttpOnly cookies) so the wizard continues seamlessly.
+   */
+  @Mutation(() => SetupStatusType)
+  async setupCreateInitialAdmin (
+    @Arg('email') email: string,
+    @Arg('firstName') firstName: string,
+    @Arg('lastName') lastName: string,
+    @Arg('password') password: string,
+    @Arg('allowWeak', () => Boolean, { nullable: true }) allowWeak: boolean | undefined,
+    @Ctx() ctx: InfinibayContext
+  ): Promise<SetupStatusType> {
+    const settings = await ctx.prisma.appSettings.findUnique({
+      where: { id: APP_SETTINGS_ID },
+      select: { setupCompleted: true }
+    })
+    if (settings?.setupCompleted) {
+      throw new ForbiddenError('Initial setup has already completed.')
+    }
+
+    const existingUsers = await ctx.prisma.user.count()
+    if (existingUsers > 0) {
+      throw new ForbiddenError('An administrator account already exists. Please sign in instead.')
+    }
+
+    const cleanEmail = email.trim().toLowerCase()
+    const cleanFirst = firstName.trim() || 'Admin'
+    const cleanLast = lastName.trim() || 'User'
+    if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      throw new UserInputError('Enter a valid email address.')
+    }
+    if (!password) {
+      throw new UserInputError('Password cannot be empty.')
+    }
+    if (!allowWeak) {
+      if (password.length < MIN_ADMIN_PASSWORD_LENGTH) {
+        throw new UserInputError(`Password must be at least ${MIN_ADMIN_PASSWORD_LENGTH} characters.`)
+      }
+      if (password === 'password') {
+        throw new UserInputError('Choose a password other than the default.')
+      }
+    }
+
+    const hashedPassword = await bcrypt.hash(password, parseInt(process.env.BCRYPT_ROUNDS || '10', 10))
+
+    // Ensure system role presets exist before assigning SUPER_ADMIN roleId
+    let superAdminRole = await ctx.prisma.role.findFirst({ where: { name: 'SUPER_ADMIN' } })
+    if (!superAdminRole) {
+      await applyRolePresets(ctx.prisma)
+      superAdminRole = await ctx.prisma.role.findFirst({ where: { name: 'SUPER_ADMIN' } })
+    }
+
+    const createdUser = await ctx.prisma.$transaction(async (tx) => {
+      const countInTx = await tx.user.count()
+      if (countInTx > 0) {
+        throw new ForbiddenError('An administrator account already exists. Please sign in instead.')
+      }
+      const user = await tx.user.create({
+        data: {
+          email: cleanEmail,
+          password: hashedPassword,
+          firstName: cleanFirst,
+          lastName: cleanLast,
+          role: 'SUPER_ADMIN',
+          roleId: superAdminRole?.id ?? null,
+          deleted: false
+        }
+      })
+      await tx.appSettings.upsert({
+        where: { id: APP_SETTINGS_ID },
+        update: { devModeAdmin: false, setupPhase: 'in_progress' },
+        create: {
+          id: APP_SETTINGS_ID,
+          theme: 'system',
+          wallpaper: 'wallpaper1.jpg',
+          logoUrl: null,
+          interfaceSize: 'xl',
+          setupCompleted: false,
+          setupPhase: 'in_progress',
+          devModeAdmin: false,
+          setupStartedAt: new Date()
+        }
+      })
+      return user
+    })
+
+    const accessToken = jwt.sign(
+      { userId: createdUser.id, userRole: createdUser.role },
+      getJWTSecret(),
+      { expiresIn: ACCESS_TOKEN_TTL_SECONDS }
+    )
+    const refresh = await issueRefreshToken(ctx.prisma, createdUser.id)
+    if (ctx.res) {
+      setAuthCookies(
+        ctx.res,
+        {
+          accessToken,
+          refreshToken: refresh.token,
+          accessTokenMaxAgeSeconds: ACCESS_TOKEN_TTL_SECONDS,
+          refreshTokenMaxAgeSeconds: REFRESH_TOKEN_TTL_DAYS * 24 * 60 * 60
+        },
+        ctx.req
+      )
+    }
+
+    invalidateSetupCache()
+    const status = await buildSetupStatus(ctx.prisma, true)
+    return { ...status, accessToken }
+  }
 }
 
 /** Assemble the SetupStatus payload (status + the onboarding step checklist). */
@@ -211,7 +332,10 @@ async function buildSetupStatus (
     select: { setupCompleted: true, setupPhase: true, devModeAdmin: true }
   })
 
-  const isoCount = await prisma.iSO.count({ where: { isAvailable: true } }).catch(() => 0)
+  const [isoCount, userCount] = await Promise.all([
+    prisma.iSO.count({ where: { isAvailable: true } }).catch(() => 0),
+    prisma.user.count().catch(() => 0)
+  ])
 
   const status = new SetupStatusType()
   const completed = settings?.setupCompleted ?? false
@@ -220,8 +344,9 @@ async function buildSetupStatus (
   status.completed = completed
   status.phase = settings?.setupPhase ?? 'pending'
   status.devModeAdmin = exposeDevModeAdmin ? rawDevModeAdmin : false
+  status.needsAdminSetup = !completed && userCount === 0
   status.steps = [
-    step('admin_password', 'Set a secure administrator password', !status.devModeAdmin),
+    step('admin_password', status.needsAdminSetup ? 'Create administrator account' : 'Set a secure administrator password', !status.needsAdminSetup && !status.devModeAdmin),
     step('permissions', 'Review group permissions', true),
     step('users', 'Create additional users', true),
     step('isos', 'Install at least one OS image (ISO)', isoCount > 0),

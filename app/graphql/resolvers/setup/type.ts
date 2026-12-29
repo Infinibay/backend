@@ -34,6 +34,10 @@ export class SetupStatusType {
   @Field(() => Boolean)
     devModeAdmin: boolean = false
 
+  /** True when setup is open and zero users exist → /setup creates the first Super Admin. */
+  @Field(() => Boolean)
+    needsAdminSetup: boolean = false
+
   @Field(() => [SetupStepType])
     steps: SetupStepType[] = []
 

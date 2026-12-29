@@ -348,8 +348,17 @@ async function checkPermissions (): Promise<void> {
   })
   const overrides = await prisma.rolePermission.count()
 
+  const appSettings = await prisma.appSettings.findUnique({
+    where: { id: 'default-settings' },
+    select: { setupCompleted: true }
+  }).catch(() => null)
+
   if (superAdmins === 0) {
-    addResult('fail', 'Administrative access', 'No active SUPER_ADMIN user exists')
+    if (appSettings && appSettings.setupCompleted === false) {
+      addResult('pass', 'Administrative access', 'First-run /setup is open — create the initial SUPER_ADMIN account in the browser at /setup')
+    } else {
+      addResult('fail', 'Administrative access', 'No active SUPER_ADMIN user exists')
+    }
   } else {
     addResult('pass', 'Administrative access', 'At least one active SUPER_ADMIN user exists', {
       superAdmins

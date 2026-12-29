@@ -2106,6 +2106,7 @@ type Mutation {
   setRolePermission(input: SetRolePermissionInput!): RoleType!
   setUserPermissionOverride(input: SetUserPermissionOverrideInput!): UserPermissionOverrideType!
   setupChangeAdminPassword(allowWeak: Boolean, newPassword: String!): SetupStatusType!
+  setupCreateInitialAdmin(allowWeak: Boolean, email: String!, firstName: String!, lastName: String!, password: String!): SetupStatusType!
   setupNode: DyummyType!
 
   """
@@ -3213,6 +3214,7 @@ type SetupStatusType {
   accessToken: String
   completed: Boolean!
   devModeAdmin: Boolean!
+  needsAdminSetup: Boolean!
   phase: String!
   steps: [SetupStepType!]!
 }
