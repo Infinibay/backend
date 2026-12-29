@@ -1,13 +1,15 @@
 import logger from '@main/logger'
 import jwt from 'jsonwebtoken'
 import { Arg, Ctx, Int, Mutation, Query, Resolver } from 'type-graphql'
-import { UserInputError } from '@utils/errors'
+import { ApolloError, UserInputError } from '@utils/errors'
 import { getJWTSecret } from '@utils/jwtAuth'
 import { sanitizeErrorForUser } from '@utils/sanitizeError'
 import { resolveConnectHost, hostFromHeader } from '@utils/resolveConnectHost'
 import { getSpiceProxyService } from '../../../services/console/SpiceProxyService'
 import {
+  checkInfiniGpuHostHealth,
   getInfiniGpuSessionManager,
+  InfiniGpuHostUnavailableError,
   notifyHostDaemonAttach,
   notifyHostDaemonVramPolicy
 } from '../../../services/console/InfiniGpuSessionManager'
@@ -364,6 +366,21 @@ export class MachineQueries {
 
     // InfiniGPU ephemeral signed session ticket when enabled & configured
     if (storedProtocol === 'infinigpu' && infiniGpuEnabled) {
+      const hostHealth = await checkInfiniGpuHostHealth()
+      if (!hostHealth.healthy) {
+        const unavailableErr = new InfiniGpuHostUnavailableError(
+          hostHealth.url,
+          hostHealth.reason ?? 'unreachable'
+        )
+        this.debug.warn(
+          `Refusing InfiniGPU ticket for VM ${id}: infinigpu-host unreachable at ${hostHealth.url} (${hostHealth.reason ?? 'unreachable'})`
+        )
+        throw new ApolloError(unavailableErr.message, 'SERVICE_UNAVAILABLE', {
+          service: 'infinigpu-host',
+          healthUrl: hostHealth.url,
+          reason: hostHealth.reason ?? 'unreachable'
+        })
+      }
       try {
         const session = getInfiniGpuSessionManager().createSession({
           machineId: machine.id,

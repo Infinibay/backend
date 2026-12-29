@@ -11,7 +11,9 @@ import {
   RUNNING_STATUS
 } from '../constants/machine-status'
 import {
+  checkInfiniGpuHostHealth,
   getInfiniGpuSessionManager,
+  InfiniGpuHostUnavailableError,
   notifyHostDaemonAttach
 } from '@services/console/InfiniGpuSessionManager'
 import {
@@ -127,6 +129,22 @@ router.get('/:id/connection-file', async (req: Request, res: Response): Promise<
       envHost: process.env.GRAPHIC_HOST,
       requestHost: hostFromHeader(req.headers['x-forwarded-host'] ?? req.headers.host)
     })
+
+    const hostHealth = await checkInfiniGpuHostHealth()
+    if (!hostHealth.healthy) {
+      const unavailableErr = new InfiniGpuHostUnavailableError(
+        hostHealth.url,
+        hostHealth.reason ?? 'unreachable'
+      )
+      debug.warn(
+        `Refusing InfiniGPU connection-file ticket for VM ${machine.id}: infinigpu-host unreachable at ${hostHealth.url} (${hostHealth.reason ?? 'unreachable'})`
+      )
+      res.status(503).json({
+        error: unavailableErr.message,
+        code: 'INFINIGPU_HOST_UNAVAILABLE'
+      })
+      return
+    }
 
     const session = getInfiniGpuSessionManager().createSession({
       machineId: machine.id,

@@ -193,6 +193,107 @@ export function getInfiniGpuSessionManager (): InfiniGpuSessionManager {
   return singletonManager
 }
 
+export const DEFAULT_INFINIGPU_HOST_HTTP_URL = 'http://127.0.0.1:9444'
+export const DEFAULT_INFINIGPU_HEALTH_TIMEOUT_MS = 2000
+
+export interface InfiniGpuHostHealthResult {
+  healthy: boolean
+  url: string
+  statusCode?: number
+  reason?: string
+}
+
+export class InfiniGpuHostUnavailableError extends Error {
+  public readonly healthUrl: string
+  public readonly reason: string
+
+  constructor (healthUrl: string, reason: string) {
+    super(
+      `InfiniGPU streaming service is currently unavailable (${reason}). ` +
+      'Verify that infinigpu-host is running and healthy; if backend was recently restarted or recreated, ' +
+      'recreate infinigpu-host and helios-host (e.g. `./dev.sh restart backend` or ' +
+      '`docker compose up -d --no-deps --force-recreate infinigpu-host helios-host`) and try again.'
+    )
+    this.name = 'InfiniGpuHostUnavailableError'
+    this.healthUrl = healthUrl
+    this.reason = reason
+  }
+}
+
+/**
+ * Checks whether the local `infinigpu-host` HTTP health endpoint (`GET /health`,
+ * defaulting to `http://127.0.0.1:9444/health`) is reachable and responding 2xx
+ * within a short bounded timeout (default 2s).
+ *
+ * Called before minting InfiniGPU viewer tickets so callers get a clear,
+ * actionable error when `infinigpu-host` is stopped or stranded in a stale
+ * `service:backend` network namespace instead of a cryptic client TCP RST.
+ */
+export async function checkInfiniGpuHostHealth (options?: {
+  baseUrl?: string
+  timeoutMs?: number
+}): Promise<InfiniGpuHostHealthResult> {
+  const rawBase = (options?.baseUrl ?? process.env.INFINIGPU_HOST_HTTP_URL ?? DEFAULT_INFINIGPU_HOST_HTTP_URL).trim()
+  const effectiveBase = rawBase || DEFAULT_INFINIGPU_HOST_HTTP_URL
+  const url = `${effectiveBase.replace(/\/+$/, '')}/health`
+  const timeoutMs =
+    options?.timeoutMs !== undefined && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
+      ? options.timeoutMs
+      : DEFAULT_INFINIGPU_HEALTH_TIMEOUT_MS
+
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), timeoutMs)
+
+  try {
+    const res = await fetch(url, {
+      method: 'GET',
+      signal: controller.signal
+    })
+    if (!res.ok) {
+      return {
+        healthy: false,
+        url,
+        statusCode: res.status,
+        reason: `HTTP ${res.status}`
+      }
+    }
+    return {
+      healthy: true,
+      url,
+      statusCode: res.status
+    }
+  } catch (err) {
+    const isAbort = err instanceof Error && err.name === 'AbortError'
+    if (isAbort) {
+      return { healthy: false, url, reason: `timed out after ${timeoutMs}ms` }
+    }
+    const baseMsg = err instanceof Error && err.message ? err.message : 'connection refused or reset'
+    const cause = err && typeof err === 'object' ? (err as { cause?: { code?: unknown; message?: unknown } }).cause : undefined
+    const causeDetail =
+      typeof cause?.code === 'string' && cause.code
+        ? cause.code
+        : (typeof cause?.message === 'string' && cause.message ? cause.message : '')
+    const reason = causeDetail && !baseMsg.includes(causeDetail) ? `${baseMsg} (${causeDetail})` : baseMsg
+    return { healthy: false, url, reason }
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+/**
+ * Throws `InfiniGpuHostUnavailableError` when `infinigpu-host` fails the
+ * bounded `/health` pre-check.
+ */
+export async function assertInfiniGpuHostHealthy (options?: {
+  baseUrl?: string
+  timeoutMs?: number
+}): Promise<void> {
+  const health = await checkInfiniGpuHostHealth(options)
+  if (!health.healthy) {
+    throw new InfiniGpuHostUnavailableError(health.url, health.reason ?? 'unreachable')
+  }
+}
+
 /**
  * Best-effort notification to the host `infinigpu-host` daemon to attach its
  * display capture loop:

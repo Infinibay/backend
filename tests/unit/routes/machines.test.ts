@@ -29,10 +29,19 @@ jest.mock('@main/permissions', () => ({
   toScopeInstance: jest.fn((m: any) => ({ ownerId: m.userId ?? null, departmentId: m.departmentId ?? null }))
 }))
 
-jest.mock('@services/console/InfiniGpuSessionManager', () => ({
-  getInfiniGpuSessionManager: jest.fn(),
-  notifyHostDaemonAttach: jest.fn().mockResolvedValue(true)
-}))
+jest.mock('@services/console/InfiniGpuSessionManager', () => {
+  const actual = jest.requireActual('@services/console/InfiniGpuSessionManager')
+  return {
+    ...actual,
+    checkInfiniGpuHostHealth: jest.fn().mockResolvedValue({
+      healthy: true,
+      url: 'http://127.0.0.1:9444/health',
+      statusCode: 200
+    }),
+    getInfiniGpuSessionManager: jest.fn(),
+    notifyHostDaemonAttach: jest.fn().mockResolvedValue(true)
+  }
+})
 
 jest.mock('@services/console/VmPreviewService', () => {
   const actual = jest.requireActual('@services/console/VmPreviewService')
@@ -46,6 +55,7 @@ import prisma from '@utils/database'
 import { verifyRequestAuth } from '@utils/jwtAuth'
 import { PermissionService } from '@main/permissions'
 import {
+  checkInfiniGpuHostHealth,
   getInfiniGpuSessionManager,
   notifyHostDaemonAttach
 } from '@services/console/InfiniGpuSessionManager'
@@ -88,6 +98,11 @@ describe('GET /api/machines/:id/connection-file', () => {
       can: canMock
     }))
 
+    ;(checkInfiniGpuHostHealth as jest.Mock).mockResolvedValue({
+      healthy: true,
+      url: 'http://127.0.0.1:9444/health',
+      statusCode: 200
+    })
     ;(getInfiniGpuSessionManager as jest.Mock).mockReturnValue({
       createSession: jest.fn().mockReturnValue({
         sessionId: 'sid-123',
@@ -164,6 +179,39 @@ describe('GET /api/machines/:id/connection-file', () => {
 
     const res2 = await request(buildApp()).get('/api/machines/vm-1/connection-file')
     expect(res2.status).toBe(400)
+  })
+
+  it('returns 503 with actionable message without minting a ticket when infinigpu-host is unreachable', async () => {
+    ;(verifyRequestAuth as jest.Mock).mockResolvedValue({ user: { id: 'user-1' } })
+    ;(prisma.machine.findFirst as jest.Mock).mockResolvedValue({
+      id: 'vm-1',
+      name: 'WS-1',
+      internalName: 'ws-1',
+      userId: 'user-1',
+      departmentId: null,
+      goldenImageBuildId: null,
+      configuration: { graphicProtocol: 'infinigpu' },
+      node: null
+    })
+    ;(checkInfiniGpuHostHealth as jest.Mock).mockResolvedValueOnce({
+      healthy: false,
+      url: 'http://127.0.0.1:9444/health',
+      reason: 'fetch failed (ECONNREFUSED)'
+    })
+
+    const createSessionMock = jest.fn()
+    ;(getInfiniGpuSessionManager as jest.Mock).mockReturnValue({ createSession: createSessionMock })
+
+    const res = await request(buildApp())
+      .get('/api/machines/vm-1/connection-file')
+      .set('Host', 'gpu.example.com:4000')
+
+    expect(res.status).toBe(503)
+    expect(res.body.code).toBe('INFINIGPU_HOST_UNAVAILABLE')
+    expect(res.body.error).toContain('InfiniGPU streaming service is currently unavailable')
+    expect(res.body.error).toContain('ECONNREFUSED')
+    expect(createSessionMock).not.toHaveBeenCalled()
+    expect(notifyHostDaemonAttach).not.toHaveBeenCalled()
   })
 
   it('returns .infinibay JSON descriptor with expected headers and notifies daemon', async () => {

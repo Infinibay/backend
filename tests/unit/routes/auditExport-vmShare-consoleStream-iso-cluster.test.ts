@@ -169,6 +169,45 @@ describe('Routes: auditExport, vmShare, consoleStream, isoUpload & cluster', () 
           ws.on('open', () => { ws.close(); reject(new Error('should not open')) })
         })
         expect(err409).toBe(409)
+
+        // 503 when infinigpu-host /health is unreachable
+        const prevInfiniGpu = process.env.INFINIGPU_ENABLED
+        const prevFetch = global.fetch
+        const { GraphicPortService } = await import('@utils/VirtManager/graphicPortService')
+        const proto = GraphicPortService.prototype as unknown as Record<string, unknown>
+        const prevGetGraphicPort = proto.getGraphicPort
+        try {
+          process.env.INFINIGPU_ENABLED = 'true'
+          global.fetch = jest.fn().mockRejectedValue(
+            Object.assign(new TypeError('fetch failed'), { cause: { code: 'ECONNREFUSED' } })
+          ) as unknown as typeof fetch
+          proto.getGraphicPort = jest.fn().mockResolvedValueOnce(5901)
+          authSpy.mockResolvedValueOnce({ user: { id: 'admin-1', role: 'SUPER_ADMIN' }, token: 't' } as any)
+          permSpy.mockResolvedValueOnce(new Map([['vm:console', 'ANY' as any]]))
+          canSpy.mockResolvedValueOnce(true)
+          mockPrisma.machine.findFirst.mockResolvedValueOnce({
+            id: 'vm-1',
+            internalName: 'vm-1',
+            name: 'VM 1',
+            goldenImageBuildId: null,
+            configuration: { graphicProtocol: 'infinigpu' }
+          } as any)
+
+          const err503 = await new Promise<number>((resolve, reject) => {
+            const ws = new WebSocket(`ws://127.0.0.1:${addr.port}/api/machines/vm-1/stream?token=abc`)
+            ws.on('unexpected-response', (_req, res) => resolve(res.statusCode || 0))
+            ws.on('error', () => {})
+            ws.on('open', () => { ws.close(); reject(new Error('should not open')) })
+          })
+          expect(err503).toBe(503)
+        } finally {
+          if (prevGetGraphicPort === undefined) delete proto.getGraphicPort
+          else proto.getGraphicPort = prevGetGraphicPort
+          if (prevInfiniGpu === undefined) delete process.env.INFINIGPU_ENABLED
+          else process.env.INFINIGPU_ENABLED = prevInfiniGpu
+          global.fetch = prevFetch
+        }
+
         permSpy.mockRestore()
         canSpy.mockRestore()
       } finally {

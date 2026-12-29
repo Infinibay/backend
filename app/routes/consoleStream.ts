@@ -10,7 +10,9 @@ import { verifyRequestAuth } from '@utils/jwtAuth'
 import { GraphicPortService } from '@utils/VirtManager/graphicPortService'
 import { PermissionService, toScopeInstance } from '@main/permissions'
 import {
+  checkInfiniGpuHostHealth,
   getInfiniGpuSessionManager,
+  InfiniGpuHostUnavailableError,
   notifyHostDaemonAttach
 } from '@services/console/InfiniGpuSessionManager'
 import { GOLDEN_IMAGE_BUILD_BUSY_MESSAGE } from '../constants/machine-status'
@@ -531,6 +533,20 @@ async function handleConsoleStreamUpgrade (
     if (port === -1) {
       debug.error(`Invalid graphics port (-1) for VM ${machine.id} (${machine.name})`)
       rejectUpgrade(socket, 400, 'Graphics connection not available')
+      return
+    }
+
+    const hostHealth = await checkInfiniGpuHostHealth()
+    if (socket.destroyed) return
+    if (!hostHealth.healthy) {
+      const unavailableErr = new InfiniGpuHostUnavailableError(
+        hostHealth.url,
+        hostHealth.reason ?? 'unreachable'
+      )
+      debug.warn(
+        `Refusing InfiniGPU stream ticket for VM ${machine.id}: infinigpu-host unreachable at ${hostHealth.url} (${hostHealth.reason ?? 'unreachable'})`
+      )
+      rejectUpgrade(socket, 503, unavailableErr.message)
       return
     }
 

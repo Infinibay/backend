@@ -1,4 +1,10 @@
-import { InfiniGpuSessionManager, notifyHostDaemonAttach } from '@services/console/InfiniGpuSessionManager'
+import {
+  assertInfiniGpuHostHealthy,
+  checkInfiniGpuHostHealth,
+  InfiniGpuHostUnavailableError,
+  InfiniGpuSessionManager,
+  notifyHostDaemonAttach
+} from '@services/console/InfiniGpuSessionManager'
 
 describe('InfiniGpuSessionManager', () => {
   let manager: InfiniGpuSessionManager
@@ -148,6 +154,90 @@ describe('notifyHostDaemonAttach (Hyperion vs QEMU)', () => {
       rfb_addr: '127.0.0.1:6001',
       gpu_index: 0,
       render_node: '/dev/dri/renderD128'
+    })
+  })
+})
+
+describe('checkInfiniGpuHostHealth / assertInfiniGpuHostHealthy', () => {
+  const origEnv = { ...process.env }
+  const origFetch = global.fetch
+
+  beforeEach(() => {
+    process.env = { ...origEnv }
+    delete process.env.INFINIGPU_HOST_HTTP_URL
+  })
+
+  afterEach(() => {
+    process.env = { ...origEnv }
+    global.fetch = origFetch
+    jest.restoreAllMocks()
+  })
+
+  it('defaults to http://127.0.0.1:9444/health and returns healthy on HTTP 200', async () => {
+    const mockFetch = jest.fn().mockResolvedValue({ ok: true, status: 200 })
+    global.fetch = mockFetch as unknown as typeof fetch
+
+    const res = await checkInfiniGpuHostHealth()
+
+    expect(res).toEqual({
+      healthy: true,
+      url: 'http://127.0.0.1:9444/health',
+      statusCode: 200
+    })
+    expect(mockFetch).toHaveBeenCalledWith(
+      'http://127.0.0.1:9444/health',
+      expect.objectContaining({ method: 'GET', signal: expect.any(AbortSignal) })
+    )
+  })
+
+  it('uses INFINIGPU_HOST_HTTP_URL (trimming trailing slashes) and reports non-2xx as unhealthy', async () => {
+    process.env.INFINIGPU_HOST_HTTP_URL = 'http://127.0.0.1:19444///'
+    global.fetch = jest.fn().mockResolvedValue({ ok: false, status: 503 }) as unknown as typeof fetch
+
+    const res = await checkInfiniGpuHostHealth()
+
+    expect(res).toEqual({
+      healthy: false,
+      url: 'http://127.0.0.1:19444/health',
+      statusCode: 503,
+      reason: 'HTTP 503'
+    })
+  })
+
+  it('surfaces underlying network error codes (e.g. ECONNREFUSED) and throws actionable InfiniGpuHostUnavailableError', async () => {
+    const netErr = Object.assign(new TypeError('fetch failed'), {
+      cause: { code: 'ECONNREFUSED' }
+    })
+    global.fetch = jest.fn().mockRejectedValue(netErr) as unknown as typeof fetch
+
+    const res = await checkInfiniGpuHostHealth()
+    expect(res).toEqual({
+      healthy: false,
+      url: 'http://127.0.0.1:9444/health',
+      reason: 'fetch failed (ECONNREFUSED)'
+    })
+
+    await expect(assertInfiniGpuHostHealthy()).rejects.toThrow(InfiniGpuHostUnavailableError)
+    await expect(assertInfiniGpuHostHealthy()).rejects.toThrow(/infinigpu-host/i)
+    await expect(assertInfiniGpuHostHealthy()).rejects.toThrow(/helios-host/i)
+  })
+
+  it('reports bounded timeout cleanly when fetch aborts', async () => {
+    global.fetch = jest.fn().mockImplementation((_url: string, init?: { signal?: AbortSignal }) => {
+      return new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => {
+          const abortErr = new Error('The operation was aborted')
+          abortErr.name = 'AbortError'
+          reject(abortErr)
+        })
+      })
+    }) as unknown as typeof fetch
+
+    const res = await checkInfiniGpuHostHealth({ timeoutMs: 25 })
+    expect(res).toEqual({
+      healthy: false,
+      url: 'http://127.0.0.1:9444/health',
+      reason: 'timed out after 25ms'
     })
   })
 })
