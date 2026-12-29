@@ -13,7 +13,16 @@ import { DEFAULT_VM_VRAM_MIN_MB, DEFAULT_VM_VRAM_MAX_MB } from './gpu/GpuPoolMan
 import { NodePlacementService } from './node/NodePlacementService'
 import { allocateMachineDnsHostname } from './network/dnsHostname'
 import { CreateMachineInputType, UpdateMachineHardwareInput, UpdateMachineNameInput, UpdateMachineUserInput, SuccessType, FirstBootScriptInputType } from '../graphql/resolvers/machine/type'
-import { DELETING_STATUS, REBUILDING_STATUS, MOVING_STATUS, GOLDEN_IMAGE_BUILD_BUSY_MESSAGE } from '../constants/machine-status'
+import {
+  DELETING_STATUS,
+  REBUILDING_STATUS,
+  MOVING_STATUS,
+  BACKING_UP_STATUS,
+  RESTORING_STATUS,
+  SNAPSHOTTING_STATUS,
+  CAPTURING_STATUS,
+  GOLDEN_IMAGE_BUILD_BUSY_MESSAGE
+} from '../constants/machine-status'
 
 /**
  * Normalize PCI address to standard format.
@@ -521,7 +530,17 @@ export class MachineLifecycleService {
     const claim = await this.prisma.machine.updateMany({
       where: {
         ...whereClause,
-        status: { notIn: [DELETING_STATUS, REBUILDING_STATUS, MOVING_STATUS] },
+        status: {
+          notIn: [
+            DELETING_STATUS,
+            REBUILDING_STATUS,
+            MOVING_STATUS,
+            BACKING_UP_STATUS,
+            RESTORING_STATUS,
+            SNAPSHOTTING_STATUS,
+            CAPTURING_STATUS
+          ]
+        },
         // Never delete a VM mid golden-image capture (closes the TOCTOU race with the
         // early check above): the disk is held by an exclusive qemu-img convert.
         goldenImageBuildId: null

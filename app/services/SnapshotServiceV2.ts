@@ -367,24 +367,52 @@ export class SnapshotServiceV2 {
     this.debug.debug(`Deleting snapshot '${snapshotName}' from VM ${vmId}`)
 
     try {
-      const vm = await this.getVM(vmId)
+      const vm = await this.getVMWithValidation(vmId)
       if (!vm) {
         return { success: false, message: `VM ${vmId} not found` }
       }
 
-      const diskPath = this.getDiskPath(vm.internalName)
-      if (!fs.existsSync(diskPath)) {
-        // Don't leak the absolute host disk path to the tenant.
-        return { success: false, message: 'Disk image not found for this VM.' }
+      if (vm.status !== 'off' && vm.status !== 'error') {
+        return {
+          success: false,
+          message: 'VM must be stopped before deleting a snapshot. Please shut down the VM first.'
+        }
       }
 
-      // Delete snapshot (handles non-existent gracefully)
-      await this.snapshotManager.deleteSnapshot(diskPath, snapshotName)
+      // Atomic claim: prevent concurrent power-on or disk ops while deleting the snapshot
+      const claimed = await this.prisma.machine.updateMany({
+        where: { id: vmId, status: { in: [OFF_STATUS, ERROR_STATUS] } },
+        data: { status: SNAPSHOTTING_STATUS }
+      })
+      if (claimed.count !== 1) {
+        return {
+          success: false,
+          message: 'VM is busy or not stopped — cannot delete a snapshot. Ensure the VM is OFF and no other backup/restore/snapshot is in progress.'
+        }
+      }
 
-      this.debug.debug(`Snapshot '${snapshotName}' deleted from VM ${vmId}`)
-      return {
-        success: true,
-        message: `Snapshot '${snapshotName}' deleted successfully`
+      try {
+        await assertVmStopped(this.prisma, vmId)
+
+        const diskPath = this.getDiskPath(vm.internalName)
+        if (!fs.existsSync(diskPath)) {
+          // Don't leak the absolute host disk path to the tenant.
+          return { success: false, message: 'Disk image not found for this VM.' }
+        }
+
+        // Delete snapshot (handles non-existent gracefully)
+        await this.snapshotManager.deleteSnapshot(diskPath, snapshotName)
+
+        this.debug.debug(`Snapshot '${snapshotName}' deleted from VM ${vmId}`)
+        return {
+          success: true,
+          message: `Snapshot '${snapshotName}' deleted successfully`
+        }
+      } finally {
+        await this.prisma.machine.updateMany({
+          where: { id: vmId, status: SNAPSHOTTING_STATUS },
+          data: { status: OFF_STATUS }
+        }).catch((err: unknown) => this.debug.error(`Failed to release SNAPSHOTTING marker on VM ${vmId}: ${err instanceof Error ? err.message : String(err)}`))
       }
     } catch (error: any) {
       this.debug.error(`Failed to delete snapshot: ${error.message}`)

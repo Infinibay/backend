@@ -148,7 +148,9 @@ export class NonPersistentResetService {
           await fs.stat(`${tmpPath}.data`)
           await fs.rename(`${tmpPath}.data`, `${deltaPath}.data`)
         } catch {
-          // If no .data plane was emitted, continue
+          // If no .data plane was emitted for the new thin clone, unlink any stale
+          // pre-reset .data plane so old data blocks are never paired with the fresh header.
+          await fs.unlink(`${deltaPath}.data`).catch(() => {})
         }
       }
       await fs.rename(tmpPath, deltaPath)

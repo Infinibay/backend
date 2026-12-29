@@ -298,6 +298,6 @@ systemctl enable infinibay-shared-mount.service || true
 restorecon -F /usr/local/bin/infinibay-mount-shared.sh /etc/systemd/system/infinibay-shared-mount.service 2>/dev/null || true
 
 <% if (it.installLogUrl) { %>
-report_install_log "complete" "Fedora post-installation completed; rebooting into installed system" "info"
+report_install_log "post_install_complete" "Fedora post-installation completed; rebooting into installed system" "info"
 <% } %>
 %end

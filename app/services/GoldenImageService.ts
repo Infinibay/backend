@@ -463,10 +463,12 @@ export class GoldenImageService {
       )
     }
 
-    // Determine target base path and staging path.
+    // Determine target base path and staging path, matching sourceDisk extension (.hdi vs .qcow2).
     await fs.mkdir(BASE_IMAGE_DIR, { recursive: true })
-    const stagingPath = path.join(BASE_IMAGE_DIR, `building-${imageId}.qcow2`)
-    const finalPath = path.join(BASE_IMAGE_DIR, `${imageId}.qcow2`)
+    const isHdiSource = sourceDisk.toLowerCase().endsWith('.hdi')
+    const diskExt = isHdiSource ? 'hdi' : 'qcow2'
+    const stagingPath = path.join(BASE_IMAGE_DIR, `building-${imageId}.${diskExt}`)
+    const finalPath = path.join(BASE_IMAGE_DIR, `${imageId}.${diskExt}`)
 
     // The CAPTURING marker MUST be released on every exit path so a failed
     // capture never strands the VM un-startable. The variants release it
@@ -490,11 +492,13 @@ export class GoldenImageService {
     }
 
     const stat = await fs.stat(finalPath)
+    const dataStat = isHdiSource ? await fs.stat(`${finalPath}.data`).catch(() => null) : null
+    const totalBytes = BigInt(stat.size) + BigInt(dataStat?.size ?? 0)
     const updated = await this.prisma.goldenImage.update({
       where: { id: imageId },
       data: {
         baseDiskPath: finalPath,
-        sizeBytes: BigInt(stat.size),
+        sizeBytes: totalBytes,
         status: 'draft',
         sealedAt: new Date()
       }
@@ -646,6 +650,9 @@ export class GoldenImageService {
       //    on a half-sealed disk with no way back.
       if (restored) {
         await fs.unlink(stagingPath).catch(() => {})
+        if (stagingPath.toLowerCase().endsWith('.hdi')) {
+          await fs.unlink(`${stagingPath}.data`).catch(() => {})
+        }
       }
     }
   }
@@ -772,6 +779,9 @@ export class GoldenImageService {
       await fs.unlink(img.baseDiskPath).catch((err) => {
         this.debug.warn(`delete: could not unlink ${img.baseDiskPath}: ${err.message}`)
       })
+      if (img.baseDiskPath.toLowerCase().endsWith('.hdi')) {
+        await fs.unlink(`${img.baseDiskPath}.data`).catch(() => {})
+      }
     }
 
     await this.prisma.goldenImage.delete({ where: { id } })
@@ -1049,6 +1059,12 @@ export class GoldenImageService {
     if (!image) throw new Error(`Golden image not found: ${imageId}`)
     if (image.status !== 'failed') throw new Error('Only failed images can be retried')
 
+    if (!(image.sourceType === 'automated' && image.sourceTemplateId)) {
+      throw new Error(
+        'Cannot retry this image — only automated (template-based) builds are supported for retry'
+      )
+    }
+
     // Reset the image row back to building state
     await this.prisma.goldenImage.update({
       where: { id: imageId },
@@ -1059,22 +1075,16 @@ export class GoldenImageService {
       }
     })
 
-    if (image.sourceType === 'automated' && image.sourceTemplateId) {
-      // Re-run the automated build orchestration using the stored template ID
-      void this.runBuildAutomated(image.id, image.sourceTemplateId, {
-        templateId: image.sourceTemplateId,
-        name: image.name,
-        notes: image.notes ?? undefined,
-        hardeningOptions: (image.hardeningApplied as Record<string, boolean>) ?? undefined,
-        parentImageId: image.parentImageId ?? undefined
-      }).catch((err) => {
-        this.debug.error(`retryBuild orchestration failed for image=${image.id}: ${err?.message}`)
-      })
-    } else {
-      throw new Error(
-        'Cannot retry this image — only automated (template-based) builds are supported for retry'
-      )
-    }
+    // Re-run the automated build orchestration using the stored template ID
+    void this.runBuildAutomated(image.id, image.sourceTemplateId, {
+      templateId: image.sourceTemplateId,
+      name: image.name,
+      notes: image.notes ?? undefined,
+      hardeningOptions: (image.hardeningApplied as Record<string, boolean>) ?? undefined,
+      parentImageId: image.parentImageId ?? undefined
+    }).catch((err) => {
+      this.debug.error(`retryBuild orchestration failed for image=${image.id}: ${err?.message}`)
+    })
 
     return (await this.prisma.goldenImage.findUnique({ where: { id: imageId } }))!
   }

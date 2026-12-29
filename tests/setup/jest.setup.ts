@@ -97,18 +97,26 @@ process.env.VIRTIO_WIN_ISO_PATH = '/tmp/virtio-win.iso'
 
 // ── Lifecycle hooks ────────────────────────────────────────────────────────────
 
+const skipTestDb = process.env.SKIP_TEST_DB === '1' || process.env.SKIP_TEST_DB === 'true'
+
 beforeAll(async () => {
-  await testPrisma.connect()
-  await testPrisma.cleanup()
+  if (!skipTestDb) {
+    await testPrisma.connect()
+    await testPrisma.cleanup()
+  }
 })
 
 beforeEach(async () => {
-  await testPrisma.cleanup()
+  if (!skipTestDb) {
+    await testPrisma.cleanup()
+  }
 })
 
 afterAll(async () => {
-  await testPrisma.disconnect()
-  resetTestPrismaClient()
+  if (!skipTestDb) {
+    await testPrisma.disconnect()
+    resetTestPrismaClient()
+  }
   jest.restoreAllMocks()
 })
 

@@ -133,7 +133,7 @@ export class UserResolver implements UserResolverInterface {
     id: ID
   Require auth('ADMIN')
   */
-  @Query(() => UserType)
+  @Query(() => UserType, { nullable: true })
   @Can('user:view', { id: (a) => a.id })
   async user (
     @Arg('id') id: string,
@@ -215,27 +215,34 @@ export class UserResolver implements UserResolverInterface {
     // Use the pooled prisma singleton from context (avoids per-request PrismaClient leak, #4)
     const { prisma } = context
 
+    const cleanEmail = email.trim().toLowerCase()
+
     // Rate-limit by email + client IP so brute force against one account (or from
     // one source) is throttled without locking out everyone.
     const ip = context.req?.ip || context.req?.socket?.remoteAddress || 'unknown'
-    const key = `${email}|${ip}`
+    const key = `${cleanEmail}|${ip}`
     if (!checkLoginAllowed(key).allowed) {
       await context.audit?.record({
         action: AUDIT_ACTIONS.AUTH_LOGIN_FAILED,
         status: 'FAILURE',
         mode: 'sync',
         actorType: 'USER',
-        actorEmail: email,
+        actorEmail: cleanEmail,
         resourceType: 'user',
-        resourceName: email,
-        summary: `Blocked login attempt for ${email} (account locked)`,
+        resourceName: cleanEmail,
+        summary: `Blocked login attempt for ${cleanEmail} (account locked)`,
         errorMessage: 'Too many login attempts, try again later',
         metadata: { reason: 'account_locked' }
       }).catch(() => {})
       throw new AuthenticationError('Too many login attempts, try again later')
     }
 
-    const user = await prisma.user.findFirst({ where: { email, deleted: false } })
+    const user = await prisma.user.findFirst({
+      where: {
+        email: { equals: cleanEmail, mode: 'insensitive' },
+        deleted: false
+      }
+    })
     if (!user) {
       // Perform a dummy compare so an unknown account is indistinguishable from a
       // wrong password by timing (user-enumeration fix). Keep the message identical.
@@ -412,10 +419,13 @@ export class UserResolver implements UserResolverInterface {
 
     const { prisma } = context
 
-    // Set the access-token revocation cutoff and revoke every refresh token.
+    // Set the access-token revocation cutoff (truncated to the previous whole second
+    // so an immediate same-second re-login JWT whose `iat` has 1-second resolution
+    // is never rejected as `token_revoked`) and revoke every refresh token.
+    const revokedAt = new Date(Math.floor(Date.now() / 1000) * 1000 - 1000)
     await prisma.user.update({
       where: { id: context.user.id },
-      data: { tokenInvalidatedAt: new Date() }
+      data: { tokenInvalidatedAt: revokedAt }
     })
     await revokeAllForUser(prisma, context.user.id)
     clearAuthCookies(context.res, context.req)
@@ -464,8 +474,12 @@ export class UserResolver implements UserResolverInterface {
       throw new UserInputError('Password and password confirmation do not match')
     }
 
-    // Check if the user email already does not exist in db
-    const userExists = await prisma.user.findUnique({ where: { email: input.email } })
+    const cleanEmail = input.email.trim().toLowerCase()
+
+    // Check if the user email already does not exist in db (case-insensitive)
+    const userExists = await prisma.user.findFirst({
+      where: { email: { equals: cleanEmail, mode: 'insensitive' } }
+    })
     if (userExists) {
       throw new UserInputError('User already exists')
     }
@@ -480,7 +494,7 @@ export class UserResolver implements UserResolverInterface {
     // Create the user with the hashed password
     const user = await prisma.user.create({
       data: {
-        email: input.email,
+        email: cleanEmail,
         password: hashedPassword,
         firstName: input.firstName,
         lastName: input.lastName,
@@ -608,7 +622,7 @@ export class UserResolver implements UserResolverInterface {
     // Only update password if provided
     if (input.password) {
       updateData.password = await bcrypt.hash(input.password, parseInt(process.env.BCRYPT_ROUNDS || '10'))
-      updateData.tokenInvalidatedAt = new Date()
+      updateData.tokenInvalidatedAt = new Date(Math.floor(Date.now() / 1000) * 1000 - 1000)
     }
 
     // Only update fields that are explicitly provided (not undefined)

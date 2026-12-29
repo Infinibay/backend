@@ -189,6 +189,8 @@ export class KickstartInstaller extends UnattendedManagerBase {
 
     let hasCommands = false
 
+    const bashSingleQuote = (value: unknown): string => `'${String(value ?? '').replace(/'/g, "'\\''")}'`
+
     redHatApps.forEach(app => {
       // installCommand is an object with OS keys (windows, ubuntu, fedora), not an array
       const installCommands = app.installCommand as Record<string, string>
@@ -196,8 +198,15 @@ export class KickstartInstaller extends UnattendedManagerBase {
 
       if (fedoraCommand) {
         hasCommands = true
-        postInstallScript += `echo "Installing ${app.name}..."\n`
-        postInstallScript += `${fedoraCommand} || echo "Failed to install ${app.name}"\n\n`
+        let parsedCommand = fedoraCommand
+        if (app.parameters && typeof app.parameters === 'object' && !Array.isArray(app.parameters)) {
+          for (const [key, value] of Object.entries(app.parameters as Record<string, unknown>)) {
+            parsedCommand = parsedCommand.split(`{{${key}}}`).join(String(value))
+          }
+        }
+        const safeNameArg = bashSingleQuote(app.name)
+        postInstallScript += `echo "Installing "${safeNameArg}"..."\n`
+        postInstallScript += `${parsedCommand} || echo "Failed to install "${safeNameArg}\n\n`
       }
     })
 

@@ -103,6 +103,39 @@ function readVendorFromSysfs (sysDeviceDir: string): string {
   }
 }
 
+/**
+ * Fallback telemetry reader for AMD GPUs via Linux sysfs (`amdgpu` driver)
+ * when neither `infinigpu-host` daemon metrics nor `nvidia-smi` are present.
+ */
+function readAmdSysfsMetrics (sysDeviceDir: string, pciBus: string): NvidiaSmiRow | null {
+  try {
+    const totalBytes = Number(fs.readFileSync(path.join(sysDeviceDir, 'mem_info_vram_total'), 'utf8').trim())
+    if (!Number.isFinite(totalBytes) || totalBytes <= 0) return null
+
+    let usedBytes = 0
+    try {
+      const parsedUsed = Number(fs.readFileSync(path.join(sysDeviceDir, 'mem_info_vram_used'), 'utf8').trim())
+      if (Number.isFinite(parsedUsed) && parsedUsed >= 0) usedBytes = parsedUsed
+    } catch { /* optional sysfs counter */ }
+
+    let utilizationPercent = 0
+    try {
+      const parsedBusy = Number(fs.readFileSync(path.join(sysDeviceDir, 'gpu_busy_percent'), 'utf8').trim())
+      if (Number.isFinite(parsedBusy) && parsedBusy >= 0) utilizationPercent = parsedBusy
+    } catch { /* optional sysfs counter */ }
+
+    return {
+      pciBus,
+      name: 'AMD Radeon GPU',
+      vramTotalMb: Math.round(totalBytes / (1024 * 1024)),
+      vramUsedMb: Math.round(usedBytes / (1024 * 1024)),
+      utilizationPercent
+    }
+  } catch {
+    return null
+  }
+}
+
 export class GpuPoolManager {
   private readonly prisma?: PrismaClient
   private readonly debug = logger.child({ module: 'gpu-pool-manager' })
@@ -319,10 +352,12 @@ export class GpuPoolManager {
     for (const nodeName of entries) {
       const renderNode = path.join(driDir, nodeName)
       const { pciBus, sysDeviceDir } = this.resolvePciBusForRenderNode(nodeName)
-      const nv =
-        (pciBus ? daemonMetrics.get(pciBus) : undefined) ??
-        daemonMetrics.get(renderNode) ??
-        (pciBus ? nvidiaMetrics.get(pciBus) : undefined)
+      const daemonHit = (pciBus ? daemonMetrics.get(pciBus) : undefined) ?? daemonMetrics.get(renderNode)
+      const nvidiaHit = pciBus ? nvidiaMetrics.get(pciBus) : undefined
+      const amdSysfsHit = (!daemonHit && !nvidiaHit && sysDeviceDir)
+        ? readAmdSysfsMetrics(sysDeviceDir, pciBus)
+        : null
+      const nv = daemonHit ?? nvidiaHit ?? amdSysfsHit ?? undefined
       const pciVendor = sysDeviceDir ? readVendorFromSysfs(sysDeviceDir) : 'Unknown'
       const matchedNvidiaSmi = pciBus ? nvidiaMetrics.has(pciBus) : false
       const modelLower = (nv?.name ?? '').toLowerCase()
@@ -454,9 +489,14 @@ export class GpuPoolManager {
       }
     }
 
-    // Least-loaded scheduling: lowest reserved-min VRAM ratio first, then fewest active VMs,
-    // then lowest GPU utilization, then lowest VRAM used
+    // Least-loaded scheduling: prioritize GPUs with known usable VRAM (vramUsableMb > 0,
+    // e.g. active dGPUs) ahead of unknown/0-VRAM nodes (e.g. hidden iGPUs on hybrid hosts),
+    // then lowest reserved-min VRAM ratio, fewest active VMs, lowest utilization, lowest VRAM used.
     eligible.sort((a, b) => {
+      const knownVramA = a.vramUsableMb > 0 ? 0 : 1
+      const knownVramB = b.vramUsableMb > 0 ? 0 : 1
+      if (knownVramA !== knownVramB) return knownVramA - knownVramB
+
       const ratioA = a.vramReservedMinMb / Math.max(1, a.vramUsableMb)
       const ratioB = b.vramReservedMinMb / Math.max(1, b.vramUsableMb)
       if (ratioA !== ratioB) return ratioA - ratioB

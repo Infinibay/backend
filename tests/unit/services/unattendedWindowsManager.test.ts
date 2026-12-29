@@ -595,7 +595,9 @@ describe('UnattendedWindowsManager', () => {
       const config = await manager.generateConfig()
 
       expect(config).toContain('OOBE')
-      expect(config).toContain('SkipUserOOBE')
+      expect(config).toContain('HideEULAPage')
+      expect(config).toContain('HideOnlineAccountScreens')
+      expect(config).toContain('HideLocalAccountScreen')
     })
   })
 
@@ -677,11 +679,13 @@ describe('UnattendedWindowsManager', () => {
       )
 
       const commands = (manager as any).getFirstLogonCommands()
-      const json = JSON.stringify(commands)
+      const oemScripts: Map<string, string> = (manager as any).oemScripts
+      const allScriptContent = Array.from(oemScripts.values()).join('\n')
+      const json = JSON.stringify(commands) + '\n' + allScriptContent
       // The host is resolved at runtime from the VM's default gateway (routable from the
       // isolated department NAT subnet); APP_HOST is only the fallback when there's no route.
       expect(json).toContain('Get-NetRoute')
-      expect(json).toContain("$gw='custom-host.example.com'")
+      expect(json).toContain("custom-host.example.com")
       // It must NOT bake APP_HOST as the literal URL host — that LAN IP is unroutable from the guest.
       expect(json).not.toContain('http://custom-host.example.com')
 

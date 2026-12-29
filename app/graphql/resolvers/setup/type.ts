@@ -1,4 +1,4 @@
-import { ObjectType, Field } from 'type-graphql'
+import { ObjectType, Field, Int } from 'type-graphql'
 
 @ObjectType()
 export class DyummyType {
@@ -41,7 +41,15 @@ export class SetupStatusType {
   @Field(() => [SetupStepType])
     steps: SetupStepType[] = []
 
-  /** Fresh access JWT issued when setupChangeAdminPassword rotates credentials mid-wizard. */
+  /** Fresh access JWT issued when setupCreateInitialAdmin or setupChangeAdminPassword signs in mid-wizard. */
   @Field(() => String, { nullable: true })
     accessToken?: string | null
+
+  /** Fresh refresh token issued alongside accessToken so silent refresh works seamlessly. */
+  @Field(() => String, { nullable: true })
+    refreshToken?: string | null
+
+  /** Access token lifetime in seconds. */
+  @Field(() => Int, { nullable: true })
+    expiresIn?: number | null
 }

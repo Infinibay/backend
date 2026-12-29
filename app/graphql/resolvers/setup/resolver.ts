@@ -6,6 +6,7 @@ import {
   Resolver
   , Ctx
 } from 'type-graphql'
+import { Prisma } from '@prisma/client'
 import bcrypt from 'bcrypt'
 import jwt from 'jsonwebtoken'
 import { InfinibayContext, requireUser } from '@utils/context'
@@ -206,7 +207,12 @@ export class SetupResolver implements SetupResolverInterface {
     }
 
     const status = await buildSetupStatus(ctx.prisma, true)
-    return { ...status, accessToken: freshToken }
+    return {
+      ...status,
+      accessToken: freshToken,
+      refreshToken: refresh.token,
+      expiresIn: ACCESS_TOKEN_TTL_SECONDS
+    }
   }
 
   /**
@@ -257,10 +263,10 @@ export class SetupResolver implements SetupResolverInterface {
     const hashedPassword = await bcrypt.hash(password, parseInt(process.env.BCRYPT_ROUNDS || '10', 10))
 
     // Ensure system role presets exist before assigning SUPER_ADMIN roleId
-    let superAdminRole = await ctx.prisma.role.findFirst({ where: { name: 'SUPER_ADMIN' } })
+    let superAdminRole = await ctx.prisma.role.findFirst({ where: { key: 'SUPER_ADMIN' } })
     if (!superAdminRole) {
       await applyRolePresets(ctx.prisma)
-      superAdminRole = await ctx.prisma.role.findFirst({ where: { name: 'SUPER_ADMIN' } })
+      superAdminRole = await ctx.prisma.role.findFirst({ where: { key: 'SUPER_ADMIN' } })
     }
 
     const createdUser = await ctx.prisma.$transaction(async (tx) => {
@@ -295,7 +301,7 @@ export class SetupResolver implements SetupResolverInterface {
         }
       })
       return user
-    })
+    }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable })
 
     const accessToken = jwt.sign(
       { userId: createdUser.id, userRole: createdUser.role },
@@ -318,7 +324,12 @@ export class SetupResolver implements SetupResolverInterface {
 
     invalidateSetupCache()
     const status = await buildSetupStatus(ctx.prisma, true)
-    return { ...status, accessToken }
+    return {
+      ...status,
+      accessToken,
+      refreshToken: refresh.token,
+      expiresIn: ACCESS_TOKEN_TTL_SECONDS
+    }
   }
 }
 

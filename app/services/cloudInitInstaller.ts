@@ -310,20 +310,20 @@ NETWORK_HELPER_EOF`,
 
       'chmod +x /target/usr/local/bin/wait-for-network.sh',
 
-      // Validate network connectivity before attempting any network operations
+      // Validate network connectivity before attempting any network operations (non-fatal for offline / BLOCK_ALL installs)
       'echo "=== Validating network connectivity before package installation ==="',
-      'curtin in-target -- /usr/local/bin/wait-for-network.sh 15 1',
+      'curtin in-target -- /usr/local/bin/wait-for-network.sh 15 1 || true',
 
       // Ensure network is still working after early-commands
       'echo "=== Re-validating network before package installation ==="',
-      'curtin in-target -- systemctl status systemd-networkd || curtin in-target -- systemctl restart systemd-networkd',
+      'curtin in-target -- systemctl status systemd-networkd || curtin in-target -- systemctl restart systemd-networkd || true',
       'sleep 3',
 
-      // Install required packages (must be in late-commands after apt is configured)
+      // Install required packages (must be in late-commands after apt is configured; non-fatal for offline / BLOCK_ALL installs)
       // Desktop ISOs don't include curl/wget, and packages: section may run before apt has repository access
       // spice-vdagent enables bidirectional host <-> guest clipboard sync over the QEMU vdagent virtio-serial channel
-      'curtin in-target -- apt-get update',
-      'curtin in-target -- apt-get install -y curl wget spice-vdagent',
+      'curtin in-target -- apt-get update || true',
+      'curtin in-target -- apt-get install -y curl wget spice-vdagent || true',
       'curtin in-target -- systemctl enable spice-vdagent || true',
 
       // Create directory for per-instance scripts
@@ -357,8 +357,8 @@ EOF`,
       // Create individual application installation scripts
       ...this.generateAppScriptCommands(),
 
-      // Run the post-installation script
-      'curtin in-target -- /var/lib/cloud/scripts/per-instance/post_install.py',
+      // Run the post-installation script (non-fatal so offline / BLOCK_ALL installs finish cleanly)
+      'curtin in-target -- /var/lib/cloud/scripts/per-instance/post_install.py || true',
 
       // Log final network status
       'echo "=== Final Network Status ==="',
@@ -507,7 +507,8 @@ EOF`,
    * Generates commands to install the Helios Linux guest stack (`libhelios_vk_icd.so`,
    * `helios-guest-agent`, Mesa Zink Vulkan->OpenGL acceleration, udev rules) on Ubuntu
    * whenever a Helios ivshmem BAR2 device (`1af4:1110`) is attached.
-   * Runs as both a non-fatal curtin fast path and a first-boot systemd oneshot.
+   * Deferred to the first-boot `helios-guest-install.service` oneshot so DKMS builds
+   * `helios_shm.ko` against the installed target kernel rather than the live ISO kernel.
    */
   private generateHeliosLinuxInstallCommands (): string[] {
     const backendPort = process.env.PORT || '4000'
@@ -592,8 +593,7 @@ TimeoutStartSec=600
 [Install]
 WantedBy=multi-user.target
 EOF`,
-      'curtin in-target -- systemctl enable helios-guest-install.service',
-      'curtin in-target -- /var/lib/cloud/scripts/per-instance/install_helios_guest.sh || echo "[infinibay] in-target Helios Linux guest install failed; first-boot oneshot will retry"'
+      'curtin in-target -- systemctl enable helios-guest-install.service'
     ]
   }
 
@@ -722,7 +722,7 @@ chmod +x /target/var/lib/cloud/scripts/per-instance/${scriptName}`
       .filter(app => this.getUbuntuInstallCommand(app))
       .map(app => ({
         name: app.name,
-        scriptName: app.name.replace(/\s+/g, '_')
+        scriptName: app.name.replace(/[^a-zA-Z0-9]+/g, '_')
       }))
 
     // Initialize Eta template engine

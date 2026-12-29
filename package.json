@@ -13,7 +13,7 @@
     "test": "jest",
     "lint": "eslint . --ext .ts,.tsx",
     "lint:fix": "eslint . --ext .ts,.tsx --fix",
-    "build": "tsc && tsc-alias && node -e \"const fs=require('fs'); fs.cpSync('app/templates','dist/templates',{recursive:true}); if(fs.existsSync('app/packages/core-diagnostics/manifest.json')){fs.mkdirSync('dist/packages/core-diagnostics',{recursive:true}); fs.copyFileSync('app/packages/core-diagnostics/manifest.json','dist/packages/core-diagnostics/manifest.json');}\"",
+    "build": "tsc && tsc-alias && tsc -p tsconfig.agent.json && tsc-alias -p tsconfig.agent.json && node -e \"const fs=require('fs'); fs.cpSync('app/templates','dist/templates',{recursive:true}); if(fs.existsSync('app/packages/core-diagnostics/manifest.json')){fs.mkdirSync('dist/packages/core-diagnostics',{recursive:true}); fs.copyFileSync('app/packages/core-diagnostics/manifest.json','dist/packages/core-diagnostics/manifest.json');}\"",
     "tsc": "tsc",
     "db:reset": "npx prisma migrate reset",
     "db:migrate": "npx prisma migrate dev",

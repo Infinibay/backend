@@ -802,13 +802,45 @@ export class UnattendedWindowsManager extends UnattendedManagerBase {
     // installers, which resolve the gateway the same way. See downloadViaGateway().
     const fallbackHost = process.env.APP_HOST || 'localhost'
 
-    // PowerShell that resolves the backend from the VM's default gateway at runtime and
-    // downloads `path` to `outFile`. `$gw` is a literal PowerShell variable (not JS
-    // interpolation); only the port and fallback host are baked in from JS. Single-quoted
-    // literals + string concatenation avoid nesting double-quotes inside the outer
-    // `-Command "..."` and the `$gw:` drive-qualifier ambiguity.
-    const downloadViaGateway = (path: string, outFile: string): string =>
-      `powershell -Command "$gw=(Get-NetRoute -DestinationPrefix '0.0.0.0/0' -EA SilentlyContinue | Sort-Object RouteMetric | Select-Object -First 1 -ExpandProperty NextHop); if([string]::IsNullOrWhiteSpace($gw)){$gw='${fallbackHost}'}; Invoke-WebRequest -UseBasicParsing -Uri ('http://' + $gw + ':${backendPort}/infiniservice/windows/${path}') -OutFile ${outFile}"`
+    // PowerShell OEM script that waits for the default gateway (department bridge IP,
+    // where the backend binds :PORT), falls back to fallbackHost if still absent, and
+    // downloads `path` to `outFile` with up to 5 retry attempts + backoff.
+    const downloadViaGateway = (urlPath: string, outFile: string): string => {
+      const safeKey = urlPath.replace(/[^a-z0-9_-]/gi, '_')
+      const safeOut = outFile.replace(/'/g, "''")
+      const safeFallback = fallbackHost.replace(/'/g, "''")
+      const scriptLines = [
+        '$ErrorActionPreference = "Stop"',
+        `$outFile = '${safeOut}'`,
+        `$fallbackHost = '${safeFallback}'`,
+        '$gw = $null',
+        'for ($w = 1; $w -le 15; $w++) {',
+        '  $gw = (Get-NetRoute -DestinationPrefix \'0.0.0.0/0\' -EA SilentlyContinue | Sort-Object RouteMetric | Select-Object -First 1 -ExpandProperty NextHop)',
+        '  if (-not [string]::IsNullOrWhiteSpace($gw)) { break }',
+        '  Start-Sleep -Seconds 2',
+        '}',
+        'if ([string]::IsNullOrWhiteSpace($gw)) { $gw = $fallbackHost }',
+        `$uri = ('http://' + $gw + ':${backendPort}/infiniservice/windows/${urlPath}')`,
+        '$maxAttempts = 5',
+        '$delaySec = 3',
+        'for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {',
+        '  try {',
+        '    Invoke-WebRequest -UseBasicParsing -Uri $uri -OutFile $outFile -TimeoutSec 120',
+        '    if ((Test-Path $outFile) -and ((Get-Item $outFile).Length -gt 0)) { exit 0 }',
+        '  } catch {',
+        '    if ($attempt -lt $maxAttempts) {',
+        '      Start-Sleep -Seconds $delaySec',
+        '      $delaySec = [Math]::Min($delaySec * 2, 30)',
+        '    }',
+        '  }',
+        '}',
+        'exit 1'
+      ]
+      return this.registerOemScript(
+        `download-infiniservice-${safeKey}.ps1`,
+        scriptLines.join('\r\n') + '\r\n'
+      )
+    }
 
     // Per-VM HMAC secret (hex). install-windows.ps1 reads it from the env var
     // and stores it in the service-private registry environment (ACL'd). We set
@@ -1462,7 +1494,7 @@ export class UnattendedWindowsManager extends UnattendedManagerBase {
     }
     // Stage Helios Windows guest bundle (ICD, DXVK, VulkanRT, helios-guest-agent) if present
     // so Windows Setup copies it to C:\Windows\Setup\Helios\ and FirstLogon installs it automatically.
-    const heliosBundleSrc = '/opt/infinibay/helios-guest-win'
+    const heliosBundleSrc = path.join(process.env.INFINIBAY_BASE_DIR ?? '/opt/infinibay', 'helios-guest-win')
     if (fs.existsSync(path.join(heliosBundleSrc, 'install-helios-guest.ps1'))) {
       const heliosDst = path.join(extractDir, 'sources', '$OEM$', '$$', 'Setup', 'Helios')
       await fs.promises.mkdir(heliosDst, { recursive: true })

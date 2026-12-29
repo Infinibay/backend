@@ -304,7 +304,7 @@ def main():
     install_applications()
     
     logger.info("Application installation process completed")
-    report_install_log("complete", "Ubuntu post-install completed")
+    report_install_log("post_install_complete", "Ubuntu post-install completed")
     return 0
 
 if __name__ == "__main__":

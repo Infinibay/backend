@@ -2769,7 +2769,7 @@ type Query {
   """Get current socket connection statistics for all VMs"""
   socketConnectionStats: SocketConnectionStats
   systemDiagnostics: [SystemDiagnosticItemType!]!
-  user(id: String!): UserType!
+  user(id: String!): UserType
   userPermissionOverrides(userId: String!): [UserPermissionOverrideType!]!
   users(orderBy: UserOrderByInputType, pagination: PaginationInputType): [UserType!]!
   validateFirewallRule(input: CreateFirewallRuleInput!): ValidationResultType!
@@ -3214,8 +3214,10 @@ type SetupStatusType {
   accessToken: String
   completed: Boolean!
   devModeAdmin: Boolean!
+  expiresIn: Int
   needsAdminSetup: Boolean!
   phase: String!
+  refreshToken: String
   steps: [SetupStepType!]!
 }
 

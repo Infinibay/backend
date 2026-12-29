@@ -251,16 +251,18 @@ export async function appendInstallLog (input: AppendInstallLogInput): Promise<v
     })
 
     // Auto-transition MachineConfiguration.setupComplete = true when the guest OS
-    // installer reports successful completion / reboot (e.g. Ubuntu Subiquity, Fedora
-    // Kickstart %post, or Windows unattended completion) so the UI switches from
-    // "Starting / Installing…" to "Running" immediately.
+    // installer reports successful completion / reboot (e.g. Ubuntu Subiquity shutdown
+    // or Windows unattended completion) so the UI switches from "Starting / Installing…"
+    // to "Running" immediately. Exclude `post_install_complete` so Ubuntu/Fedora
+    // chroot post-install scripts do not prematurely mark setupComplete or eject
+    // CD-ROMs before the guest finishes rebooting.
     const normalizedPhase = phase.toLowerCase()
     const isTerminalInstallSuccess =
       level !== 'error' &&
+      normalizedPhase !== 'post_install_complete' &&
       (
         (normalizedPhase.includes('subiquity/shutdown/shutdown') && message.includes('SUCCESS')) ||
         normalizedPhase === 'install_complete' ||
-        normalizedPhase === 'post_install_complete' ||
         normalizedPhase === 'complete' ||
         ((source === 'guest' || source === 'windows' || source === 'ubuntu' || source === 'fedora') &&
           /\b(?:install(?:ation)?|setup)\s+complete(?:d)?\b/i.test(message))

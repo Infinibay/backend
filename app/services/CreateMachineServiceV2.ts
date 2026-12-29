@@ -62,7 +62,8 @@ import { appendInstallLog } from '@services/installLogs/InstallLogService'
 
 const ALLOWED_GPU_VENDORS = [
   'NVIDIA Corporation',
-  'Advanced Micro Devices, Inc. [AMD/ATI]'
+  'Advanced Micro Devices, Inc. [AMD/ATI]',
+  'Intel Corporation'
 ]
 
 const DEFAULT_VIRTIO_WIN_ISO_URL =
@@ -138,7 +139,8 @@ export class CreateMachineServiceV2 {
     // scope for the catch — because infinization deliberately does NOT delete
     // the disk on failure and the backend only persists diskPaths to the DB on
     // success, so rollback must unlink this known path itself.
-    const expectedDiskPath = path.join(getInfinizationConfig().diskDir, `${machine.internalName}.hdi`)
+    const defaultDiskExt = hypervisor === 'hyperion' ? 'hdi' : 'qcow2'
+    const expectedDiskPath = path.join(getInfinizationConfig().diskDir, `${machine.internalName}.${defaultDiskExt}`)
     let currentPhase = 'init'
 
     try {
@@ -250,7 +252,9 @@ export class CreateMachineServiceV2 {
         keyboard,
         timezone,
         effectiveGpuMode,
-        allocatedRenderNode
+        allocatedRenderNode,
+        persistedGpuVramMinMb,
+        persistedGpuVramMaxMb
       )
 
       // Create and start VM via infinization (on the owning node)
@@ -516,7 +520,9 @@ export class CreateMachineServiceV2 {
     keyboard: string,
     timezone: string,
     gpuMode: 'none' | 'vfio' | 'shared' = 'none',
-    gpuRenderNode: string | null = null
+    gpuRenderNode: string | null = null,
+    gpuVramMinMb: number | null = null,
+    gpuVramMaxMb: number | null = null
   ): Promise<VMCreateConfig> {
     // Get hardware specs (template takes precedence)
     const ramGB = template ? template.ram : machine.ramGB
@@ -564,14 +570,21 @@ export class CreateMachineServiceV2 {
       message: `Department network bridge "${bridge}" ready (displayPort=${displayPort})`
     })
 
-    const diskFormat: 'hdi' | 'qcow2' | 'raw' = 'hdi'
+    // Derive disk format from golden image backing path when cloning; otherwise leave
+    // undefined so VMLifecycle.defaultDiskFormatForHypervisor() picks 'hdi' for Hyperion
+    // and 'qcow2' for QEMU.
+    const baseDiskLower = goldenImage?.baseDiskPath?.toLowerCase() ?? ''
+    const diskFormat: 'hdi' | 'qcow2' | 'raw' | undefined = baseDiskLower
+      ? (baseDiskLower.endsWith('.hdi') ? 'hdi' : (baseDiskLower.endsWith('.raw') ? 'raw' : 'qcow2'))
+      : undefined
+    const effectiveLogFormat = diskFormat ?? (getHypervisorKind() === 'hyperion' ? 'hdi' : 'qcow2')
 
     // Build disk configuration. Both QEMU and Hyperion natively support thin
-    // qcow2 images and backing-file linked clones (as well as existing raw disks).
+    // images and backing-file linked clones (as well as existing raw disks).
     const disks: DiskConfig[] = [
       {
         sizeGB: diskSizeGB,
-        format: diskFormat,
+        ...(diskFormat ? { format: diskFormat } : {}),
         discard: true,
         backingFile: goldenImage?.baseDiskPath
       }
@@ -582,8 +595,8 @@ export class CreateMachineServiceV2 {
       level: 'info',
       source: 'host',
       message: useLinkedClone
-        ? `Configuring ${diskFormat} clone disk backed by ${goldenImage!.baseDiskPath}`
-        : `Configuring ${diskSizeGB}GB ${diskFormat} virtual disk`
+        ? `Configuring ${effectiveLogFormat} clone disk backed by ${goldenImage!.baseDiskPath}`
+        : `Configuring ${diskSizeGB}GB ${effectiveLogFormat} virtual disk`
     })
 
     // ISO + unattended pipeline — skipped when linked-clone fast path is
@@ -746,6 +759,8 @@ export class CreateMachineServiceV2 {
       // Optional hardware configuration
       gpuMode,
       gpuRenderNode: gpuRenderNode ?? undefined,
+      gpuVramMinMb: gpuVramMinMb ?? undefined,
+      gpuVramMaxMb: gpuVramMaxMb ?? undefined,
       gpuPciAddress: pciBus ?? undefined,
 
       // Force single-queue networking until TapDeviceManager supports multi-queue
