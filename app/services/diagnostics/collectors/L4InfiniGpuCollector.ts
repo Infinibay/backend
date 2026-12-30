@@ -10,8 +10,13 @@ const execFileAsync = promisify(execFile)
 interface InfiniGpuTelemetryPayload {
   gpus?: Array<{
     gpu_index?: number
+    render_node?: string
     vram_total_mb?: number
     vram_used_mb?: number
+    vram_usable_mb?: number
+    vram_burst_free_mb?: number
+    utilization_pct?: number
+    temperature_c?: number
     active_vms?: number
   }>
   active_sessions?: Array<{
@@ -36,6 +41,8 @@ interface InfiniGpuTelemetryPayload {
     software_fallback?: boolean
     frames_encoded?: number
     avg_encode_us?: number
+    bytes_encoded?: number
+    nvenc_encoders?: number
   }
   helios_present?: {
     active_surfaces?: number
@@ -43,6 +50,7 @@ interface InfiniGpuTelemetryPayload {
     frames_presented?: number
     frames_zero_copy?: number
     frames_fallback_staging?: number
+    demote_desktop_events?: number
     last_encode_us?: number
     in_flight_presents?: number
   }
@@ -173,6 +181,34 @@ export async function collectL4InfiniGpu (
       const sessions = telemetry?.active_sessions ?? []
       const vmSessions = sessions.filter(s => s.vm_id === vm.vmId || s.vm_id === vm.internalName)
 
+      if (options.sharedState && telemetry) {
+        const gpusList = telemetry.gpus ?? []
+        const targetNode = vm.configuration?.gpuRenderNode
+        const matchedGpu = (targetNode ? gpusList.find(g => g.render_node === targetNode) : undefined) ?? gpusList[0]
+        if (matchedGpu) {
+          options.sharedState.hostGpuTelemetry = {
+            utilizationPct: typeof matchedGpu.utilization_pct === 'number' ? matchedGpu.utilization_pct : null,
+            temperatureC: typeof matchedGpu.temperature_c === 'number' ? matchedGpu.temperature_c : null,
+            vramUsedMb: typeof matchedGpu.vram_used_mb === 'number' ? matchedGpu.vram_used_mb : null,
+            vramUsableMb: typeof matchedGpu.vram_usable_mb === 'number' ? matchedGpu.vram_usable_mb : null,
+            vramBurstFreeMb: typeof matchedGpu.vram_burst_free_mb === 'number' ? matchedGpu.vram_burst_free_mb : null,
+            activeVms: typeof matchedGpu.active_vms === 'number' ? matchedGpu.active_vms : null
+          }
+        }
+        if (telemetry.helios_present) {
+          const hp = telemetry.helios_present
+          options.sharedState.hprsTelemetry = {
+            activeSurfaces: Number(hp.active_surfaces ?? 0),
+            zeroCopySurfaces: Number(hp.zero_copy_surfaces ?? 0),
+            framesPresented: Number(hp.frames_presented ?? 0),
+            framesZeroCopy: Number(hp.frames_zero_copy ?? 0),
+            framesFallbackStaging: Number(hp.frames_fallback_staging ?? 0),
+            inFlightPresents: Number(hp.in_flight_presents ?? 0),
+            demoteDesktopEvents: Number(hp.demote_desktop_events ?? 0)
+          }
+        }
+      }
+
       checks.push({
         id: 'L4-HOST-01',
         layer: 'L4',
@@ -232,6 +268,21 @@ export async function collectL4InfiniGpu (
         enc?.hw_enabled === false ||
         (gpuCaps !== null && !nvencAvailable && !vaapiAvailable) ||
         /soft|x264|raw|cpu/i.test(backendName)
+
+      if (options.sharedState) {
+        options.sharedState.encoderTelemetry = {
+          avgEncodeUs: typeof enc?.avg_encode_us === 'number' ? enc.avg_encode_us : null,
+          minEncodeUs: null,
+          maxEncodeUs: null,
+          bytesEncoded: typeof enc?.bytes_encoded === 'number' ? enc.bytes_encoded : null,
+          framesEncoded: typeof enc?.frames_encoded === 'number' ? enc.frames_encoded : null,
+          nvencAvailable,
+          vaapiAvailable,
+          softwareFallback: swFallback,
+          backend: backendName,
+          streamBitrateMbps: null
+        }
+      }
 
       checks.push({
         id: 'L4-ENC-01',

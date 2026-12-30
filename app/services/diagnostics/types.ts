@@ -20,6 +20,79 @@ export type RootCauseId =
   | 'RC-08'
   | 'RC-09'
   | 'RC-10'
+  | 'RC-11'
+
+export type GpuBottleneckStageId =
+  | 'guest_api_routing'
+  | 'helios_ipc_shm'
+  | 'host_gpu_exec'
+  | 'present_capture'
+  | 'video_encode'
+  | 'transport_client'
+
+export type GpuBottleneckStageStatus =
+  | 'healthy'
+  | 'watch'
+  | 'bottleneck'
+  | 'critical_bottleneck'
+  | 'idle'
+  | 'skip'
+
+export type GpuBottleneckComponent =
+  | 'guest_driver'
+  | 'helios'
+  | 'host_gpu'
+  | 'present_capture'
+  | 'infinigpu_encoder'
+  | 'network_transport'
+  | 'client_decoder'
+  | 'none'
+
+export type GpuBottleneckOverallRating =
+  | 'optimal'
+  | 'watch'
+  | 'bottlenecked'
+  | 'critical'
+
+export interface GpuBottleneckStage {
+  id: GpuBottleneckStageId
+  name: string
+  component: Exclude<GpuBottleneckComponent, 'none'>
+  status: GpuBottleneckStageStatus
+  latencyMs: number | null
+  budgetPct: number | null
+  estimatedFpsCeiling: number | null
+  metrics: EvidenceMap
+  finding: string
+  recommendation?: string
+}
+
+export interface GpuPrimaryBottleneck {
+  stageId: GpuBottleneckStageId
+  stageName: string
+  component: GpuBottleneckComponent
+  status: 'watch' | 'bottleneck' | 'critical_bottleneck'
+  latencyMs: number | null
+  budgetPct: number | null
+  summary: string
+  recommendedAction: string
+}
+
+export interface GpuBottleneckReport {
+  schemaVersion: 'infinibay.gpu-bottleneck.v1'
+  generatedAtIso: string
+  durationMs: number
+  budgetMs: number
+  targetFps: number
+  overallRating: GpuBottleneckOverallRating
+  primaryBottleneck: GpuPrimaryBottleneck | null
+  measuredCaptureFps: number | null
+  measuredStreamFps: number | null
+  measuredBitrateMbps: number | null
+  measuredEncodeMs: number | null
+  measuredRttMs: number | null
+  stages: GpuBottleneckStage[]
+}
 
 export type EvidenceValue = string | number | boolean
 
@@ -135,6 +208,7 @@ export interface DiagnosticBundleResult {
   downloadFilename: string
   clientSnapshotPresent: boolean
   offlineGuestDiagPresent: boolean
+  gpuBottleneck?: GpuBottleneckReport
 }
 
 export interface ClientTelemetrySnapshot {
@@ -246,6 +320,35 @@ export interface DiagnosticRunOptions {
     heliosProtoVer?: number | null
     infiniGpuVersion?: string | null
     infiniGpuProtoVer?: number | null
+    hostGpuTelemetry?: {
+      utilizationPct: number | null
+      temperatureC: number | null
+      vramUsedMb: number | null
+      vramUsableMb: number | null
+      vramBurstFreeMb: number | null
+      activeVms: number | null
+    } | null
+    hprsTelemetry?: {
+      activeSurfaces: number
+      zeroCopySurfaces: number
+      framesPresented: number
+      framesZeroCopy: number
+      framesFallbackStaging: number
+      inFlightPresents: number
+      demoteDesktopEvents: number
+    } | null
+    encoderTelemetry?: {
+      avgEncodeUs: number | null
+      minEncodeUs: number | null
+      maxEncodeUs: number | null
+      bytesEncoded: number | null
+      framesEncoded: number | null
+      nvencAvailable: boolean | null
+      vaapiAvailable: boolean | null
+      softwareFallback: boolean | null
+      backend: string | null
+      streamBitrateMbps: number | null
+    } | null
   }
 }
 

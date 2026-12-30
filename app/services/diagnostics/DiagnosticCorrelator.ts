@@ -43,7 +43,7 @@ function uniqueLayers (checks: Array<DiagnosticCheckResult | undefined>, fallbac
 }
 
 /**
- * Deterministic cross-layer Root-Cause Correlation Engine (`RC-01..RC-10`).
+ * Deterministic cross-layer Root-Cause Correlation Engine (`RC-01..RC-11`).
  *
  * Synthesizes actionable root causes from L1..L6 check results and suppresses
  * predictable downstream cascade noise while ensuring NO standalone failure
@@ -70,6 +70,7 @@ export class DiagnosticCorrelator {
     const l4Usb = getById(checks, 'L4-USB-01')
     const l4Aud = getById(checks, 'L4-AUD-01')
     const l4Cli = getById(checks, 'L4-CLI-01')
+    const l4Bnk = getById(checks, 'L4-BNK-01')
     const l5Hyperbus = getById(checks, 'L5-HB-01')
     const l5Agent = getById(checks, 'L5-AGT-01')
     const l5Geom = getById(checks, 'L5-GEOM-01')
@@ -416,6 +417,44 @@ export class DiagnosticCorrelator {
         evidence: pickEvidence([l4Aud, l2Hda, l4CliAudioBad ? l4Cli : undefined]),
         recommendedAction:
           'Verify infinigpu-host SPMC HAU0 per-session read cursors (preventing multi-viewer slice stealing), PCM S16LE channel alignment, HAU0 ring headroom, and client AudioPlayoutController underrun pacing.',
+        suppressedCascadeIds: []
+      })
+    }
+
+    // ------------------------------------------------------------------------
+    // RC-11: GPU Pipeline Bottleneck Detected (L4-BNK-01)
+    // ------------------------------------------------------------------------
+    const gpuBottleneckDetected =
+      Boolean(l4Bnk) &&
+      (l4Bnk!.status === 'fail' || l4Bnk!.status === 'warn') &&
+      (l4Bnk!.evidence.bottleneck_detected === true ||
+        l4Bnk!.evidence.overall_rating === 'critical' ||
+        l4Bnk!.evidence.overall_rating === 'bottlenecked')
+
+    if (gpuBottleneckDetected && l4Bnk) {
+      coveredIds.add(l4Bnk.id)
+      const stageId = String(l4Bnk.evidence.primary_bottleneck_stage ?? 'unknown')
+      const component = String(l4Bnk.evidence.primary_bottleneck_component ?? 'unknown')
+      const affectedLayers: DiagnosticLayerId[] =
+        stageId === 'guest_api_routing'
+          ? ['L3', 'L4', 'L5']
+          : stageId === 'helios_ipc_shm'
+            ? ['L3', 'L4']
+            : stageId === 'host_gpu_exec'
+              ? ['L1', 'L3', 'L4']
+              : ['L4']
+
+      rootCauses.push({
+        id: 'RC-11',
+        severity: l4Bnk.status === 'fail' ? 'critical' : 'warning',
+        title: `GPU Pipeline Bottleneck Detected (${component} / ${stageId})`,
+        summary: l4Bnk.summary,
+        affectedLayers,
+        checkIds: [l4Bnk.id],
+        evidence: pickEvidence([l4Bnk]),
+        recommendedAction:
+          l4Bnk.recommendation ||
+          'Open the GPU Pipeline Bottleneck Profiler in the Diagnostics tab to inspect per-stage latency against the 16.67 ms (60 FPS) budget and resolve the highlighted component.',
         suppressedCascadeIds: []
       })
     }

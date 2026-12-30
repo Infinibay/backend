@@ -17,6 +17,11 @@ import {
 } from '@services/diagnostics/DiagnosticBundleService'
 import { DiagnosticCorrelator } from '@services/diagnostics/DiagnosticCorrelator'
 import { DiagnosticSanitizer } from '@services/diagnostics/DiagnosticSanitizer'
+import {
+  analyzeGpuBottlenecks,
+  buildGpuBottleneckCheck,
+  GPU_FRAME_BUDGET_MS
+} from '@services/diagnostics/GpuBottleneckProfiler'
 import { SummaryRenderer } from '@services/diagnostics/SummaryRenderer'
 import { collectL1Host } from '@services/diagnostics/collectors/L1HostCollector'
 import { collectL2Vmm, parseHau0Header } from '@services/diagnostics/collectors/L2VmmCollector'
@@ -1730,5 +1735,375 @@ echo '{"status":"ok","exit_code":0,"protocol_version_client":1,"protocol_version
       else process.env.INFINIGPU_HOST_HTTP_URL = origHostUrl
       fs.rmSync(tmpDir, { recursive: true, force: true })
     }
+  })
+})
+
+describe('GpuBottleneckProfiler (6-stage pipeline analysis, RC-11 & POST /gpu-benchmark)', () => {
+  test('(a) all-healthy 60 FPS NVENC/Helios pipeline returns optimal and primaryBottleneck: null', () => {
+    const report = analyzeGpuBottlenecks({
+      vmRunning: true,
+      gpuMode: 'shared',
+      os: 'Windows 11',
+      graphicProtocol: 'infinigpu',
+      heliosHostHealthy: true,
+      heliosShmPresent: true,
+      heliosHostState: 2,
+      heliosGuestState: 2,
+      heliosShmHandshakeOk: true,
+      heliosActiveClients: 1,
+      heliosAgentState: 'running',
+      heliosShmDriver: 'helios_shm.sys',
+      heliosShmLoaded: true,
+      khronosRegOk: true,
+      dxvkPresent: true,
+      heliosActiveProbeMs: 3.2,
+      heliosActiveProbeOk: true,
+      stickyDeviceLost: false,
+      asyncErrorCount: 0,
+      pendingSyncSlots: 0,
+      hostGpuUtilizationPct: 42,
+      hostGpuTemperatureC: 61,
+      hostGpuVramUsedMb: 2048,
+      hostGpuVramUsableMb: 12288,
+      hostGpuVramBurstFreeMb: 8192,
+      hostGpuActiveVms: 1,
+      guestCaptureFps: 60,
+      hprsSocketExists: true,
+      hprsActiveSurfaces: 1,
+      hprsZeroCopySurfaces: 1,
+      hprsFramesPresented: 600,
+      hprsFramesZeroCopy: 600,
+      hprsFramesFallbackStaging: 0,
+      hprsInFlightPresents: 0,
+      hprsDemoteDesktopEvents: 0,
+      avgEncodeUs: 2400,
+      minEncodeUs: 1800,
+      maxEncodeUs: 3600,
+      nvencAvailable: true,
+      vaapiAvailable: false,
+      softwareFallback: false,
+      encoderBackend: 'nvenc',
+      framesEncoded: 1200,
+      streamBitrateMbps: 18.5,
+      pingRttMs: 1.8,
+      measuredStreamFps: 60,
+      clientDecoderBackend: 'cuvid',
+      clientHwdecActive: true,
+      clientDecodeP95Ms: 2.1,
+      clientRttP95Ms: 3.4,
+      clientJitterMs: 0.7,
+      clientTrappedFrames: 0,
+      clientPFrameDrops: 0,
+      clientAudioUnderruns: 0,
+      clientFps: 60
+    })
+
+    expect(report.budgetMs).toBe(GPU_FRAME_BUDGET_MS)
+    expect(report.overallRating).toBe('optimal')
+    expect(report.primaryBottleneck).toBeNull()
+    expect(report.stages).toHaveLength(6)
+    expect(report.stages.every(s => s.status === 'healthy')).toBe(true)
+    expect(report.measuredCaptureFps).toBe(60)
+    expect(report.measuredStreamFps).toBe(60)
+    expect(report.measuredEncodeMs).toBe(2.4)
+    expect(report.measuredBitrateMbps).toBe(18.5)
+    expect(report.measuredRttMs).toBe(3.4)
+
+    const bnkCheck = buildGpuBottleneckCheck(report)
+    expect(bnkCheck.id).toBe('L4-BNK-01')
+    expect(bnkCheck.status).toBe('pass')
+    expect(bnkCheck.evidence.bottleneck_detected).toBe(false)
+    expect(new DiagnosticCorrelator().correlate([bnkCheck]).rootCauses.find(r => r.id === 'RC-11')).toBeUndefined()
+  })
+
+  test('(b) Guest CPU software fallback (Windows WARP / Brave SwiftShader) flags guest_api_routing bottleneck + RC-11', () => {
+    const report = analyzeGpuBottlenecks({
+      vmRunning: true,
+      gpuMode: 'shared',
+      os: 'Windows 11',
+      graphicProtocol: 'infinigpu',
+      heliosHostHealthy: true,
+      heliosShmPresent: true,
+      heliosHostState: 2,
+      heliosGuestState: 0,
+      heliosShmHandshakeOk: false,
+      heliosActiveClients: 0,
+      khronosRegOk: false,
+      dxvkPresent: false,
+      hprsFramesPresented: 0,
+      guestCaptureFps: 24,
+      hostGpuUtilizationPct: 4,
+      hostGpuTemperatureC: 44,
+      hostGpuVramBurstFreeMb: 10240,
+      avgEncodeUs: 2100,
+      nvencAvailable: true,
+      softwareFallback: false,
+      pingRttMs: 2.0,
+      measuredStreamFps: 24
+    })
+
+    expect(report.overallRating).toBe('critical')
+    expect(report.primaryBottleneck).not.toBeNull()
+    expect(report.primaryBottleneck?.stageId).toBe('guest_api_routing')
+    expect(report.primaryBottleneck?.component).toBe('guest_driver')
+    expect(report.primaryBottleneck?.summary).toContain('Software Rasterizer Fallback')
+
+    const stage1 = report.stages.find(s => s.id === 'guest_api_routing')
+    expect(stage1?.status).toBe('critical_bottleneck')
+    expect(stage1?.metrics.software_rasterizer_fallback).toBe(true)
+
+    const bnkCheck = buildGpuBottleneckCheck(report)
+    expect(bnkCheck.status).toBe('fail')
+    const corr = new DiagnosticCorrelator().correlate([bnkCheck])
+    const rc11 = corr.rootCauses.find(r => r.id === 'RC-11')
+    expect(rc11).toBeDefined()
+    expect(rc11?.severity).toBe('critical')
+    expect(rc11?.checkIds).toEqual(['L4-BNK-01'])
+  })
+
+  test('(c) NVENC software fallback / slow 18 ms encode flags video_encode critical bottleneck + RC-11', () => {
+    const report = analyzeGpuBottlenecks({
+      vmRunning: true,
+      gpuMode: 'shared',
+      os: 'Ubuntu 24.04',
+      graphicProtocol: 'infinigpu',
+      heliosHostHealthy: true,
+      heliosShmPresent: true,
+      heliosHostState: 2,
+      heliosGuestState: 2,
+      heliosShmHandshakeOk: true,
+      heliosActiveProbeMs: 4.5,
+      hostGpuUtilizationPct: 35,
+      hostGpuTemperatureC: 58,
+      hostGpuVramBurstFreeMb: 8000,
+      guestCaptureFps: 60,
+      hprsSocketExists: true,
+      hprsFramesPresented: 400,
+      hprsFramesZeroCopy: 400,
+      hprsFramesFallbackStaging: 0,
+      avgEncodeUs: 18_200,
+      nvencAvailable: false,
+      vaapiAvailable: false,
+      softwareFallback: true,
+      encoderBackend: 'libx264',
+      streamBitrateMbps: 12.0,
+      pingRttMs: 2.5,
+      measuredStreamFps: 38
+    })
+
+    expect(report.overallRating).toBe('critical')
+    expect(report.primaryBottleneck?.stageId).toBe('video_encode')
+    expect(report.primaryBottleneck?.component).toBe('infinigpu_encoder')
+    expect(report.measuredEncodeMs).toBe(18.2)
+
+    const encStage = report.stages.find(s => s.id === 'video_encode')
+    expect(encStage?.status).toBe('critical_bottleneck')
+    expect(encStage?.latencyMs).toBe(18.2)
+    expect(encStage?.budgetPct).toBeGreaterThan(100)
+
+    const bnkCheck = buildGpuBottleneckCheck(report)
+    expect(bnkCheck.status).toBe('fail')
+    const corr = new DiagnosticCorrelator().correlate([bnkCheck])
+    const rc11 = corr.rootCauses.find(r => r.id === 'RC-11')
+    expect(rc11).toBeDefined()
+    expect(rc11?.title).toContain('infinigpu_encoder')
+  })
+
+  test('(d) Host GPU 98% saturation flags host_gpu_exec critical bottleneck', () => {
+    const report = analyzeGpuBottlenecks({
+      vmRunning: true,
+      gpuMode: 'shared',
+      os: 'Windows 11',
+      heliosHostHealthy: true,
+      heliosShmPresent: true,
+      heliosHostState: 2,
+      heliosGuestState: 2,
+      heliosShmHandshakeOk: true,
+      heliosActiveProbeMs: 6.0,
+      hostGpuUtilizationPct: 98,
+      hostGpuTemperatureC: 79,
+      hostGpuVramUsedMb: 11200,
+      hostGpuVramUsableMb: 12288,
+      hostGpuVramBurstFreeMb: 180,
+      hostGpuActiveVms: 4,
+      guestCaptureFps: 42,
+      hprsSocketExists: true,
+      hprsFramesPresented: 200,
+      hprsFramesZeroCopy: 200,
+      hprsFramesFallbackStaging: 0,
+      avgEncodeUs: 3100,
+      nvencAvailable: true,
+      softwareFallback: false,
+      pingRttMs: 2.0,
+      measuredStreamFps: 42
+    })
+
+    expect(report.overallRating).toBe('critical')
+    expect(report.primaryBottleneck?.stageId).toBe('host_gpu_exec')
+    expect(report.primaryBottleneck?.component).toBe('host_gpu')
+    const gpuStage = report.stages.find(s => s.id === 'host_gpu_exec')
+    expect(gpuStage?.status).toBe('critical_bottleneck')
+    expect(gpuStage?.metrics.utilization_pct).toBe(98)
+    expect(gpuStage?.metrics.vram_burst_free_mb).toBe(180)
+  })
+
+  test('(e) Client decoder lag 22 ms + frame drops flags transport_client (client_decoder) critical bottleneck', () => {
+    const report = analyzeGpuBottlenecks({
+      vmRunning: true,
+      gpuMode: 'shared',
+      os: 'Windows 11',
+      heliosHostHealthy: true,
+      heliosShmPresent: true,
+      heliosHostState: 2,
+      heliosGuestState: 2,
+      heliosShmHandshakeOk: true,
+      heliosActiveProbeMs: 3.0,
+      hostGpuUtilizationPct: 45,
+      hostGpuTemperatureC: 62,
+      hostGpuVramBurstFreeMb: 7000,
+      guestCaptureFps: 60,
+      hprsSocketExists: true,
+      hprsFramesPresented: 300,
+      hprsFramesZeroCopy: 300,
+      hprsFramesFallbackStaging: 0,
+      avgEncodeUs: 2200,
+      nvencAvailable: true,
+      softwareFallback: false,
+      pingRttMs: 3.0,
+      measuredStreamFps: 60,
+      clientDecoderBackend: 'sw-fallback',
+      clientHwdecActive: false,
+      clientDecodeP95Ms: 22.4,
+      clientRttP95Ms: 8.5,
+      clientJitterMs: 2.1,
+      clientTrappedFrames: 9,
+      clientPFrameDrops: 14,
+      clientAudioUnderruns: 2,
+      clientFps: 31
+    })
+
+    expect(report.overallRating).toBe('critical')
+    expect(report.primaryBottleneck?.stageId).toBe('transport_client')
+    expect(report.primaryBottleneck?.component).toBe('client_decoder')
+    const txStage = report.stages.find(s => s.id === 'transport_client')
+    expect(txStage?.status).toBe('critical_bottleneck')
+    expect(txStage?.latencyMs).toBe(22.4)
+    expect(txStage?.metrics.trapped_frames).toBe(9)
+    expect(txStage?.metrics.p_frame_drops).toBe(14)
+  })
+
+  test('(f) POST /api/diagnostics/vms/:id/gpu-benchmark scrubs PII, enforces fail-closed 422 Canary Gate, and bundles bottleneck.json', async () => {
+    ;(verifyRequestAuth as jest.Mock).mockResolvedValue({
+      user: { id: 'user-uuid-111122223333', email: SAMPLE_VM.ownerEmail }
+    })
+    ;(prisma.machine.findFirst as jest.Mock).mockResolvedValue({
+      id: SAMPLE_VM.vmId,
+      name: SAMPLE_VM.vmName,
+      internalName: SAMPLE_VM.internalName,
+      status: SAMPLE_VM.status,
+      os: SAMPLE_VM.os,
+      cpuCores: SAMPLE_VM.cpuCores,
+      ramGB: SAMPLE_VM.ramGB,
+      diskSizeGB: SAMPLE_VM.diskSizeGB,
+      userId: SAMPLE_VM.userId,
+      nodeId: SAMPLE_VM.nodeId,
+      departmentId: SAMPLE_VM.departmentId,
+      user: { email: SAMPLE_VM.ownerEmail, firstName: 'Alice', lastName: 'Smith' },
+      node: { name: SAMPLE_VM.nodeName },
+      department: { name: SAMPLE_VM.departmentName, gatewayIP: '10.99.0.1' },
+      configuration: SAMPLE_VM.configuration
+    })
+
+    // 1. Clean GPU benchmark endpoint returns 200 with Zero-PII scrubbed output & canaryGate passed
+    const cleanSvc = new DiagnosticBundleService({
+      disableDebugStatePersistence: true,
+      minRunIntervalMs: 0,
+      collectors: {
+        L1: makePassCollector('L1', 'L1-OS-01'),
+        L2: makePassCollector('L2', 'L2-VMM-01'),
+        L3: makePassCollector('L3', 'L3-HOST-01'),
+        L4: makePassCollector('L4', 'L4-HOST-01'),
+        L5: makePassCollector('L5', 'L5-HB-01'),
+        L6: makePassCollector('L6', 'L6-DB-01')
+      },
+      gpuBenchmarkRunner: async () => {
+        const rep = analyzeGpuBottlenecks({
+          vmRunning: true,
+          gpuMode: 'shared',
+          os: 'Windows 11',
+          heliosHostHealthy: true,
+          heliosShmPresent: true,
+          heliosHostState: 2,
+          heliosGuestState: 2,
+          heliosShmHandshakeOk: true,
+          heliosActiveProbeMs: 2.5,
+          hostGpuUtilizationPct: 30,
+          hostGpuTemperatureC: 55,
+          hostGpuVramBurstFreeMb: 9000,
+          guestCaptureFps: 60,
+          hprsSocketExists: true,
+          hprsFramesPresented: 100,
+          hprsFramesZeroCopy: 100,
+          hprsFramesFallbackStaging: 0,
+          avgEncodeUs: 2000,
+          nvencAvailable: true,
+          softwareFallback: false,
+          pingRttMs: 1.5,
+          measuredStreamFps: 60
+        })
+        // Plant VM name & email inside finding to verify DiagnosticSanitizer scrubs it cleanly!
+        rep.stages[0].finding += ` on ${SAMPLE_VM.vmName} (${SAMPLE_VM.ownerEmail})`
+        return rep
+      }
+    })
+
+    const app = express()
+    app.use(express.json())
+    app.use('/api/diagnostics', createDiagnosticsRouter(() => cleanSvc))
+
+    const res = await request(app).post(`/api/diagnostics/vms/${SAMPLE_VM.vmId}/gpu-benchmark`).send({})
+    expect(res.status).toBe(200)
+    expect(res.body.ok).toBe(true)
+    expect(res.body.canaryGate.passed).toBe(true)
+    expect(res.body.canaryGate.hitsCount).toBe(0)
+    expect(res.body.report.overallRating).toBe('optimal')
+    expect(JSON.stringify(res.body)).not.toContain(SAMPLE_VM.vmName)
+    expect(JSON.stringify(res.body)).not.toContain(SAMPLE_VM.ownerEmail)
+
+    // Verify full diagnostic run bundles bottleneck.json and renders GPU Bottleneck Profile in summary.md
+    const bundle = await cleanSvc.runDiagnostics(SAMPLE_VM, 'user-uuid-111122223333', { bypassRateLimit: true })
+    expect(bundle.gpuBottleneck).toBeDefined()
+    expect(bundle.files.some(f => f.path === 'bottleneck.json')).toBe(true)
+    expect(bundle.summaryMarkdown).toContain('## GPU Bottleneck Profile')
+    const l4 = bundle.layers.find(l => l.layer === 'L4')
+    expect(l4?.checks.some(c => c.id === 'L4-BNK-01')).toBe(true)
+    cleanSvc.dispose()
+
+    // 2. Fail-closed Canary Gate returns 422 if unscrubbed secret slips past sanitization
+    const leakySvc = new DiagnosticBundleService({
+      disableDebugStatePersistence: true,
+      minRunIntervalMs: 0,
+      gpuBenchmarkRunner: async (_vm, opts) => {
+        opts.registerDynamicCanary?.('MintedBenchmarkSecretTicketXYZ987654321')
+        return analyzeGpuBottlenecks({ vmRunning: true, gpuMode: 'shared' })
+      },
+      beforeCanaryScanHook: (files) =>
+        files.map(f => ({
+          ...f,
+          content: `${f.content}\n// leaked ticket=MintedBenchmarkSecretTicketXYZ987654321`
+        }))
+    })
+
+    const leakyApp = express()
+    leakyApp.use(express.json())
+    leakyApp.use('/api/diagnostics', createDiagnosticsRouter(() => leakySvc))
+
+    const blockedRes = await request(leakyApp).post(`/api/diagnostics/vms/${SAMPLE_VM.vmId}/gpu-benchmark`).send({})
+    expect(blockedRes.status).toBe(422)
+    expect(blockedRes.body.code).toBe('DIAGNOSTIC_SANITIZATION_GATE_BLOCKED')
+    expect(blockedRes.body.canaryGate.passed).toBe(false)
+    expect(blockedRes.body.canaryGate.hitsCount).toBeGreaterThan(0)
+    expect(JSON.stringify(blockedRes.body)).not.toContain('MintedBenchmarkSecretTicketXYZ987654321')
+    leakySvc.dispose()
   })
 })

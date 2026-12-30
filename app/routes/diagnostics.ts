@@ -316,6 +316,50 @@ export function createDiagnosticsRouter (
   })
 
   /**
+   * POST /api/diagnostics/vms/:id/gpu-benchmark
+   * Runs the live 6-stage End-to-End GPU Pipeline Bottleneck Profiler (~1–3s)
+   * with strict Zero-PII scrubbing and fail-closed Canary Gate enforcement.
+   */
+  router.post('/vms/:id/gpu-benchmark', async (req: Request, res: Response): Promise<void> => {
+    const vmId = extractParam(req.params.id)
+    if (!vmId) {
+      res.status(400).json({ error: 'Machine ID is required' })
+      return
+    }
+
+    try {
+      const auth = await loadAuthorizedVm(req, res, vmId)
+      if (!auth) return
+
+      const result = await serviceProvider().runGpuBenchmark(auth.vm)
+      res.setHeader('Cache-Control', 'no-store')
+      res.setHeader('X-Content-Type-Options', 'nosniff')
+      res.status(200).json(result)
+    } catch (error) {
+      if (error instanceof DiagnosticCanaryBlockedError) {
+        res.setHeader('Cache-Control', 'no-store')
+        res.status(422).json({
+          error: 'GPU benchmark report blocked by fail-closed Zero-PII Canary Gate',
+          code: 'DIAGNOSTIC_SANITIZATION_GATE_BLOCKED',
+          canaryGate: error.canaryGate
+        })
+        return
+      }
+      if (error instanceof DiagnosticRateLimitError) {
+        res.setHeader('Retry-After', String(Math.max(1, Math.ceil(error.retryAfterMs / 1000))))
+        res.status(429).json({
+          error: error.message,
+          code: 'DIAGNOSTIC_RATE_LIMITED',
+          retryAfterMs: error.retryAfterMs
+        })
+        return
+      }
+      debug.error(`Failed to run GPU benchmark for VM ${vmId}:`, error)
+      res.status(500).json({ error: 'Failed to execute GPU pipeline benchmark' })
+    }
+  })
+
+  /**
    * GET /api/diagnostics/bundles/:bundleId
    * Returns the full Zero-PII bundle metadata and plaintext files for pre-download inspection.
    */

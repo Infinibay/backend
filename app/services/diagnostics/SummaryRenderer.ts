@@ -6,6 +6,7 @@ import {
   type DiagnosticCheckResult,
   type DiagnosticStatus,
   type EvidenceMap,
+  type GpuBottleneckReport,
   type LayerReport,
   type RootCauseFinding
 } from './types'
@@ -26,6 +27,7 @@ export interface SummaryRenderInput {
   standaloneFindings: DiagnosticCheckResult[]
   layers: LayerReport[]
   canaryGate: CanaryGateReport
+  gpuBottleneck?: GpuBottleneckReport
 }
 
 function formatEvidenceInline (evidence: EvidenceMap): string {
@@ -63,7 +65,8 @@ export class SummaryRenderer {
       rootCauses,
       standaloneFindings,
       layers,
-      canaryGate
+      canaryGate,
+      gpuBottleneck
     } = input
 
     lines.push(`# Infinibay — Zero-PII Diagnostic Report (\`${subject.vmPseudo}\` @ \`${subject.nodePseudo}\`)`)
@@ -163,6 +166,41 @@ export class SummaryRenderer {
       `**${counts.warn}** | **${counts.fail}** | **${counts.skip}** | **\`${statusBadge(overallStatus)}\`** |`
     )
     lines.push('')
+
+    if (gpuBottleneck) {
+      lines.push('---')
+      lines.push('')
+      lines.push('## GPU Bottleneck Profile')
+      lines.push('')
+      const kpis: string[] = [
+        `Rating: \`${gpuBottleneck.overallRating.toUpperCase()}\``,
+        `Frame Budget: \`${gpuBottleneck.budgetMs} ms (${gpuBottleneck.targetFps} FPS)\``
+      ]
+      if (gpuBottleneck.measuredCaptureFps !== null) kpis.push(`Capture: \`${gpuBottleneck.measuredCaptureFps} FPS\``)
+      if (gpuBottleneck.measuredStreamFps !== null) kpis.push(`Stream: \`${gpuBottleneck.measuredStreamFps} FPS\``)
+      if (gpuBottleneck.measuredEncodeMs !== null) kpis.push(`Encode: \`${gpuBottleneck.measuredEncodeMs} ms\``)
+      if (gpuBottleneck.measuredBitrateMbps !== null) kpis.push(`Bitrate: \`${gpuBottleneck.measuredBitrateMbps} Mbps\``)
+      if (gpuBottleneck.measuredRttMs !== null) kpis.push(`RTT: \`${gpuBottleneck.measuredRttMs} ms\``)
+      lines.push(kpis.join(' · '))
+      lines.push('')
+      if (gpuBottleneck.primaryBottleneck) {
+        const pb = gpuBottleneck.primaryBottleneck
+        lines.push(`- **Primary Bottleneck:** \`${pb.component}\` (${pb.stageName}) — ${pb.summary}`)
+        lines.push(`- **Recommended Action:** ${pb.recommendedAction}`)
+        lines.push('')
+      }
+      lines.push('| Stage | Component | Status | Latency | Budget % | Finding |')
+      lines.push('|---|---|---|---:|---:|---|')
+      for (const st of gpuBottleneck.stages) {
+        const latStr = st.latencyMs !== null ? `${st.latencyMs} ms` : '—'
+        const pctStr = st.budgetPct !== null ? `${st.budgetPct}%` : '—'
+        lines.push(
+          `| ${st.name} | \`${st.component}\` | \`${st.status.toUpperCase()}\` | ${latStr} | ${pctStr} | ${st.finding.replace(/\|/g, '\\|')} |`
+        )
+      }
+      lines.push('')
+    }
+
     lines.push('---')
     lines.push('')
 

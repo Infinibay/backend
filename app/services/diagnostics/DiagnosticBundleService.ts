@@ -7,6 +7,11 @@ import { buildTarGzArchive } from './ArchivePackager'
 import { CanaryScanner } from './CanaryScanner'
 import { DiagnosticCorrelator } from './DiagnosticCorrelator'
 import { DiagnosticSanitizer } from './DiagnosticSanitizer'
+import {
+  buildGpuBottleneckCheck,
+  profileGpuBottlenecks,
+  synthesizeGpuBottleneckFromChecks
+} from './GpuBottleneckProfiler'
 import { SummaryRenderer } from './SummaryRenderer'
 import { collectL1Host } from './collectors/L1HostCollector'
 import { collectL2Vmm } from './collectors/L2VmmCollector'
@@ -31,6 +36,7 @@ import {
   type DiagnosticStatus,
   type DiagnosticVmContext,
   type EvidenceValue,
+  type GpuBottleneckReport,
   type LayerReport
 } from './types'
 
@@ -60,6 +66,15 @@ export interface DiagnosticBundleServiceOptions {
   collectors?: Partial<Record<DiagnosticLayerId, LayerCollectorFn>>
   /** Optional test hook applied to file entries after sanitization and before CanaryScanner. */
   beforeCanaryScanHook?: (files: DiagnosticFileEntry[]) => DiagnosticFileEntry[]
+  /** Optional override for live GPU benchmark profiler (used in tests). */
+  gpuBenchmarkRunner?: (
+    vm: DiagnosticVmContext,
+    options: {
+      clientSnapshot?: CachedClientSnapshot | null
+      offlineGuestDiag?: CachedOfflineGuestDiag | null
+      registerDynamicCanary?: (secret: string, label?: string) => void
+    }
+  ) => Promise<GpuBottleneckReport>
 }
 
 export class DiagnosticValidationError extends Error {
@@ -475,12 +490,21 @@ export class DiagnosticBundleService {
   ) => Promise<DebugModeState['targetsNotified']>
   private readonly collectors: Record<DiagnosticLayerId, LayerCollectorFn>
   private readonly beforeCanaryScanHook?: (files: DiagnosticFileEntry[]) => DiagnosticFileEntry[]
+  private readonly gpuBenchmarkRunner: (
+    vm: DiagnosticVmContext,
+    options: {
+      clientSnapshot?: CachedClientSnapshot | null
+      offlineGuestDiag?: CachedOfflineGuestDiag | null
+      registerDynamicCanary?: (secret: string, label?: string) => void
+    }
+  ) => Promise<GpuBottleneckReport>
 
   private readonly correlator = new DiagnosticCorrelator()
   private readonly summaryRenderer = new SummaryRenderer()
 
   private readonly bundleCache = new Map<string, CachedDiagnosticBundle>()
   private readonly lastRunByVm = new Map<string, number>()
+  private readonly lastBenchmarkByVm = new Map<string, number>()
   private readonly debugModes = new Map<string, InternalDebugEntry>()
   private readonly clientSnapshots = new Map<string, CachedClientSnapshot>()
   private readonly offlineGuestDiags = new Map<string, CachedOfflineGuestDiag>()
@@ -501,6 +525,7 @@ export class DiagnosticBundleService {
       : (options.debugStateFilePath ?? resolveDefaultDebugStateFilePath())
     this.notifyTargetsImpl = options.notifyDebugTargets ?? this.defaultNotifyDebugTargets.bind(this)
     this.beforeCanaryScanHook = options.beforeCanaryScanHook
+    this.gpuBenchmarkRunner = options.gpuBenchmarkRunner ?? profileGpuBottlenecks
     this.collectors = {
       L1: options.collectors?.L1 ?? collectL1Host,
       L2: options.collectors?.L2 ?? collectL2Vmm,
@@ -533,6 +558,7 @@ export class DiagnosticBundleService {
     this.offlineUploadTokens.clear()
     this.consumedUploadTokens.clear()
     this.lastRunByVm.clear()
+    this.lastBenchmarkByVm.clear()
   }
 
   private async defaultNotifyDebugTargets (
@@ -1261,7 +1287,21 @@ export class DiagnosticBundleService {
     )
 
     // ------------------------------------------------------------------------
-    // Stage 2: Cross-Layer Root-Cause Correlation (RC-01..RC-08)
+    // Stage 1b: Synthesize End-to-End GPU Pipeline Bottleneck Profile (`L4-BNK-01`)
+    // Zero extra latency — reuses already-collected L1..L5 signals & telemetry!
+    // ------------------------------------------------------------------------
+    const preSynthesisChecks = layerReports.flatMap(l => l.checks)
+    const rawGpuBottleneck = synthesizeGpuBottleneckFromChecks(vm, preSynthesisChecks, collectorOptions)
+    const bottleneckCheck = buildGpuBottleneckCheck(rawGpuBottleneck)
+    const l4Report = layerReports.find(l => l.layer === 'L4')
+    if (l4Report) {
+      l4Report.checks.push(bottleneckCheck)
+      l4Report.counts = countChecks(l4Report.checks)
+      l4Report.status = computeStatusFromCounts(l4Report.counts)
+    }
+
+    // ------------------------------------------------------------------------
+    // Stage 2: Cross-Layer Root-Cause Correlation (RC-01..RC-11)
     // ------------------------------------------------------------------------
     const allRawChecks = layerReports.flatMap(l => l.checks)
     const correlation = this.correlator.correlate(allRawChecks)
@@ -1304,6 +1344,7 @@ export class DiagnosticBundleService {
     const sanitizedRootCauses = sanitizer.scrubValue(correlation.rootCauses)
     const sanitizedStandalone = sanitizer.scrubValue(correlation.standaloneFindings)
     const sanitizedSubject = sanitizer.scrubValue(subject)
+    const sanitizedGpuBottleneck = sanitizer.scrubValue(rawGpuBottleneck)
     const sanitizationCounts = sanitizer.getStats()
 
     // Preliminary Canary Gate placeholder for rendering summary.md (updated after real scan if needed;
@@ -1325,7 +1366,8 @@ export class DiagnosticBundleService {
       rootCauses: sanitizedRootCauses,
       standaloneFindings: sanitizedStandalone,
       layers: sanitizedLayers,
-      canaryGate: optimisticCanary
+      canaryGate: optimisticCanary,
+      gpuBottleneck: sanitizedGpuBottleneck
     })
     const sanitizedSummaryMd = sanitizer.scrubString(rawSummaryMd)
 
@@ -1338,6 +1380,7 @@ export class DiagnosticBundleService {
       client_snapshot_present: clientSnapshot !== null,
       offline_guest_diag_present: offlineGuestDiag !== null,
       subject: sanitizedSubject,
+      gpu_bottleneck: sanitizedGpuBottleneck,
       root_causes: sanitizedRootCauses,
       standalone_findings: sanitizedStandalone,
       suppressed_cascade_ids: correlation.suppressedCheckIds,
@@ -1361,7 +1404,8 @@ export class DiagnosticBundleService {
 
     let files: DiagnosticFileEntry[] = [
       makeFileEntry('summary.md', sanitizedSummaryMd, 'text/markdown'),
-      makeFileEntry('report.json', JSON.stringify(reportObj, null, 2), 'application/json')
+      makeFileEntry('report.json', JSON.stringify(reportObj, null, 2), 'application/json'),
+      makeFileEntry('bottleneck.json', JSON.stringify(sanitizedGpuBottleneck, null, 2), 'application/json')
     ]
 
     for (const layerReport of sanitizedLayers) {
@@ -1449,7 +1493,8 @@ export class DiagnosticBundleService {
       archiveSha256,
       downloadFilename,
       clientSnapshotPresent: clientSnapshot !== null,
-      offlineGuestDiagPresent: offlineGuestDiag !== null
+      offlineGuestDiagPresent: offlineGuestDiag !== null,
+      gpuBottleneck: sanitizedGpuBottleneck
     }
 
     this.storeBundleInCache({
@@ -1463,6 +1508,92 @@ export class DiagnosticBundleService {
     })
 
     return result
+  }
+
+  /**
+   * Executes the fast (~1–3s) live GPU Pipeline Bottleneck Profiler & Benchmark
+   * with per-VM rate limiting, dynamic ticket canary tracking, Zero-PII scrubbing,
+   * and fail-closed Canary Gate enforcement.
+   */
+  public async runGpuBenchmark (
+    vm: DiagnosticVmContext,
+    options: { bypassRateLimit?: boolean } = {}
+  ): Promise<{ ok: true; report: GpuBottleneckReport; canaryGate: CanaryGateReport }> {
+    const nowMs = Date.now()
+    if (!options.bypassRateLimit && this.minRunIntervalMs > 0) {
+      const last = this.lastBenchmarkByVm.get(vm.vmId)
+      if (last !== undefined && nowMs - last < this.minRunIntervalMs) {
+        throw new DiagnosticRateLimitError(this.minRunIntervalMs - (nowMs - last))
+      }
+    }
+    this.lastBenchmarkByVm.set(vm.vmId, nowMs)
+
+    const mintedTickets: string[] = []
+    const clientSnapshot = this.getClientSnapshot(vm.vmId)
+    const offlineGuestDiag = this.getOfflineGuestDiag(vm.vmId)
+
+    const rawReport = await this.gpuBenchmarkRunner(vm, {
+      clientSnapshot,
+      offlineGuestDiag,
+      registerDynamicCanary: (secret: string) => {
+        if (secret && !mintedTickets.includes(secret)) {
+          mintedTickets.push(secret)
+        }
+      }
+    })
+
+    const sanitizer = new DiagnosticSanitizer({
+      vmId: vm.vmId,
+      vmName: vm.vmName,
+      internalName: vm.internalName,
+      nodeId: vm.nodeId,
+      nodeName: vm.nodeName,
+      userId: vm.userId,
+      userEmail: vm.ownerEmail,
+      userName: vm.ownerName,
+      departmentId: vm.departmentId,
+      departmentName: vm.departmentName,
+      extraSecrets: mintedTickets
+    })
+    const scrubbedReport = sanitizer.scrubValue(rawReport)
+
+    let scanFiles: DiagnosticFileEntry[] = [
+      {
+        path: 'bottleneck.json',
+        content: JSON.stringify(scrubbedReport, null, 2),
+        bytes: 0,
+        sha256: '',
+        contentType: 'application/json'
+      }
+    ]
+    if (this.beforeCanaryScanHook) {
+      scanFiles = this.beforeCanaryScanHook(scanFiles)
+    }
+
+    const canaryScanner = new CanaryScanner({
+      vmId: vm.vmId,
+      vmName: vm.vmName,
+      internalName: vm.internalName,
+      ownerEmail: vm.ownerEmail,
+      ownerName: vm.ownerName,
+      nodeName: vm.nodeName,
+      departmentName: vm.departmentName,
+      mintedTickets
+    })
+    const canaryGate = canaryScanner.scan(scanFiles.map(f => ({ path: f.path, content: f.content })))
+    if (!canaryGate.passed) {
+      debug.warn(
+        `Fail-closed Canary Gate BLOCKED GPU benchmark report for VM: ` +
+        `hits=${canaryGate.hitsCount} categories=${canaryGate.categoriesHit.join(',')}`
+      )
+      throw new DiagnosticCanaryBlockedError(canaryGate)
+    }
+
+    return {
+      ok: true,
+      report: scrubbedReport,
+      canaryGate
+    }
   }
 }
 
