@@ -466,6 +466,43 @@ describe('UnattendedWindowsManager', () => {
       // Last command should be restart
       expect(commands[commands.length - 1].Description).toBe('Restart System')
     })
+
+    it('should keep legacy mode default untouched and support opt-in helios-wddm FirstLogon branch without WinPE DriverPaths', async () => {
+      // 1. Default legacy mode keeps viogpudo + VEN_1AF4&DEV_1050 and never invokes -WddmMode or helios_kmd.inf
+      const legacyCmds = (manager as any).getFirstLogonCommands()
+      const legacyScript = ((manager as any).oemScripts as Map<string, string>).get('install-virtio-drivers.ps1') ?? ''
+      expect(legacyScript).toContain('viogpudo')
+      expect(legacyScript).not.toContain('-WddmMode')
+      expect(legacyScript).not.toContain('helios_kmd.inf')
+      const legacyBrand = legacyCmds.find((c: any) => c.Description === 'Brand InfiniGPU Display Adapter')
+      expect(legacyBrand?.CommandLine).toContain('VEN_1AF4&DEV_1050')
+
+      // 2. Opt-in helios-wddm installs helios_kmd.inf strictly at FirstLogon (omits viogpudo/ivshmem, never in WinPE DriverPaths)
+      const wddmManager = new UnattendedWindowsManager(
+        11,
+        mockUsername,
+        mockPassword,
+        mockProductKey,
+        [],
+        'vm-wddm-1',
+        [],
+        true,
+        'UTC',
+        'helios-wddm'
+      )
+      const wddmCmds = (wddmManager as any).getFirstLogonCommands()
+      const wddmScript = ((wddmManager as any).oemScripts as Map<string, string>).get('install-virtio-drivers.ps1') ?? ''
+      expect(wddmScript).toContain('-WddmMode')
+      expect(wddmScript).toContain('helios_kmd.inf')
+      expect(wddmScript).not.toContain('"viogpudo"')
+      expect(wddmScript).not.toContain('"ivshmem"')
+      const wddmBrand = wddmCmds.find((c: any) => c.Description === 'Brand InfiniGPU Display Adapter')
+      expect(wddmBrand?.CommandLine).toContain('VEN_4859&DEV_0201')
+
+      const wddmXml = await wddmManager.generateConfig()
+      expect(wddmXml).toContain('<unattend')
+      expect(wddmXml).not.toContain('helios_kmd.inf')
+    })
   })
 
   describe('app installation commands', () => {

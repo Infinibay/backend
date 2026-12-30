@@ -218,6 +218,7 @@ export class UnattendedWindowsManager extends UnattendedManagerBase {
   private scripts: unknown[] = []
   private vmId: string = ''
   private timezone: string = 'UTC' // IANA zone from the create flow; mapped to a Windows zone id for <TimeZone>
+  private gpuDriverMode: 'legacy' | 'helios-wddm' = 'legacy'
   private languageConfig: LanguageConfig
   private enableCommandLogging: boolean = true
   private _installLogUrl?: string
@@ -292,7 +293,8 @@ export class UnattendedWindowsManager extends UnattendedManagerBase {
     vmId?: string,
     scripts: unknown[] = [],
     enableCommandLogging: boolean = true,
-    timezone: string = 'UTC'
+    timezone: string = 'UTC',
+    gpuDriverMode: 'legacy' | 'helios-wddm' = 'legacy'
   ) {
     super()
     this.configFileName = 'autounattend.xml'
@@ -308,6 +310,7 @@ export class UnattendedWindowsManager extends UnattendedManagerBase {
     if (scripts.length > 0) this.scripts = scripts
     this.enableCommandLogging = enableCommandLogging
     this.timezone = timezone
+    this.gpuDriverMode = gpuDriverMode
   }
 
   /**
@@ -611,6 +614,7 @@ export class UnattendedWindowsManager extends UnattendedManagerBase {
   }
 
   private getFirstLogonCommands (): SynchronousCommandEntry[] {
+    const isHeliosWddm = this.gpuDriverMode === 'helios-wddm'
     let commands: SynchronousCommandEntry[] = [
       {
         $: { 'wcm:action': 'add' },
@@ -653,14 +657,22 @@ export class UnattendedWindowsManager extends UnattendedManagerBase {
           '      }',
           '    }',
           '    $hasHelios = Test-Path "C:\\Windows\\Setup\\Helios\\install-helios-guest.ps1"',
-          '    # When the Helios guest bundle is present, let install-helios-guest.ps1 install our',
-          '    # custom Write-Back multi-process helios_shm.sys (with automatic fallback to WHQL',
-          '    # Red Hat ivshmem.sys if Secure Boot is enabled).',
-          '    $virtioList = if ($hasHelios) {',
-          '      @("viogpudo","vioinput","NetKVM","vioserial","Balloon","viorng","viostor","viosock")',
-          '    } else {',
-          '      @("viogpudo","vioinput","NetKVM","vioserial","Balloon","viorng","viostor","viosock","ivshmem")',
-          '    }',
+          ...(isHeliosWddm
+            ? [
+                '    # RFC-0003 unified WDDM 2.x mode: helios_kmd.inf owns both display (4859:0201) and BAR4 SHM,',
+                '    # installed strictly at FirstLogon (never WinPE DriverPaths); omit legacy viogpudo/ivshmem.',
+                '    $virtioList = @("vioinput","NetKVM","vioserial","Balloon","viorng","viostor","viosock")'
+              ]
+            : [
+                '    # When the Helios guest bundle is present, let install-helios-guest.ps1 install our',
+                '    # custom Write-Back multi-process helios_shm.sys (with automatic fallback to WHQL',
+                '    # Red Hat ivshmem.sys if Secure Boot is enabled).',
+                '    $virtioList = if ($hasHelios) {',
+                '      @("viogpudo","vioinput","NetKVM","vioserial","Balloon","viorng","viostor","viosock")',
+                '    } else {',
+                '      @("viogpudo","vioinput","NetKVM","vioserial","Balloon","viorng","viostor","viosock","ivshmem")',
+                '    }'
+              ]),
           '    foreach ($drv in $virtioList) {',
           '      $infDir = "$d`:\\$drv\\w11\\amd64"',
           '      if (-not (Test-Path $infDir)) { $infDir = "$d`:\\$drv\\w10\\amd64" }',
@@ -679,10 +691,21 @@ export class UnattendedWindowsManager extends UnattendedManagerBase {
           '        Start-Service -Name "VirtioSocketWSP" -ErrorAction SilentlyContinue',
           '      }',
           '    }',
-          '    if ($hasHelios) {',
-          '      New-Item -Path "C:\\ProgramData\\Infinibay\\Helios" -ItemType Directory -Force | Out-Null',
-          '      & powershell.exe -ExecutionPolicy Bypass -File "C:\\Windows\\Setup\\Helios\\install-helios-guest.ps1" -SourceDir "C:\\Windows\\Setup\\Helios" -VirtioIsoDrive "$d`:" *>&1 | Out-File -FilePath "C:\\ProgramData\\Infinibay\\Helios\\install.log" -Encoding utf8',
-          '    }',
+          ...(isHeliosWddm
+            ? [
+                '    if ($hasHelios) {',
+                '      New-Item -Path "C:\\ProgramData\\Infinibay\\Helios" -ItemType Directory -Force | Out-Null',
+                '      & powershell.exe -ExecutionPolicy Bypass -File "C:\\Windows\\Setup\\Helios\\install-helios-guest.ps1" -SourceDir "C:\\Windows\\Setup\\Helios" -VirtioIsoDrive "$d`:" -WddmMode *>&1 | Out-File -FilePath "C:\\ProgramData\\Infinibay\\Helios\\install.log" -Encoding utf8',
+                '    } elseif (Test-Path "C:\\Windows\\Setup\\Helios\\drivers\\helios_kmd\\helios_kmd.inf") {',
+                '      & pnputil.exe /add-driver "C:\\Windows\\Setup\\Helios\\drivers\\helios_kmd\\helios_kmd.inf" /install | Out-Null',
+                '    }'
+              ]
+            : [
+                '    if ($hasHelios) {',
+                '      New-Item -Path "C:\\ProgramData\\Infinibay\\Helios" -ItemType Directory -Force | Out-Null',
+                '      & powershell.exe -ExecutionPolicy Bypass -File "C:\\Windows\\Setup\\Helios\\install-helios-guest.ps1" -SourceDir "C:\\Windows\\Setup\\Helios" -VirtioIsoDrive "$d`:" *>&1 | Out-File -FilePath "C:\\ProgramData\\Infinibay\\Helios\\install.log" -Encoding utf8',
+                '    }'
+              ]),
           '    break',
           '  }',
           '}'
@@ -693,7 +716,9 @@ export class UnattendedWindowsManager extends UnattendedManagerBase {
         Order: 5,
         Description: 'Brand InfiniGPU Display Adapter',
         RequiresUserInput: false,
-        CommandLine: 'powershell -ExecutionPolicy Bypass -Command "Get-ChildItem -Path \'HKLM:\\SYSTEM\\CurrentControlSet\\Enum\\PCI\\VEN_1AF4&DEV_1050*\' -ErrorAction SilentlyContinue | ForEach-Object { Get-ChildItem -Path $_.PSPath -ErrorAction SilentlyContinue | ForEach-Object { Set-ItemProperty -Path $_.PSPath -Name \'FriendlyName\' -Value \'Infinibay InfiniGPU\' -ErrorAction SilentlyContinue } }"'
+        CommandLine: isHeliosWddm
+          ? 'powershell -ExecutionPolicy Bypass -Command "Get-ChildItem -Path \'HKLM:\\SYSTEM\\CurrentControlSet\\Enum\\PCI\\VEN_4859&DEV_0201*\' -ErrorAction SilentlyContinue | ForEach-Object { Get-ChildItem -Path $_.PSPath -ErrorAction SilentlyContinue | ForEach-Object { Set-ItemProperty -Path $_.PSPath -Name \'FriendlyName\' -Value \'Infinibay Helios WDDM GPU\' -ErrorAction SilentlyContinue } }"'
+          : 'powershell -ExecutionPolicy Bypass -Command "Get-ChildItem -Path \'HKLM:\\SYSTEM\\CurrentControlSet\\Enum\\PCI\\VEN_1AF4&DEV_1050*\' -ErrorAction SilentlyContinue | ForEach-Object { Get-ChildItem -Path $_.PSPath -ErrorAction SilentlyContinue | ForEach-Object { Set-ItemProperty -Path $_.PSPath -Name \'FriendlyName\' -Value \'Infinibay InfiniGPU\' -ErrorAction SilentlyContinue } }"'
       },
       {
         $: { 'wcm:action': 'add' },
