@@ -99,6 +99,8 @@ async function fetchInfiniGpuJson (
 function findHeadlessDiagBinary (): string | null {
   const candidates = [
     process.env.INFINIGPU_DIAG_BIN || '/opt/infinibay/infinigpu-diag',
+    '/opt/infinibay/infinigpu-prebuilt/infinigpu-diag',
+    '/workspace/infinigpu/prebuilt/infinigpu-diag',
     '/workspace/infinigpu/dm/infinigpu-client-core/target/infinigpu-client-core'
   ]
   for (const candidate of candidates) {
