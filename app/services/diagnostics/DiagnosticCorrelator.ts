@@ -43,7 +43,7 @@ function uniqueLayers (checks: Array<DiagnosticCheckResult | undefined>, fallbac
 }
 
 /**
- * Deterministic cross-layer Root-Cause Correlation Engine (`RC-01..RC-08`).
+ * Deterministic cross-layer Root-Cause Correlation Engine (`RC-01..RC-09`).
  *
  * Synthesizes actionable root causes from L1..L6 check results and suppresses
  * predictable downstream cascade noise while ensuring NO standalone failure
@@ -66,6 +66,7 @@ export class DiagnosticCorrelator {
     const l4EncProbe = getById(checks, 'L4-ENC-02')
     const l4Ver = getById(checks, 'L4-VER-01')
     const l4Probe = getById(checks, 'L4-PROBE-01')
+    const l4Usb = getById(checks, 'L4-USB-01')
     const l4Cli = getById(checks, 'L4-CLI-01')
     const l5Hyperbus = getById(checks, 'L5-HB-01')
     const l5Agent = getById(checks, 'L5-AGT-01')
@@ -349,6 +350,37 @@ export class DiagnosticCorrelator {
         evidence: pickEvidence([l5Geom, l6Preview]),
         recommendedAction:
           'Verify that the user-session window geometry helper (Session-1 on Windows / Wayland-X11 on Linux) reports `window_geometry` with `reliable: true` and that the HFB0 framebuffer is active.',
+        suppressedCascadeIds: []
+      })
+    }
+
+    // ------------------------------------------------------------------------
+    // RC-09: USB Redirection Unavailable — Missing xHCI / usbredir Socket or Handshake Failure
+    // ------------------------------------------------------------------------
+    const usbFailureStage = String(l4Usb?.evidence.usb_failure_stage ?? '')
+    const usbUnavailable =
+      !infiniHostFail &&
+      !netnsOrphan &&
+      Boolean(l4Usb) &&
+      (l4Usb!.status === 'fail' || l4Usb!.status === 'warn') &&
+      (l4Usb!.evidence.usb_sockets_present === false ||
+        l4Usb!.evidence.usb_attach_ok === false ||
+        l4Usb!.evidence.usb_hello_ok === false ||
+        (usbFailureStage !== '' && usbFailureStage !== 'ok' && usbFailureStage !== 'skipped'))
+
+    if (usbUnavailable && l4Usb) {
+      coveredIds.add(l4Usb.id)
+      rootCauses.push({
+        id: 'RC-09',
+        severity: l4Usb.status === 'fail' ? 'critical' : 'warning',
+        title: 'USB Redirection Unavailable — Missing xHCI / usbredir Socket or Handshake Failure',
+        summary:
+          'The USB redirection channel could not attach to a guest usbredir Unix socket or complete the synthetic usbredir 0.7 virtual device handshake, preventing local USB peripherals from redirecting into the desktop.',
+        affectedLayers: ['L4'],
+        checkIds: [l4Usb.id],
+        evidence: pickEvidence([l4Usb]),
+        recommendedAction:
+          'Confirm the desktop was launched with xHCI and usb-redir chardev sockets (`/run/infinigpu-dbus/<vm>-usb{0..3}.sock`), verify `/run/infinigpu-dbus` is shared between VMM and `infinigpu-host`, and inspect guest xHCI driver status.',
         suppressedCascadeIds: []
       })
     }

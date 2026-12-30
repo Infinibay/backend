@@ -1,8 +1,9 @@
 import * as fs from 'fs'
+import * as path from 'path'
 import { execFile } from 'child_process'
 import { promisify } from 'util'
 import { getInfiniGpuSessionManager } from '@services/console/InfiniGpuSessionManager'
-import type { DiagnosticCheckResult, DiagnosticRunOptions, DiagnosticVmContext } from '../types'
+import type { DiagnosticCheckResult, DiagnosticRunOptions, DiagnosticVmContext, EvidenceMap } from '../types'
 
 const execFileAsync = promisify(execFile)
 
@@ -447,6 +448,7 @@ export async function collectL4InfiniGpu (
   }
 
   // 4. L4-PROBE-01 (+ L4-VER-01 on exit code 3): Optional Headless Streaming Probe
+  let headlessProbeData: Record<string, unknown> | null = null
   if (options.includeHeadlessProbe && isRunning && isInfiniGpuVm) {
     const t0 = Date.now()
     const diagBin = findHeadlessDiagBinary()
@@ -484,10 +486,12 @@ export async function collectL4InfiniGpu (
             '--vm', vm.vmId,
             '--ticket', session.ticket,
             '--frames', '8',
-            '--timeout-ms', '4000',
-            '--probe-input'
+            '--timeout-ms', '5000',
+            '--probe-input',
+            '--usb-probe',
+            '--usb-slot', '3'
           ],
-          { timeout: 6000, maxBuffer: 256 * 1024 }
+          { timeout: 8000, maxBuffer: 256 * 1024 }
         )
 
         let parsed: Record<string, unknown> = {}
@@ -495,6 +499,9 @@ export async function collectL4InfiniGpu (
           parsed = JSON.parse(stdout.trim()) as Record<string, unknown>
         } catch {
           parsed = {}
+        }
+        if (Object.keys(parsed).length > 0) {
+          headlessProbeData = parsed
         }
 
         const framesReceived = Number(parsed.frames_received ?? parsed.frames ?? 0) || 0
@@ -553,6 +560,9 @@ export async function collectL4InfiniGpu (
             parsed = {}
           }
         }
+        if (Object.keys(parsed).length > 0) {
+          headlessProbeData = parsed
+        }
 
         if (exitCode === 3) {
           checks.push({
@@ -591,6 +601,114 @@ export async function collectL4InfiniGpu (
         }
       } finally {
         getInfiniGpuSessionManager().revokeSession(session.ticket)
+      }
+    }
+  }
+
+  // 4b. L4-USB-01: USB Redirection Socket & Virtual Device Handshake Probe
+  {
+    const t0 = Date.now()
+    if (!isRunning) {
+      checks.push({
+        id: 'L4-USB-01',
+        layer: 'L4',
+        title: 'USB Redirection Socket & Virtual Device Handshake Probe',
+        status: 'skip',
+        severity: 'info',
+        summary: 'Desktop is stopped; USB redirection socket and mock device probe skipped.',
+        evidence: {
+          vm_running: false,
+          usb_sockets_present: false,
+          usb_socket_count: 0,
+          usb_probe_attempted: false,
+          usb_failure_stage: 'skipped'
+        },
+        durationMs: Date.now() - t0
+      })
+    } else {
+      const dbusDir = process.env.INFINIGPU_DBUS_DIR || '/run/infinigpu-dbus'
+      let usbSocketCount = 0
+      for (let slot = 0; slot < 4; slot++) {
+        const sockPath = path.join(dbusDir, `${vm.vmId}-usb${slot}.sock`)
+        if (fs.existsSync(sockPath)) {
+          usbSocketCount++
+        }
+      }
+      const usbSocketsPresent = usbSocketCount > 0
+
+      const usbProbeAttempted = Boolean(headlessProbeData?.usb_probe_attempted)
+      const usbSlot = Number(headlessProbeData?.usb_slot ?? 3)
+      const usbAttachOk = Boolean(headlessProbeData?.usb_attach_ok)
+      const usbAttachError = String(headlessProbeData?.usb_attach_error ?? (usbSocketsPresent ? 'none' : 'socket_missing'))
+      const usbHelloOk = Boolean(headlessProbeData?.usb_hello_ok)
+      const usbDescriptorOk = Boolean(headlessProbeData?.usb_descriptor_ok)
+      const rawUsbRtt = headlessProbeData?.usb_rtt_ms
+      const usbRttMs = typeof rawUsbRtt === 'number' && Number.isFinite(rawUsbRtt) ? rawUsbRtt : null
+      const usbDetachOk = Boolean(headlessProbeData?.usb_detach_ok)
+      const usbFailureStage = usbProbeAttempted
+        ? String(headlessProbeData?.usb_failure_stage ?? 'skipped')
+        : (usbSocketsPresent ? 'skipped' : 'socket_missing')
+
+      const evidence: EvidenceMap = {
+        usb_sockets_present: usbSocketsPresent,
+        usb_socket_count: usbSocketCount,
+        usb_probe_attempted: usbProbeAttempted,
+        usb_slot: usbSlot,
+        usb_attach_ok: usbAttachOk,
+        usb_attach_error: usbAttachError,
+        usb_hello_ok: usbHelloOk,
+        usb_descriptor_ok: usbDescriptorOk,
+        usb_detach_ok: usbDetachOk,
+        usb_failure_stage: usbFailureStage
+      }
+      if (usbRttMs !== null) {
+        evidence.usb_rtt_ms = usbRttMs
+      }
+
+      if (usbProbeAttempted) {
+        const healthy = usbSocketsPresent && usbAttachOk && usbHelloOk
+        checks.push({
+          id: 'L4-USB-01',
+          layer: 'L4',
+          title: 'USB Redirection Socket & Virtual Device Handshake Probe',
+          status: healthy ? 'pass' : 'warn',
+          severity: healthy ? 'info' : 'warning',
+          summary: healthy
+            ? `USB redirection verified (${usbSocketCount}/4 sockets, slot ${usbSlot} usbredir 0.7 handshake OK, descriptor=${usbDescriptorOk}, detach=${usbDetachOk}${usbRttMs !== null ? `, RTT=${usbRttMs.toFixed(2)} ms` : ''}).`
+            : `USB redirection probe failed (sockets=${usbSocketCount}/4, attach=${usbAttachOk}, hello=${usbHelloOk}, stage=${usbFailureStage}).`,
+          evidence,
+          recommendation: healthy
+            ? undefined
+            : 'Verify the VM xHCI controller and usb-redir chardev sockets (`/run/infinigpu-dbus/<vm>-usb{0..3}.sock`), shared volume mount, and infinigpu-host USB bridge.',
+          durationMs: Date.now() - t0
+        })
+      } else if (!isInfiniGpuVm && !usbSocketsPresent) {
+        checks.push({
+          id: 'L4-USB-01',
+          layer: 'L4',
+          title: 'USB Redirection Socket & Virtual Device Handshake Probe',
+          status: 'skip',
+          severity: 'info',
+          summary: 'Desktop does not use the infinigpu protocol and has no USB redirection sockets configured.',
+          evidence,
+          durationMs: Date.now() - t0
+        })
+      } else {
+        checks.push({
+          id: 'L4-USB-01',
+          layer: 'L4',
+          title: 'USB Redirection Socket & Virtual Device Handshake Probe',
+          status: usbSocketsPresent ? 'pass' : 'warn',
+          severity: usbSocketsPresent ? 'info' : 'warning',
+          summary: usbSocketsPresent
+            ? `USB redirection sockets present (${usbSocketCount}/4); active mock USB handshake not run.`
+            : 'No USB redirection sockets found in /run/infinigpu-dbus for this running desktop.',
+          evidence,
+          recommendation: usbSocketsPresent
+            ? undefined
+            : 'Ensure the VM is configured with xHCI and usb-redir chardev sockets (`/run/infinigpu-dbus/<vm>-usb{0..3}.sock`).',
+          durationMs: Date.now() - t0
+        })
       }
     }
   }

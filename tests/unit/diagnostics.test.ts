@@ -1457,4 +1457,165 @@ describe('Phase 2 & Phase 3 Diagnostics (Netns Orphan, Client Snapshot, Offline 
       svc.dispose()
     }
   })
+
+  test('L5-AGT-01 normalizes Windows Get-Service PascalCase integer statuses (4=running) and Linux systemctl JSON', async () => {
+    const winWatcher: any = {
+      isVmConnected: () => true,
+      getConnectionDetails: () => ({ errorCount: 0, lastMessageTime: new Date() }),
+      getKeepAliveMetrics: () => ({ averageRtt: 3 }),
+      getVmClockOffset: () => 0,
+      getWindowGeometry: () => ({
+        snapshot: { reliable: true, source: 'win32', screenWidth: 1920, screenHeight: 1080, rects: [], icons: {} },
+        receivedAt: Date.now()
+      }),
+      sendSafeCommand: jest.fn().mockResolvedValue({
+        success: true,
+        data: [
+          { Name: 'Infiniservice', DisplayName: 'Infiniservice', Status: 4, StartType: 2 },
+          { Name: 'VirtioSocketWSP', DisplayName: 'VirtioSocketWSP', Status: 4, StartType: 2 },
+          { Name: 'HeliosGuestAgent', DisplayName: 'HeliosGuestAgent', Status: 4, StartType: 2 }
+        ]
+      })
+    }
+    const winChecks = await collectL5Guest(SAMPLE_VM, { includeGuestProbe: true }, winWatcher)
+    const agtWin = winChecks.find(c => c.id === 'L5-AGT-01')
+    expect(agtWin?.status).toBe('pass')
+    expect(agtWin?.evidence.infiniservice_state).toBe('running')
+    expect(agtWin?.evidence.wsp_service_state).toBe('running')
+    expect(agtWin?.evidence.helios_agent_state).toBe('running')
+    expect(agtWin?.evidence.allowlisted_services_matched).toBe(3)
+
+    const linuxWatcher: any = {
+      isVmConnected: () => true,
+      getConnectionDetails: () => ({ errorCount: 0, lastMessageTime: new Date() }),
+      getKeepAliveMetrics: () => ({ averageRtt: 2 }),
+      getVmClockOffset: () => 0,
+      getWindowGeometry: () => null,
+      sendSafeCommand: jest.fn().mockResolvedValue({
+        success: true,
+        data: [
+          { unit: 'infiniservice.service', active: 'active', sub: 'running' },
+          { unit: 'helios-guest-agent.service', active: 'active', sub: 'running' }
+        ]
+      })
+    }
+    const linuxChecks = await collectL5Guest(
+      { ...SAMPLE_VM, os: 'fedora' },
+      { includeGuestProbe: true },
+      linuxWatcher
+    )
+    const agtLinux = linuxChecks.find(c => c.id === 'L5-AGT-01')
+    expect(agtLinux?.status).toBe('pass')
+    expect(agtLinux?.evidence.infiniservice_state).toBe('running')
+    expect(agtLinux?.evidence.helios_agent_state).toBe('running')
+  })
+
+  test('L4-USB-01 passes on healthy mock USB 2.0 handshake and invokes --usb-probe --usb-slot 3; warns + correlates RC-09 on socket_missing', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'infinibay-l4-usb-'))
+    const origDiagBin = process.env.INFINIGPU_DIAG_BIN
+    const origDbusDir = process.env.INFINIGPU_DBUS_DIR
+    const origHostUrl = process.env.INFINIGPU_HOST_HTTP_URL
+    const origFetch = global.fetch
+
+    try {
+      // Mock infinigpu-host HTTP endpoints as healthy so RC-03 does not trigger
+      global.fetch = jest.fn().mockResolvedValue({
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({ status: 'ok', gpus: 1, nvenc_available: true, proto_ver: 1, version: '0.1.0-dm' })
+      }) as unknown as typeof fetch
+      process.env.INFINIGPU_HOST_HTTP_URL = 'http://127.0.0.1:19444'
+
+      // Case 1: Healthy USB sockets (0..3) + mock diag binary verifying --usb-probe --usb-slot 3
+      const healthyDbusDir = path.join(tmpDir, 'dbus-ok')
+      fs.mkdirSync(healthyDbusDir, { recursive: true })
+      for (let slot = 0; slot < 4; slot++) {
+        fs.writeFileSync(path.join(healthyDbusDir, `${SAMPLE_VM.vmId}-usb${slot}.sock`), '')
+      }
+      const okDiagScript = path.join(tmpDir, 'mock-diag-ok.sh')
+      fs.writeFileSync(
+        okDiagScript,
+        `#!/bin/sh
+if ! echo "$*" | grep -q -- "--usb-probe"; then echo '{"error":"missing_usb_probe_flag"}'; exit 2; fi
+if ! echo "$*" | grep -q -- "--usb-slot 3"; then echo '{"error":"missing_usb_slot_3"}'; exit 2; fi
+echo '{"status":"ok","exit_code":0,"protocol_version_client":1,"protocol_version_server":1,"auth_ok":true,"codec":"H264","width":1280,"height":720,"frames_received":8,"idr_frames":1,"has_sps_pps":true,"ping_rtt_ms":0.4,"avg_encode_us":500,"measured_fps":60,"input_probe_sent":true,"usb_probe_attempted":true,"usb_slot":3,"usb_attach_ok":true,"usb_attach_error":"none","usb_hello_ok":true,"usb_descriptor_ok":true,"usb_rtt_ms":1.25,"usb_detach_ok":true,"usb_failure_stage":"ok"}'
+`,
+        { mode: 0o755 }
+      )
+      process.env.INFINIGPU_DIAG_BIN = okDiagScript
+      process.env.INFINIGPU_DBUS_DIR = healthyDbusDir
+
+      const okChecks = await collectL4InfiniGpu(SAMPLE_VM, {
+        includeHeadlessProbe: true,
+        includeActiveProbes: false
+      })
+      const usbOk = okChecks.find(c => c.id === 'L4-USB-01')
+      expect(usbOk).toBeDefined()
+      expect(usbOk?.status).toBe('pass')
+      expect(usbOk?.evidence.usb_sockets_present).toBe(true)
+      expect(usbOk?.evidence.usb_socket_count).toBe(4)
+      expect(usbOk?.evidence.usb_probe_attempted).toBe(true)
+      expect(usbOk?.evidence.usb_slot).toBe(3)
+      expect(usbOk?.evidence.usb_attach_ok).toBe(true)
+      expect(usbOk?.evidence.usb_hello_ok).toBe(true)
+      expect(usbOk?.evidence.usb_descriptor_ok).toBe(true)
+      expect(usbOk?.evidence.usb_rtt_ms).toBe(1.25)
+      expect(usbOk?.evidence.usb_detach_ok).toBe(true)
+      expect(usbOk?.evidence.usb_failure_stage).toBe('ok')
+
+      const okCorr = new DiagnosticCorrelator().correlate(okChecks)
+      expect(okCorr.rootCauses.find(r => r.id === 'RC-09')).toBeUndefined()
+
+      // Case 2: Missing sockets + mock diag returning socket_missing -> L4-USB-01 warns and correlates to RC-09
+      const emptyDbusDir = path.join(tmpDir, 'dbus-empty')
+      fs.mkdirSync(emptyDbusDir, { recursive: true })
+      const missDiagScript = path.join(tmpDir, 'mock-diag-miss.sh')
+      fs.writeFileSync(
+        missDiagScript,
+        `#!/bin/sh
+echo '{"status":"ok","exit_code":0,"protocol_version_client":1,"protocol_version_server":1,"auth_ok":true,"codec":"H264","width":1280,"height":720,"frames_received":8,"idr_frames":1,"has_sps_pps":true,"ping_rtt_ms":0.5,"avg_encode_us":500,"measured_fps":60,"input_probe_sent":true,"usb_probe_attempted":true,"usb_slot":3,"usb_attach_ok":false,"usb_attach_error":"socket_missing","usb_hello_ok":false,"usb_descriptor_ok":false,"usb_rtt_ms":null,"usb_detach_ok":false,"usb_failure_stage":"socket_missing"}'
+`,
+        { mode: 0o755 }
+      )
+      process.env.INFINIGPU_DIAG_BIN = missDiagScript
+      process.env.INFINIGPU_DBUS_DIR = emptyDbusDir
+
+      const missChecks = await collectL4InfiniGpu(SAMPLE_VM, {
+        includeHeadlessProbe: true,
+        includeActiveProbes: false
+      })
+      const probeOk = missChecks.find(c => c.id === 'L4-PROBE-01')
+      expect(probeOk?.status).toBe('pass') // Video probe remains unaffected by USB failure
+
+      const usbMiss = missChecks.find(c => c.id === 'L4-USB-01')
+      expect(usbMiss).toBeDefined()
+      expect(usbMiss?.status).toBe('warn')
+      expect(usbMiss?.evidence.usb_sockets_present).toBe(false)
+      expect(usbMiss?.evidence.usb_socket_count).toBe(0)
+      expect(usbMiss?.evidence.usb_attach_ok).toBe(false)
+      expect(usbMiss?.evidence.usb_attach_error).toBe('socket_missing')
+      expect(usbMiss?.evidence.usb_failure_stage).toBe('socket_missing')
+
+      const missCorr = new DiagnosticCorrelator().correlate(missChecks)
+      const rc09 = missCorr.rootCauses.find(r => r.id === 'RC-09')
+      expect(rc09).toBeDefined()
+      expect(rc09?.severity).toBe('warning')
+      expect(rc09?.checkIds).toEqual(['L4-USB-01'])
+      expect(rc09?.recommendedAction).toContain('xHCI')
+
+      // Case 3: Stopped VM skips L4-USB-01 cleanly
+      const stoppedChecks = await collectL4InfiniGpu({ ...SAMPLE_VM, status: 'stopped' }, { includeActiveProbes: false })
+      const usbSkip = stoppedChecks.find(c => c.id === 'L4-USB-01')
+      expect(usbSkip?.status).toBe('skip')
+    } finally {
+      global.fetch = origFetch
+      if (origDiagBin === undefined) delete process.env.INFINIGPU_DIAG_BIN
+      else process.env.INFINIGPU_DIAG_BIN = origDiagBin
+      if (origDbusDir === undefined) delete process.env.INFINIGPU_DBUS_DIR
+      else process.env.INFINIGPU_DBUS_DIR = origDbusDir
+      if (origHostUrl === undefined) delete process.env.INFINIGPU_HOST_HTTP_URL
+      else process.env.INFINIGPU_HOST_HTTP_URL = origHostUrl
+      fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
 })

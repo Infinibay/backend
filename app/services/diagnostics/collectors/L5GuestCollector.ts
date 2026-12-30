@@ -14,12 +14,13 @@ const ALLOWLISTED_GUEST_SERVICES = new Set([
 
 export async function collectL5Guest (
   vm: DiagnosticVmContext,
-  options: DiagnosticRunOptions = {}
+  options: DiagnosticRunOptions = {},
+  watcherOverride?: ReturnType<typeof getVirtioSocketWatcherServiceOrNull>
 ): Promise<DiagnosticCheckResult[]> {
   const checks: DiagnosticCheckResult[] = []
   const isRunning = vm.status.toLowerCase() === 'running'
   const isWindows = /win/i.test(vm.os)
-  const watcher = getVirtioSocketWatcherServiceOrNull()
+  const watcher = watcherOverride !== undefined ? watcherOverride : getVirtioSocketWatcherServiceOrNull()
 
   // 1. L5-HB-01: HyperBus / VirtioSocketWatcher connection & keepalive health
   const isConnected = watcher ? watcher.isVmConnected(vm.vmId) : false
@@ -153,12 +154,32 @@ export async function collectL5Guest (
     } else {
       try {
         const resp = await watcher.sendSafeCommand(vm.vmId, { action: 'ServiceList' }, 4000)
-        const rawServices = Array.isArray(resp.data) ? (resp.data as ServiceInfo[]) : []
+        const rawServices = Array.isArray(resp.data) ? (resp.data as Array<Record<string, unknown>>) : []
+        const normalizeServiceStatus = (raw: unknown): string => {
+          // Windows PowerShell `Get-Service | ConvertTo-Json` serializes ServiceControllerStatus
+          // as integer enum (1=Stopped, 2=StartPending, 3=StopPending, 4=Running, 5=ContinuePending,
+          // 6=PausePending, 7=Paused).
+          if (typeof raw === 'number') {
+            const winMap: Record<number, string> = {
+              1: 'stopped',
+              2: 'start_pending',
+              3: 'stop_pending',
+              4: 'running',
+              5: 'continue_pending',
+              6: 'pause_pending',
+              7: 'paused'
+            }
+            return winMap[raw] ?? `code_${raw}`
+          }
+          return String(raw ?? 'unknown').trim().toLowerCase()
+        }
         const found: Record<string, string> = {}
         for (const svc of rawServices) {
-          const nameLower = String(svc?.name ?? '').trim().toLowerCase()
+          const rawName = String(svc?.name ?? svc?.Name ?? svc?.unit ?? '').trim().toLowerCase()
+          const nameLower = rawName.endsWith('.service') ? rawName.slice(0, -'.service'.length) : rawName
           if (ALLOWLISTED_GUEST_SERVICES.has(nameLower)) {
-            found[nameLower] = String(svc.status ?? 'unknown').toLowerCase()
+            const rawStatus = svc?.status ?? svc?.Status ?? svc?.sub ?? svc?.active ?? 'unknown'
+            found[nameLower] = normalizeServiceStatus(rawStatus)
           }
         }
 
