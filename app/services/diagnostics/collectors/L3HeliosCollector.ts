@@ -266,20 +266,26 @@ function readShmHeaderWindow (shmPath: string): Buffer | null {
 async function fetchHeliosJson (
   baseUrl: string,
   route: string,
-  timeoutMs = 2000
+  timeoutMs = 2000,
+  method: 'GET' | 'POST' = 'GET',
+  body?: Record<string, unknown>
 ): Promise<{ ok: boolean; status: number; data?: unknown; error?: string }> {
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), timeoutMs)
   const headers: Record<string, string> = {}
-  const secret = process.env.HELIOS_CONTROL_SECRET?.trim()
+  const secret = (process.env.HELIOS_CONTROL_SECRET || process.env.HELIOS_AUTH_SECRET || process.env.HELIOS_SECRET || '').trim()
   if (secret) {
     headers['X-Helios-Secret'] = secret
+  }
+  if (body) {
+    headers['Content-Type'] = 'application/json'
   }
 
   try {
     const res = await fetch(`${baseUrl}${route}`, {
-      method: 'GET',
+      method,
       headers,
+      body: body ? JSON.stringify(body) : undefined,
       signal: controller.signal
     })
     const text = await res.text()
@@ -312,6 +318,7 @@ export async function collectL3Helios (
   const isRunning = vm.status.toLowerCase() === 'running'
 
   // 1. L3-HOST-01: helios-host HTTP control plane (/v1/health, /v1/gpus, /v1/vms)
+  let heliosReachable = false
   {
     const t0 = Date.now()
     const [health, gpus, vms] = await Promise.all([
@@ -345,6 +352,7 @@ export async function collectL3Helios (
         durationMs: Date.now() - t0
       })
     } else {
+      heliosReachable = true
       const missingRegistration = expectsGpu && isRunning && !vmRegistered
       checks.push({
         id: 'L3-HOST-01',
@@ -367,6 +375,235 @@ export async function collectL3Helios (
           : undefined,
         durationMs: Date.now() - t0
       })
+    }
+  }
+
+  // 1b. L3-CAPS-01: helios-host /v1/diag/gpu-caps (graceful fallback on 404)
+  {
+    const t0 = Date.now()
+    if (!heliosReachable) {
+      checks.push({
+        id: 'L3-CAPS-01',
+        layer: 'L3',
+        title: 'Helios Host Vulkan GPU Capabilities (/v1/diag/gpu-caps)',
+        status: 'skip',
+        severity: 'info',
+        summary: 'helios-host inalcanzable; /v1/diag/gpu-caps omitido.',
+        evidence: { helios_reachable: false },
+        durationMs: Date.now() - t0
+      })
+    } else {
+      const capsRes = await fetchHeliosJson(baseUrl, '/v1/diag/gpu-caps', 2000)
+      if (capsRes.status === 404 || capsRes.status === 405) {
+        checks.push({
+          id: 'L3-CAPS-01',
+          layer: 'L3',
+          title: 'Helios Host Vulkan GPU Capabilities (/v1/diag/gpu-caps)',
+          status: 'skip',
+          severity: 'info',
+          summary: 'helios-host no expone /v1/diag/gpu-caps (versión anterior del daemon).',
+          evidence: { endpoint_supported: false, http_status: capsRes.status },
+          durationMs: Date.now() - t0
+        })
+      } else if (!capsRes.ok || !capsRes.data || typeof capsRes.data !== 'object') {
+        checks.push({
+          id: 'L3-CAPS-01',
+          layer: 'L3',
+          title: 'Helios Host Vulkan GPU Capabilities (/v1/diag/gpu-caps)',
+          status: 'warn',
+          severity: 'warning',
+          summary: `Error consultando /v1/diag/gpu-caps (${capsRes.error ?? `HTTP ${capsRes.status}`}).`,
+          evidence: { endpoint_supported: true, http_status: capsRes.status },
+          durationMs: Date.now() - t0
+        })
+      } else {
+        const caps = capsRes.data as Record<string, unknown>
+        const gpusArr = Array.isArray(caps.gpus) ? (caps.gpus as Array<Record<string, unknown>>) : []
+        const firstGpu = gpusArr[0] ?? {}
+        const ver = typeof caps.version === 'string' ? caps.version : 'unknown'
+        const protoVer = typeof caps.proto_ver === 'number' ? caps.proto_ver : 0
+        const vendor = String(caps.vendor ?? firstGpu.vendor ?? 'unknown')
+        const apiVer = String(caps.vulkan_api_version ?? firstGpu.api_version_str ?? 'unknown')
+        const gpuCount = Number(caps.gpu_count ?? gpusArr.length ?? 0) || 0
+        if (options.sharedState) {
+          options.sharedState.heliosVersion = ver !== 'unknown' ? ver : null
+          options.sharedState.heliosProtoVer = protoVer > 0 ? protoVer : null
+        }
+        const vulkanOk = caps.vulkan_available !== false && (gpuCount > 0 || caps.status === 'ok')
+        checks.push({
+          id: 'L3-CAPS-01',
+          layer: 'L3',
+          title: 'Helios Host Vulkan GPU Capabilities (/v1/diag/gpu-caps)',
+          status: vulkanOk ? 'pass' : 'fail',
+          severity: vulkanOk ? 'info' : 'critical',
+          summary: vulkanOk
+            ? `Capacidades Vulkan Helios OK (gpus=${gpuCount}, vendor=${vendor}, api=${apiVer}, proto_ver=${protoVer}).`
+            : 'helios-host reporta Vulkan no disponible en el host.',
+          evidence: {
+            endpoint_supported: true,
+            vulkan_available: vulkanOk,
+            gpu_count: gpuCount,
+            gpu_vendor: vendor,
+            vulkan_api_version: apiVer,
+            driver_version: String(caps.driver_version ?? 'unknown'),
+            host_version: ver,
+            proto_ver: protoVer,
+            seccomp_mode: Number(caps.seccomp_mode ?? -1),
+            af_vsock_ok: Boolean(caps.af_vsock_ok ?? true),
+            external_memory_fd: Boolean(caps.external_memory_fd ?? firstGpu.ext_mem_host ?? true),
+            timeline_semaphore: Boolean(caps.timeline_semaphore ?? true)
+          },
+          durationMs: Date.now() - t0
+        })
+      }
+    }
+  }
+
+  // 1c. L3-TRACE-01: helios-host /v1/vms/:id/debug-trace (when Debug Mode is active)
+  {
+    const t0 = Date.now()
+    if (!options.debugModeActive || !heliosReachable) {
+      checks.push({
+        id: 'L3-TRACE-01',
+        layer: 'L3',
+        title: 'Helios Host Debug Trace (/v1/vms/:id/debug-trace)',
+        status: 'skip',
+        severity: 'info',
+        summary: !options.debugModeActive
+          ? 'Debug Mode inactivo; traza de helios-host omitida.'
+          : 'helios-host inalcanzable; traza omitida.',
+        evidence: { debug_mode_active: Boolean(options.debugModeActive), helios_reachable: heliosReachable },
+        durationMs: Date.now() - t0
+      })
+    } else {
+      const traceRes = await fetchHeliosJson(baseUrl, `/v1/vms/${encodeURIComponent(vm.vmId)}/debug-trace`, 2000)
+      if (traceRes.status === 404 || traceRes.status === 405) {
+        checks.push({
+          id: 'L3-TRACE-01',
+          layer: 'L3',
+          title: 'Helios Host Debug Trace (/v1/vms/:id/debug-trace)',
+          status: 'skip',
+          severity: 'info',
+          summary: 'Endpoint /v1/vms/:id/debug-trace no soportado en esta versión de helios-host.',
+          evidence: { endpoint_supported: false, http_status: traceRes.status },
+          durationMs: Date.now() - t0
+        })
+      } else if (!traceRes.ok || !traceRes.data || typeof traceRes.data !== 'object') {
+        checks.push({
+          id: 'L3-TRACE-01',
+          layer: 'L3',
+          title: 'Helios Host Debug Trace (/v1/vms/:id/debug-trace)',
+          status: 'warn',
+          severity: 'warning',
+          summary: `No se pudo leer debug-trace de helios-host (${traceRes.error ?? `HTTP ${traceRes.status}`}).`,
+          evidence: { http_status: traceRes.status },
+          durationMs: Date.now() - t0
+        })
+      } else {
+        const data = traceRes.data as Record<string, unknown>
+        const events = Array.isArray(data.events) ? data.events : (Array.isArray(data.entries) ? data.entries : [])
+        const errCount = Number(data.error_count ?? data.vk_errors ?? 0) || 0
+        checks.push({
+          id: 'L3-TRACE-01',
+          layer: 'L3',
+          title: 'Helios Host Debug Trace (/v1/vms/:id/debug-trace)',
+          status: errCount > 0 ? 'warn' : 'pass',
+          severity: errCount > 0 ? 'warning' : 'info',
+          summary: `Traza Helios recolectada (${events.length} entradas, errores=${errCount}).`,
+          evidence: {
+            trace_enabled: Boolean(data.enabled ?? true),
+            trace_entries_count: events.length,
+            error_count: errCount,
+            ttl_remaining_sec: Number(data.ttl_remaining_sec ?? 0) || 0
+          },
+          durationMs: Date.now() - t0
+        })
+      }
+    }
+  }
+
+  // 1d. L3-E2E-01: Isolated __diag_ephemeral__ Vulkan/CAS/VRAM delta=0 active probe
+  {
+    const t0 = Date.now()
+    if (options.includeActiveProbes === false) {
+      checks.push({
+        id: 'L3-E2E-01',
+        layer: 'L3',
+        title: 'Helios Ephemeral Active Probe (Vulkan / CAS / VRAM Delta=0)',
+        status: 'skip',
+        severity: 'info',
+        summary: 'Sondas activas deshabilitadas por el operador (`includeActiveProbes=false`).',
+        evidence: { active_probes_enabled: false },
+        durationMs: Date.now() - t0
+      })
+    } else if (!heliosReachable) {
+      checks.push({
+        id: 'L3-E2E-01',
+        layer: 'L3',
+        title: 'Helios Ephemeral Active Probe (Vulkan / CAS / VRAM Delta=0)',
+        status: 'skip',
+        severity: 'info',
+        summary: 'helios-host inalcanzable; sonda activa omitida.',
+        evidence: { helios_reachable: false },
+        durationMs: Date.now() - t0
+      })
+    } else {
+      const probeRes = await fetchHeliosJson(
+        baseUrl,
+        '/v1/diag/active-probe',
+        3000,
+        'POST',
+        { vm_id: '__diag_ephemeral__' }
+      )
+      if (probeRes.status === 404 || probeRes.status === 405) {
+        checks.push({
+          id: 'L3-E2E-01',
+          layer: 'L3',
+          title: 'Helios Ephemeral Active Probe (Vulkan / CAS / VRAM Delta=0)',
+          status: 'skip',
+          severity: 'info',
+          summary: 'Endpoint /v1/diag/active-probe no soportado en esta versión de helios-host.',
+          evidence: { endpoint_supported: false, http_status: probeRes.status },
+          durationMs: Date.now() - t0
+        })
+      } else if (!probeRes.ok || !probeRes.data || typeof probeRes.data !== 'object') {
+        checks.push({
+          id: 'L3-E2E-01',
+          layer: 'L3',
+          title: 'Helios Ephemeral Active Probe (Vulkan / CAS / VRAM Delta=0)',
+          status: 'fail',
+          severity: 'critical',
+          summary: `Sonda activa Helios falló (${probeRes.error ?? `HTTP ${probeRes.status}`}).`,
+          evidence: { endpoint_supported: true, http_status: probeRes.status, probe_ok: false },
+          durationMs: Date.now() - t0
+        })
+      } else {
+        const p = probeRes.data as Record<string, unknown>
+        const probeOk = p.ok !== false && p.vulkan_ok !== false
+        const casOk = p.cas_ok !== false
+        const vramDelta = Number(p.vram_delta_bytes ?? 0) || 0
+        const status = !probeOk || !casOk ? 'fail' : (vramDelta !== 0 ? 'warn' : 'pass')
+
+        checks.push({
+          id: 'L3-E2E-01',
+          layer: 'L3',
+          title: 'Helios Ephemeral Active Probe (Vulkan / CAS / VRAM Delta=0)',
+          status,
+          severity: status === 'fail' ? 'critical' : status === 'warn' ? 'warning' : 'info',
+          summary: status === 'pass'
+            ? `Sonda activa __diag_ephemeral__ OK (Vulkan+CAS verificados, vram_delta_bytes=${vramDelta}).`
+            : `Anomalía en sonda activa Helios (ok=${probeOk}, cas_ok=${casOk}, vram_delta_bytes=${vramDelta}).`,
+          evidence: {
+            endpoint_supported: true,
+            probe_ok: probeOk,
+            vulkan_ok: p.vulkan_ok !== false,
+            cas_ok: casOk,
+            vram_delta_bytes: vramDelta,
+            probe_duration_ms: Number(p.duration_ms ?? (Date.now() - t0)) || 0
+          },
+          durationMs: Date.now() - t0
+        })
+      }
     }
   }
 

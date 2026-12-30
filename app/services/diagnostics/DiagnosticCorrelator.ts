@@ -63,23 +63,35 @@ export class DiagnosticCorrelator {
     const l3Vram = getById(checks, 'L3-VRAM-01')
     const l4Health = getById(checks, 'L4-HOST-01')
     const l4Enc = getById(checks, 'L4-ENC-01')
+    const l4EncProbe = getById(checks, 'L4-ENC-02')
     const l4Ver = getById(checks, 'L4-VER-01')
     const l4Probe = getById(checks, 'L4-PROBE-01')
+    const l4Cli = getById(checks, 'L4-CLI-01')
     const l5Hyperbus = getById(checks, 'L5-HB-01')
     const l5Agent = getById(checks, 'L5-AGT-01')
     const l5Geom = getById(checks, 'L5-GEOM-01')
+    const l5Offline = getById(checks, 'L5-OFFLINE-01')
     const l6Preview = getById(checks, 'L6-PRV-01')
+    const l6Ops = getById(checks, 'L6-OPS-01')
 
     // ------------------------------------------------------------------------
     // RC-01: Win11 HyperBus / virtio-vsock stuck before 0x0F (e.g. 0x0B)
+    // Also correlates Tier 3 offline guest findings (viosock_pnp_err / VirtioSocketWSP).
     // Suppresses L5 agent offline & L6 privacy/telemetry pending cascade.
     // ------------------------------------------------------------------------
     const vsockStatusHex = String(l2Vsock?.evidence.vsock_status_hex ?? '').toUpperCase()
+    const offlineVsockBroken =
+      l5Offline?.status === 'fail' &&
+      ((typeof l5Offline.evidence.viosock_pnp_err === 'number' && l5Offline.evidence.viosock_pnp_err > 0) ||
+        (typeof l5Offline.evidence.wsp_service_state === 'string' &&
+          l5Offline.evidence.wsp_service_state !== '' &&
+          !/run|active|start/i.test(l5Offline.evidence.wsp_service_state)))
     const vsockStuck =
-      l2Vsock?.status === 'fail' &&
-      (l2Vsock.evidence.vsock_driver_ok === false || (vsockStatusHex !== '' && vsockStatusHex !== '0X0F'))
+      (l2Vsock?.status === 'fail' &&
+        (l2Vsock.evidence.vsock_driver_ok === false || (vsockStatusHex !== '' && vsockStatusHex !== '0X0F'))) ||
+      offlineVsockBroken
 
-    if (vsockStuck && l2Vsock) {
+    if (vsockStuck && (l2Vsock || l5Offline)) {
       const cascades: string[] = []
       for (const candidate of [l5Hyperbus, l5Agent, l5Geom, l6Preview]) {
         if (candidate && (candidate.status === 'fail' || candidate.status === 'warn')) {
@@ -87,7 +99,7 @@ export class DiagnosticCorrelator {
           suppressedIds.add(candidate.id)
         }
       }
-      const related = [l2Vsock, l5Hyperbus, l5Agent, l6Preview].filter(
+      const related = [l2Vsock, l5Offline, l5Hyperbus, l5Agent, l6Preview].filter(
         (c): c is DiagnosticCheckResult => Boolean(c && (c.status === 'fail' || c.status === 'warn'))
       )
       for (const c of related) coveredIds.add(c.id)
@@ -95,12 +107,12 @@ export class DiagnosticCorrelator {
       rootCauses.push({
         id: 'RC-01',
         severity: 'critical',
-        title: `virtio-vsock atascado antes de 0x0F (${vsockStatusHex || 'sin DRIVER_OK'}) — HyperBus caído`,
+        title: `virtio-vsock atascado antes de 0x0F (${vsockStatusHex || 'viosock/WSP fallido'}) — HyperBus caído`,
         summary:
-          'El dispositivo PCI virtio-vsock del guest no alcanzó DRIVER_OK (0x0F), impidiendo que Infiniservice establezca la sesión HyperBus y dejando sin telemetría de ventanas a las tarjetas de privacidad.',
+          'El dispositivo PCI virtio-vsock del guest (o VirtioSocketWSP en Windows) no alcanzó DRIVER_OK (0x0F), impidiendo que Infiniservice establezca la sesión HyperBus y dejando sin telemetría de ventanas a las tarjetas de privacidad.',
         affectedLayers: uniqueLayers(related, ['L2', 'L5', 'L6']),
         checkIds: related.map(c => c.id),
-        evidence: pickEvidence([l2Vsock, l5Hyperbus, l5Agent]),
+        evidence: pickEvidence([l2Vsock, l5Offline, l5Hyperbus, l5Agent]),
         recommendedAction:
           'En Windows 11, verificar el servicio VirtioSocketWSP, configurar dependencia `sc config Infiniservice depend= VirtioSocketWSP`, revisar MSI-X shared vector 0 (MessageNumberLimit=1) y confirmar que viosock.sys complete la transición 0x0B -> 0x0F.',
         suppressedCascadeIds: cascades
@@ -192,10 +204,12 @@ export class DiagnosticCorrelator {
     const versionMismatch =
       l4Ver?.status === 'fail' ||
       l4Ver?.evidence.version_mismatch === true ||
-      l4Probe?.evidence.exit_code === 3
+      l4Probe?.evidence.exit_code === 3 ||
+      l4Cli?.evidence.protocol_mismatch === true ||
+      l6Ops?.evidence.proto_ver_mismatch === true
 
     if (versionMismatch) {
-      const related = [l4Ver, l4Probe].filter(
+      const related = [l4Ver, l4Probe, l4Cli, l6Ops].filter(
         (c): c is DiagnosticCheckResult => Boolean(c && (c.status === 'fail' || c.status === 'warn'))
       )
       for (const c of related) coveredIds.add(c.id)
@@ -205,10 +219,10 @@ export class DiagnosticCorrelator {
         severity: 'critical',
         title: 'Incompatibilidad de versión/protocolo entre infinigpu-client e infinigpu-host',
         summary:
-          'La sonda headless detectó un rechazo por versión de protocolo (código de salida 3 o cabecera incompatible) entre el cliente nativo y el daemon infinigpu-host.',
+          'Se detectó un desajuste de versión de protocolo (código de salida 3, snapshot de cliente o paridad entre daemons) entre el cliente nativo y el daemon infinigpu-host.',
         affectedLayers: uniqueLayers(related, ['L4']),
         checkIds: related.map(c => c.id),
-        evidence: pickEvidence([l4Ver, l4Probe]),
+        evidence: pickEvidence([l4Ver, l4Probe, l4Cli, l6Ops]),
         recommendedAction:
           'Alinear las versiones de `infinigpu-host` e `infinigpu-client` recompilando y desplegando ambos desde el mismo commit (`./dev.sh build`).',
         suppressedCascadeIds: []
@@ -218,17 +232,24 @@ export class DiagnosticCorrelator {
     // ------------------------------------------------------------------------
     // RC-05: Hardware Encoder degraded (NVENC/VA-API disabled or software fallback)
     // ------------------------------------------------------------------------
-    if (l4Enc && (l4Enc.status === 'fail' || l4Enc.status === 'warn')) {
-      coveredIds.add(l4Enc.id)
+    const encDegraded =
+      (l4Enc && (l4Enc.status === 'fail' || l4Enc.status === 'warn')) ||
+      (l4EncProbe && (l4EncProbe.status === 'fail' || l4EncProbe.status === 'warn'))
+
+    if (encDegraded) {
+      const related = [l4Enc, l4EncProbe].filter(
+        (c): c is DiagnosticCheckResult => Boolean(c && (c.status === 'fail' || c.status === 'warn'))
+      )
+      for (const c of related) coveredIds.add(c.id)
       rootCauses.push({
         id: 'RC-05',
-        severity: l4Enc.status === 'fail' ? 'critical' : 'warning',
+        severity: related.some(c => c.status === 'fail') ? 'critical' : 'warning',
         title: 'Codificador de video por hardware degradado (NVENC/VA-API en fallback por software)',
         summary:
-          'infinigpu-host no dispone de codificación por hardware activa (NVENC/VA-API) o está recurriendo a software/staging, incrementando latencia y uso de CPU.',
+          'infinigpu-host no dispone de codificación por hardware activa (NVENC/VA-API) o falló la sonda activa del pipeline de video, incrementando latencia y uso de CPU.',
         affectedLayers: ['L4'],
-        checkIds: [l4Enc.id],
-        evidence: pickEvidence([l4Enc]),
+        checkIds: related.map(c => c.id),
+        evidence: pickEvidence(related),
         recommendedAction:
           'Verificar librerías NVIDIA staged (`./infinigpu/scripts/stage-nvidia-egl.sh`), permisos de `/dev/dri/renderD*` y drivers VA-API (`mesa-va-drivers` / `intel-media-va-driver-non-free`).',
         suppressedCascadeIds: []

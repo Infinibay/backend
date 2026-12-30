@@ -6,7 +6,9 @@ import { PermissionService, toScopeInstance } from '@main/permissions'
 import {
   DiagnosticBundleService,
   DiagnosticCanaryBlockedError,
+  DiagnosticPayloadTooLargeError,
   DiagnosticRateLimitError,
+  DiagnosticValidationError,
   getDiagnosticBundleService
 } from '@services/diagnostics/DiagnosticBundleService'
 import type { DiagnosticVmContext } from '@services/diagnostics/types'
@@ -152,11 +154,13 @@ export function createDiagnosticsRouter (serviceProvider: () => DiagnosticBundle
       const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
         includeHeadlessProbe?: unknown
         includeGuestProbe?: unknown
+        includeActiveProbes?: unknown
       }
 
       const result = await serviceProvider().runDiagnostics(auth.vm, auth.userId, {
         includeHeadlessProbe: Boolean(body.includeHeadlessProbe),
-        includeGuestProbe: body.includeGuestProbe !== false
+        includeGuestProbe: body.includeGuestProbe !== false,
+        includeActiveProbes: body.includeActiveProbes !== false
       })
 
       res.setHeader('Cache-Control', 'no-store')
@@ -343,6 +347,91 @@ export function createDiagnosticsRouter (serviceProvider: () => DiagnosticBundle
     } catch (error) {
       debug.error(`Failed to update debug mode for VM ${vmId}:`, error)
       res.status(500).json({ error: 'Failed to update VM debug mode' })
+    }
+  })
+
+  /**
+   * POST /api/diagnostics/vms/:id/client-snapshot
+   * Accepts allowlisted Zero-PII client telemetry JSON (10-min RAM TTL) for L4-CLI-01 merge.
+   */
+  router.post('/vms/:id/client-snapshot', async (req: Request, res: Response): Promise<void> => {
+    const vmId = extractParam(req.params.id)
+    if (!vmId) {
+      res.status(400).json({ error: 'Machine ID is required' })
+      return
+    }
+
+    try {
+      const auth = await loadAuthorizedVm(req, res, vmId)
+      if (!auth) return
+
+      const result = serviceProvider().storeClientSnapshot(auth.vm, req.body)
+      res.setHeader('Cache-Control', 'no-store')
+      res.setHeader('X-Content-Type-Options', 'nosniff')
+      res.status(200).json(result)
+    } catch (error) {
+      if (error instanceof DiagnosticValidationError) {
+        res.status(400).json({ error: error.message, code: 'DIAGNOSTIC_INVALID_CLIENT_SNAPSHOT' })
+        return
+      }
+      if (error instanceof DiagnosticCanaryBlockedError) {
+        res.setHeader('Cache-Control', 'no-store')
+        res.status(422).json({
+          error: 'Client snapshot blocked by fail-closed Zero-PII Canary Gate',
+          code: 'DIAGNOSTIC_SANITIZATION_GATE_BLOCKED',
+          canaryGate: error.canaryGate
+        })
+        return
+      }
+      debug.error(`Failed to store client snapshot for VM ${vmId}:`, error)
+      res.status(500).json({ error: 'Failed to store client telemetry snapshot' })
+    }
+  })
+
+  /**
+   * POST /api/diagnostics/vms/:id/offline-guest-diag
+   * Accepts Tier 3 offline guest diagnostic JSON (max 128 KiB, 15-min RAM TTL),
+   * enforces fail-closed Zero-PII Sanitizer + Canary Gate, and merges into Layer 5 (L5-OFFLINE-01).
+   */
+  router.post('/vms/:id/offline-guest-diag', async (req: Request, res: Response): Promise<void> => {
+    const vmId = extractParam(req.params.id)
+    if (!vmId) {
+      res.status(400).json({ error: 'Machine ID is required' })
+      return
+    }
+
+    try {
+      const auth = await loadAuthorizedVm(req, res, vmId)
+      if (!auth) return
+
+      const result = serviceProvider().storeOfflineGuestDiag(auth.vm, req.body)
+      res.setHeader('Cache-Control', 'no-store')
+      res.setHeader('X-Content-Type-Options', 'nosniff')
+      res.status(200).json(result)
+    } catch (error) {
+      if (error instanceof DiagnosticPayloadTooLargeError) {
+        res.status(413).json({
+          error: error.message,
+          code: 'DIAGNOSTIC_PAYLOAD_TOO_LARGE',
+          maxBytes: error.maxBytes
+        })
+        return
+      }
+      if (error instanceof DiagnosticValidationError) {
+        res.status(400).json({ error: error.message, code: 'DIAGNOSTIC_INVALID_OFFLINE_GUEST_DIAG' })
+        return
+      }
+      if (error instanceof DiagnosticCanaryBlockedError) {
+        res.setHeader('Cache-Control', 'no-store')
+        res.status(422).json({
+          error: 'Offline guest diagnostic report blocked by fail-closed Zero-PII Canary Gate',
+          code: 'DIAGNOSTIC_SANITIZATION_GATE_BLOCKED',
+          canaryGate: error.canaryGate
+        })
+        return
+      }
+      debug.error(`Failed to store offline guest diag for VM ${vmId}:`, error)
+      res.status(500).json({ error: 'Failed to store offline guest diagnostic report' })
     }
   })
 

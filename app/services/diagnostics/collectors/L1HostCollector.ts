@@ -104,11 +104,16 @@ function readNamespaceInode (nsPath: string): string | null {
   }
 }
 
-interface DaemonMeta {
+export interface DaemonMeta {
   netns_inode?: string | number
   pidns_inode?: string | number
   ts_unix?: number
+  fd_count?: number
+  proto_ver?: number
+  version?: string
 }
+
+const DAEMON_META_FRESHNESS_SEC = 300
 
 function readDaemonMeta (metaPath: string): DaemonMeta | null {
   try {
@@ -118,6 +123,82 @@ function readDaemonMeta (metaPath: string): DaemonMeta | null {
   } catch {
     return null
   }
+}
+
+export function isDaemonMetaFresh (meta: DaemonMeta | null, nowSec = Math.floor(Date.now() / 1000)): boolean {
+  if (!meta) return false
+  if (typeof meta.ts_unix !== 'number' || !Number.isFinite(meta.ts_unix) || meta.ts_unix <= 0) {
+    // If daemon omitted ts_unix, still enforce inode parity checks
+    return true
+  }
+  return Math.abs(nowSec - meta.ts_unix) <= DAEMON_META_FRESHNESS_SEC
+}
+
+function readProcSelfCapsAndSeccomp (): {
+  capEffHex: string
+  hasCapSysNice: boolean
+  seccompMode: number
+} {
+  try {
+    const raw = fs.readFileSync('/proc/self/status', 'utf8')
+    let capEffHex = '0'
+    let seccompMode = -1
+    for (const line of raw.split('\n')) {
+      if (line.startsWith('CapEff:')) {
+        capEffHex = line.slice('CapEff:'.length).trim()
+      } else if (line.startsWith('Seccomp:')) {
+        seccompMode = Number.parseInt(line.slice('Seccomp:'.length).trim(), 10)
+      }
+    }
+    let hasCapSysNice = false
+    try {
+      const capBits = BigInt(`0x${capEffHex || '0'}`)
+      hasCapSysNice = (capBits & (BigInt(1) << BigInt(23))) !== BigInt(0)
+    } catch {
+      hasCapSysNice = false
+    }
+    return {
+      capEffHex,
+      hasCapSysNice,
+      seccompMode: Number.isFinite(seccompMode) ? seccompMode : -1
+    }
+  } catch {
+    return { capEffHex: 'unknown', hasCapSysNice: false, seccompMode: -1 }
+  }
+}
+
+function readMaxMapCount (): number {
+  try {
+    const raw = fs.readFileSync('/proc/sys/vm/max_map_count', 'utf8').trim()
+    const parsed = Number.parseInt(raw, 10)
+    return Number.isFinite(parsed) ? parsed : -1
+  } catch {
+    return -1
+  }
+}
+
+function readOpenFdStats (): { openFds: number; softLimit: number } {
+  let openFds = -1
+  let softLimit = -1
+  try {
+    openFds = fs.readdirSync('/proc/self/fd').length
+  } catch {
+    openFds = -1
+  }
+  try {
+    const limits = fs.readFileSync('/proc/self/limits', 'utf8')
+    for (const line of limits.split('\n')) {
+      if (line.startsWith('Max open files')) {
+        const parts = line.slice('Max open files'.length).trim().split(/\s+/)
+        const val = Number.parseInt(parts[0] ?? '', 10)
+        if (Number.isFinite(val)) softLimit = val
+        break
+      }
+    }
+  } catch {
+    softLimit = -1
+  }
+  return { openFds, softLimit }
 }
 
 export async function collectL1Host (
@@ -169,6 +250,70 @@ export async function collectL1Host (
         status !== 'pass'
           ? 'Verificar módulos kvm_intel/kvm_amd y vhost_vsock en el host y el mapeo de dispositivos en docker-compose.'
           : undefined,
+      durationMs: Date.now() - t0
+    })
+  }
+
+  // 1b. L1-OS-02: Linux Capabilities (CAP_SYS_NICE), Seccomp Mode & vm.max_map_count
+  {
+    const t0 = Date.now()
+    const { capEffHex, hasCapSysNice, seccompMode } = readProcSelfCapsAndSeccomp()
+    const maxMapCount = readMaxMapCount()
+    const lowMapCount = maxMapCount > 0 && maxMapCount < 65530
+    const status = lowMapCount ? 'warn' : 'pass'
+
+    checks.push({
+      id: 'L1-OS-02',
+      layer: 'L1',
+      title: 'Process Capabilities (CAP_SYS_NICE), Seccomp & vm.max_map_count',
+      status,
+      severity: status === 'warn' ? 'warning' : 'info',
+      summary: lowMapCount
+        ? `vm.max_map_count bajo (${maxMapCount} < 65530); CAP_SYS_NICE=${hasCapSysNice}, Seccomp=${seccompMode}.`
+        : `Capacidades y límites del proceso OK (CAP_SYS_NICE=${hasCapSysNice}, Seccomp=${seccompMode}, max_map_count=${maxMapCount}).`,
+      evidence: {
+        cap_eff_hex: capEffHex,
+        cap_sys_nice: hasCapSysNice,
+        seccomp_mode: seccompMode,
+        vm_max_map_count: maxMapCount
+      },
+      recommendation: lowMapCount
+        ? 'Incrementar `vm.max_map_count` en el host (ej. `sysctl -w vm.max_map_count=262144`) para cargas 3D/Vulkan.'
+        : undefined,
+      durationMs: Date.now() - t0
+    })
+  }
+
+  // 1c. L1-OS-04: Open File Descriptors & Soft Limit Pressure
+  {
+    const t0 = Date.now()
+    const { openFds, softLimit } = readOpenFdStats()
+    const fdUsagePct = openFds >= 0 && softLimit > 0
+      ? Math.round((openFds / softLimit) * 1000) / 10
+      : 0
+    const fdFail = softLimit > 0 && fdUsagePct >= 90
+    const fdWarn = !fdFail && ((softLimit > 0 && fdUsagePct >= 75) || openFds > 4096)
+    const status = fdFail ? 'fail' : fdWarn ? 'warn' : 'pass'
+
+    checks.push({
+      id: 'L1-OS-04',
+      layer: 'L1',
+      title: 'Backend Open File Descriptors (/proc/self/fd)',
+      status,
+      severity: status === 'fail' ? 'critical' : status === 'warn' ? 'warning' : 'info',
+      summary: fdFail
+        ? `Agotamiento inminente de descriptores de archivo (${openFds}/${softLimit}, ${fdUsagePct}%).`
+        : fdWarn
+          ? `Uso elevado de descriptores de archivo (${openFds}/${softLimit > 0 ? softLimit : 'n/d'}).`
+          : `Descriptores abiertos saludables (${openFds}/${softLimit > 0 ? softLimit : 'n/d'}).`,
+      evidence: {
+        open_fd_count: openFds,
+        fd_soft_limit: softLimit,
+        fd_usage_pct: fdUsagePct
+      },
+      recommendation: status !== 'pass'
+        ? 'Revisar posibles fugas de sockets/FDs o elevar `ulimit -n` en el contenedor backend.'
+        : undefined,
       durationMs: Date.now() - t0
     })
   }
@@ -308,16 +453,24 @@ export async function collectL1Host (
   // 4. L1-NET-01: Sidecar netns/pidns parity & loopback ports (9443, 9444, 9454)
   {
     const t0 = Date.now()
+    const nowSec = Math.floor(Date.now() / 1000)
     const selfNetns = readNamespaceInode('/proc/self/ns/net')
     const selfPidns = readNamespaceInode('/proc/self/ns/pid')
-    const infiniMeta = readDaemonMeta('/run/infinigpu-dbus/daemon-meta.json')
-    const heliosMeta = readDaemonMeta('/run/helios/daemon-meta.json')
+    const infiniMetaPath = process.env.INFINIGPU_DAEMON_META_PATH || '/run/infinigpu-dbus/daemon-meta.json'
+    const heliosMetaPath = process.env.HELIOS_DAEMON_META_PATH || '/run/helios/daemon-meta.json'
+    const infiniMeta = readDaemonMeta(infiniMetaPath)
+    const heliosMeta = readDaemonMeta(heliosMetaPath)
 
     const [p9443, p9444, p9454] = await Promise.all([
       probeLoopbackTcp(9443),
       probeLoopbackTcp(9444),
       probeLoopbackTcp(9454)
     ])
+
+    const infiniFresh = isDaemonMetaFresh(infiniMeta, nowSec)
+    const heliosFresh = isDaemonMetaFresh(heliosMeta, nowSec)
+    const infiniAgeSec = infiniMeta?.ts_unix ? Math.max(0, nowSec - infiniMeta.ts_unix) : -1
+    const heliosAgeSec = heliosMeta?.ts_unix ? Math.max(0, nowSec - heliosMeta.ts_unix) : -1
 
     const netnsMatchInfini =
       infiniMeta?.netns_inode != null && selfNetns !== null
@@ -336,11 +489,15 @@ export async function collectL1Host (
         ? String(heliosMeta.pidns_inode) === selfPidns
         : true
 
+    const infiniOrphan = infiniFresh && (!netnsMatchInfini || !pidnsMatchInfini)
+    const heliosOrphan = heliosFresh && (!netnsMatchHelios || !pidnsMatchHelios)
+    const anyOrphan = infiniOrphan || heliosOrphan
+    const anyStale = (infiniMeta !== null && !infiniFresh) || (heliosMeta !== null && !heliosFresh)
+
     const infiniGpuEnabled = (process.env.INFINIGPU_ENABLED ?? 'false').toLowerCase() === 'true'
-    const anyOrphan = !netnsMatchInfini || !netnsMatchHelios || !pidnsMatchInfini || !pidnsMatchHelios
     const portsDown = infiniGpuEnabled && (!p9444.ok || !p9443.ok)
 
-    const status = anyOrphan || portsDown ? 'fail' : (!p9444.ok && !p9454.ok ? 'warn' : 'pass')
+    const status = anyOrphan || portsDown ? 'fail' : (anyStale || (!p9444.ok && !p9454.ok) ? 'warn' : 'pass')
 
     checks.push({
       id: 'L1-NET-01',
@@ -353,8 +510,22 @@ export async function collectL1Host (
           ? 'Divergencia de netns/pidns detectada entre infinibay-backend y los sidecars GPU (service:backend huérfano).'
           : portsDown
             ? `Puerto(s) InfiniGPU loopback cerrados (9443=${p9443.ok}, 9444=${p9444.ok}).`
-            : `Loopback sidecars: :9443=${p9443.ok}, :9444=${p9444.ok}, :9454=${p9454.ok}.`,
+            : anyStale
+              ? `Heartbeat daemon-meta.json obsoleto (infinigpu_age=${infiniAgeSec}s, helios_age=${heliosAgeSec}s).`
+              : `Loopback sidecars: :9443=${p9443.ok}, :9444=${p9444.ok}, :9454=${p9454.ok}.`,
       evidence: {
+        self_netns_inode: selfNetns ?? 'unknown',
+        self_pidns_inode: selfPidns ?? 'unknown',
+        infinigpu_meta_present: infiniMeta !== null,
+        helios_meta_present: heliosMeta !== null,
+        infinigpu_meta_fresh: infiniFresh,
+        helios_meta_fresh: heliosFresh,
+        infinigpu_meta_age_sec: infiniAgeSec,
+        helios_meta_age_sec: heliosAgeSec,
+        infinigpu_fd_count: Number(infiniMeta?.fd_count ?? -1),
+        helios_fd_count: Number(heliosMeta?.fd_count ?? -1),
+        infinigpu_proto_ver: Number(infiniMeta?.proto_ver ?? 0),
+        helios_proto_ver: Number(heliosMeta?.proto_ver ?? 0),
         netns_match_infinigpu: netnsMatchInfini,
         pidns_match_infinigpu: pidnsMatchInfini,
         netns_match_helios: netnsMatchHelios,

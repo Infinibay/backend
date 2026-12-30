@@ -131,6 +131,47 @@ export interface DiagnosticBundleResult {
   archiveSizeBytes: number
   archiveSha256: string
   downloadFilename: string
+  clientSnapshotPresent: boolean
+  offlineGuestDiagPresent: boolean
+}
+
+export interface ClientTelemetrySnapshot {
+  client_type: string
+  client_os: string
+  client_version: string
+  protocol_version: number
+  decoder_backend: string
+  hwdec_active: boolean
+  cuvid_pipe_enabled: boolean
+  rtt_p50_ms: number
+  rtt_p95_ms: number
+  jitter_ms: number
+  decode_p95_ms: number
+  trapped_frames: number
+  p_frame_drops: number
+  pacer_wired: boolean
+  audio_underruns: number
+  fps: number
+  usb_err: number
+}
+
+export interface CachedClientSnapshot {
+  vmId: string
+  snapshot: ClientTelemetrySnapshot
+  uploadedAtIso: string
+  expiresAtMs: number
+  expiresAtIso: string
+}
+
+export interface CachedOfflineGuestDiag {
+  vmId: string
+  os: string
+  osVersion: string
+  checks: Record<string, EvidenceValue>
+  checksCount: number
+  uploadedAtIso: string
+  expiresAtMs: number
+  expiresAtIso: string
 }
 
 export interface DebugModeState {
@@ -183,7 +224,14 @@ export interface DiagnosticVmContext {
 export interface DiagnosticRunOptions {
   includeHeadlessProbe?: boolean
   includeGuestProbe?: boolean
+  includeActiveProbes?: boolean
   bypassRateLimit?: boolean
+  /** True when bounded Debug Mode is currently active for this VM. */
+  debugModeActive?: boolean
+  /** Cached Zero-PII client telemetry snapshot (10-min RAM TTL) for L4-CLI-01. */
+  clientSnapshot?: CachedClientSnapshot | null
+  /** Cached Tier 3 offline guest diag report (15-min RAM TTL) for L5-OFFLINE-01. */
+  offlineGuestDiag?: CachedOfflineGuestDiag | null
   /** Callback used by collectors to register transient secrets (e.g. minted tickets) as dynamic canaries. */
   registerDynamicCanary?: (secret: string, label?: string) => void
   /** Cross-layer shared runtime signals populated during collection (optional). */
@@ -192,6 +240,10 @@ export interface DiagnosticRunOptions {
     hyperionVsockStatusHex?: string | null
     heliosShmPath?: string | null
     hfb0Path?: string | null
+    heliosVersion?: string | null
+    heliosProtoVer?: number | null
+    infiniGpuVersion?: string | null
+    infiniGpuProtoVer?: number | null
   }
 }
 

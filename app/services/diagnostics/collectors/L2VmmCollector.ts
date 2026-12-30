@@ -4,6 +4,98 @@ import * as path from 'path'
 import type { DiagnosticCheckResult, DiagnosticRunOptions, DiagnosticVmContext } from '../types'
 
 const HFB0_MAGIC_LE = 0x48464230 // "HFB0"
+const HAU0_MAGIC_BE = 0x48415530 // "HAU0" numeric constant
+const HAU0_MAGIC_ASCII_LE = 0x30554148 // "HAU0" LE ASCII bytes
+
+export interface ParsedHau0Header {
+  magicOk: boolean
+  version: number
+  flags: number
+  pbSampleRate: number
+  pbChannels: number
+  pbRingSize: number
+  pbWritePos: number
+  pbReadPos: number
+  pbBufferedBytes: number
+  pbOverrun: boolean
+  capSampleRate: number
+  capChannels: number
+  capRingSize: number
+  capWritePos: number
+  capReadPos: number
+  capBufferedBytes: number
+  capOverrun: boolean
+  shutdownFlag: boolean
+}
+
+/**
+ * Pure read-only parser for the HAU0 audio shared memory header (bytes 0x00..0x148 ONLY).
+ * ZERO audio PCM samples are ever read (rings start at >= 0x1000).
+ */
+export function parseHau0Header (buf: Buffer): ParsedHau0Header {
+  if (buf.length < 0x148) {
+    return {
+      magicOk: false,
+      version: 0,
+      flags: 0,
+      pbSampleRate: 0,
+      pbChannels: 0,
+      pbRingSize: 0,
+      pbWritePos: 0,
+      pbReadPos: 0,
+      pbBufferedBytes: 0,
+      pbOverrun: false,
+      capSampleRate: 0,
+      capChannels: 0,
+      capRingSize: 0,
+      capWritePos: 0,
+      capReadPos: 0,
+      capBufferedBytes: 0,
+      capOverrun: false,
+      shutdownFlag: false
+    }
+  }
+  const magic = buf.readUInt32LE(0x00)
+  const magicOk = magic === HAU0_MAGIC_BE || magic === HAU0_MAGIC_ASCII_LE
+  const version = buf.readUInt32LE(0x04)
+  const flags = buf.readUInt32LE(0x08)
+  const pbSampleRate = buf.readUInt32LE(0x10)
+  const pbChannels = buf.readUInt32LE(0x14)
+  const pbRingSize = Number(buf.readBigUInt64LE(0x28))
+  const pbWritePos = Number(buf.readBigUInt64LE(0x40))
+  const pbReadPos = Number(buf.readBigUInt64LE(0x80))
+  const pbBufferedBytes = pbWritePos >= pbReadPos ? pbWritePos - pbReadPos : 0
+  const pbOverrun = pbRingSize > 0 && pbBufferedBytes > pbRingSize
+
+  const capSampleRate = buf.readUInt32LE(0xc0)
+  const capChannels = buf.readUInt32LE(0xc4)
+  const capRingSize = Number(buf.readBigUInt64LE(0xd8))
+  const capWritePos = Number(buf.readBigUInt64LE(0x100))
+  const capReadPos = Number(buf.readBigUInt64LE(0x140))
+  const capBufferedBytes = capWritePos >= capReadPos ? capWritePos - capReadPos : 0
+  const capOverrun = capRingSize > 0 && capBufferedBytes > capRingSize
+
+  return {
+    magicOk,
+    version,
+    flags,
+    pbSampleRate,
+    pbChannels,
+    pbRingSize,
+    pbWritePos,
+    pbReadPos,
+    pbBufferedBytes,
+    pbOverrun,
+    capSampleRate,
+    capChannels,
+    capRingSize,
+    capWritePos,
+    capReadPos,
+    capBufferedBytes,
+    capOverrun,
+    shutdownFlag: (flags & 4) !== 0
+  }
+}
 
 export interface HyperionDebugDeviceEntry {
   name: string
@@ -105,16 +197,29 @@ function resolveHyperionCtlSocket (vm: DiagnosticVmContext): string | null {
 function callHyperionCtl (
   socketPath: string,
   op: string,
-  timeoutMs = 1500
-): Promise<{ ok: boolean; result?: Record<string, unknown>; error?: string; rttMs: number }> {
+  timeoutMs = 1500,
+  extraPayload: Record<string, unknown> = {},
+  customId?: string | number
+): Promise<{
+  ok: boolean
+  result?: Record<string, unknown>
+  error?: string
+  rttMs: number
+  echoedId?: string | number
+}> {
   return new Promise((resolve) => {
     const start = Date.now()
-    const reqId = `diag-${op}-${Date.now()}`
+    const reqId: string | number = customId !== undefined ? customId : `diag-${op}-${Date.now()}`
     const sock = net.createConnection({ path: socketPath })
     let buffer = ''
     let settled = false
 
-    const finish = (payload: { ok: boolean; result?: Record<string, unknown>; error?: string }): void => {
+    const finish = (payload: {
+      ok: boolean
+      result?: Record<string, unknown>
+      error?: string
+      echoedId?: string | number
+    }): void => {
       if (settled) return
       settled = true
       clearTimeout(timer)
@@ -125,7 +230,7 @@ function callHyperionCtl (
     const timer = setTimeout(() => finish({ ok: false, error: 'timeout' }), timeoutMs)
 
     sock.once('connect', () => {
-      sock.write(JSON.stringify({ id: reqId, op }) + '\n')
+      sock.write(JSON.stringify({ id: reqId, op, ...extraPayload }) + '\n')
     })
 
     sock.on('data', (chunk: Buffer) => {
@@ -148,11 +253,12 @@ function callHyperionCtl (
               nl = buffer.indexOf('\n')
               continue
             }
-            if (String(msg.id) === reqId || msg.id === '0' || msg.ok !== undefined) {
+            if (String(msg.id) === String(reqId) || msg.id === '0' || msg.ok !== undefined) {
               finish({
                 ok: Boolean(msg.ok),
                 result: msg.result,
-                error: msg.error
+                error: msg.error,
+                echoedId: msg.id
               })
               return
             }
@@ -235,7 +341,7 @@ export async function collectL2Vmm (
         durationMs: Date.now() - t0
       })
     } else {
-      const statusResp = await callHyperionCtl(ctlSock, 'vm.status')
+      const statusResp = await callHyperionCtl(ctlSock, 'vm.status', 1500, {}, 42)
       const runtimeState = String(statusResp.result?.state ?? (statusResp.result?.running ? 'running' : 'unknown'))
       if (options.sharedState) {
         options.sharedState.hyperionRuntimeState = statusResp.ok ? runtimeState : 'unreachable'
@@ -257,6 +363,38 @@ export async function collectL2Vmm (
           vm_state: runtimeState
         },
         durationMs: Date.now() - t0
+      })
+
+      // L2-CTL-01: Verify HyperionCtl echoes numeric id: 42 on vm.status
+      const numericExactMatch = typeof statusResp.echoedId === 'number' && statusResp.echoedId === 42
+      const stringCoercedMatch = typeof statusResp.echoedId === 'string' && statusResp.echoedId === '42'
+      const ctlIdStatus = !statusResp.ok
+        ? 'fail'
+        : numericExactMatch
+          ? 'pass'
+          : stringCoercedMatch
+            ? 'warn'
+            : 'fail'
+
+      checks.push({
+        id: 'L2-CTL-01',
+        layer: 'L2',
+        title: 'HyperionCtl Numeric Request-ID Echo Contract (id: 42)',
+        status: ctlIdStatus,
+        severity: ctlIdStatus === 'fail' ? 'critical' : ctlIdStatus === 'warn' ? 'warning' : 'info',
+        summary: numericExactMatch
+          ? `HyperionCtl devolvió exactamente id numérico 42 (RTT=${statusResp.rttMs} ms).`
+          : stringCoercedMatch
+            ? 'HyperionCtl devolvió id="42" como string en lugar de número 42.'
+            : `HyperionCtl no respetó el eco de id numérico 42 (recibido=${String(statusResp.echoedId ?? 'undefined')}).`,
+        evidence: {
+          numeric_id_sent: 42,
+          echoed_id_type: typeof statusResp.echoedId,
+          echoed_id_exact_match: numericExactMatch,
+          echoed_id_string_match: stringCoercedMatch,
+          ctl_rtt_ms: statusResp.rttMs
+        },
+        durationMs: statusResp.rttMs
       })
 
       if (statusResp.ok) {
@@ -347,6 +485,86 @@ export async function collectL2Vmm (
             status === 'fail'
               ? 'Verificar VirtioSocketWSP y viosock.sys dentro del guest Windows 11, así como asignación de vector MSI-X 0 en Hyperion.'
               : undefined,
+          durationMs: Date.now() - t0
+        })
+      }
+    }
+  }
+
+  // 2b. L2-VSOCK-02: HyperionCtl vm.debug.trace_tail (when Debug Mode is active)
+  {
+    const t0 = Date.now()
+    if (!options.debugModeActive || !isRunning || !ctlSock) {
+      checks.push({
+        id: 'L2-VSOCK-02',
+        layer: 'L2',
+        title: 'Hyperion Debug Trace Tail (vm.debug.trace_tail)',
+        status: 'skip',
+        severity: 'info',
+        summary: !options.debugModeActive
+          ? 'Debug Mode inactivo; recolección vm.debug.trace_tail omitida.'
+          : 'VM detenida o socket HyperionCtl ausente; trace_tail omitido.',
+        evidence: { debug_mode_active: Boolean(options.debugModeActive), ctl_available: Boolean(ctlSock) },
+        durationMs: Date.now() - t0
+      })
+    } else {
+      const traceResp = await callHyperionCtl(ctlSock, 'vm.debug.trace_tail', 1500, { limit: 64 })
+      if (!traceResp.ok || !traceResp.result) {
+        const unsupported = String(traceResp.error ?? '').toLowerCase().includes('unknown')
+        checks.push({
+          id: 'L2-VSOCK-02',
+          layer: 'L2',
+          title: 'Hyperion Debug Trace Tail (vm.debug.trace_tail)',
+          status: unsupported ? 'skip' : 'warn',
+          severity: unsupported ? 'info' : 'warning',
+          summary: unsupported
+            ? 'HyperionCtl no soporta vm.debug.trace_tail en esta versión.'
+            : `Error consultando vm.debug.trace_tail (${traceResp.error ?? 'unknown'}).`,
+          evidence: { trace_tail_ok: false, ctl_rtt_ms: traceResp.rttMs },
+          durationMs: Date.now() - t0
+        })
+      } else {
+        const events = Array.isArray(traceResp.result.events)
+          ? (traceResp.result.events as Array<Record<string, unknown>>)
+          : []
+        const totalEvents = Number(traceResp.result.total_events ?? events.length) || 0
+        const resetCount = Number(traceResp.result.reset_count ?? 0) || 0
+        const unmappedMmio = Number(traceResp.result.unmapped_mmio_count ?? 0) || 0
+
+        const statusTransitions: string[] = []
+        let vsockEvents = 0
+        for (const ev of events) {
+          const dev = String(ev.dev ?? ev.device ?? '').toLowerCase()
+          const kind = String(ev.kind ?? ev.op ?? '').toLowerCase()
+          if (dev.includes('vsock')) {
+            vsockEvents++
+            const val = ev.val ?? ev.value ?? ev.a
+            if (typeof val === 'number') {
+              statusTransitions.push(`0x${val.toString(16).toUpperCase().padStart(2, '0')}`)
+            }
+          } else if (kind.includes('status') || kind.includes('reset')) {
+            statusTransitions.push(`${dev || 'vmm'}:${kind}`)
+          }
+        }
+
+        const dedupTransitions = statusTransitions.slice(-12).join('->')
+        const status = resetCount > 0 ? 'warn' : 'pass'
+        checks.push({
+          id: 'L2-VSOCK-02',
+          layer: 'L2',
+          title: 'Hyperion Debug Trace Tail (vm.debug.trace_tail)',
+          status,
+          severity: status === 'warn' ? 'warning' : 'info',
+          summary: `Trace tail recolectado (${events.length} entradas, total=${totalEvents}, vsock_events=${vsockEvents}, resets=${resetCount}).`,
+          evidence: {
+            trace_tail_ok: true,
+            trace_entries_count: events.length,
+            total_events: totalEvents,
+            vsock_trace_events: vsockEvents,
+            reset_count: resetCount,
+            unmapped_mmio_count: unmappedMmio,
+            status_transitions: dedupTransitions || 'none'
+          },
           durationMs: Date.now() - t0
         })
       }
@@ -492,6 +710,146 @@ export async function collectL2Vmm (
         durationMs: Date.now() - t0
       })
     }
+  }
+
+  // 5. L2-HDA-01: HAU0 Audio Shared Memory Header Check (metadata ONLY — ZERO audio samples read!)
+  {
+    const t0 = Date.now()
+    const shmDir = (process.env.INFINIBAY_HYPERION_FB_DIR || '/dev/shm/hyperion').replace(/\/+$/, '')
+    const audioCandidates = [
+      path.join(shmDir, `hyperion-audio-${vm.vmId}`),
+      path.join(shmDir, `${vm.vmId}.audio`),
+      path.join(shmDir, `hyperion-audio-${vm.internalName}`),
+      path.join(shmDir, `${vm.internalName}.audio`)
+    ]
+    const audioPath = audioCandidates.find(p => fs.existsSync(p)) ?? null
+    const audioEnabled = vm.configuration?.enableAudio !== false
+
+    if (!isRunning || (!audioEnabled && !audioPath)) {
+      checks.push({
+        id: 'L2-HDA-01',
+        layer: 'L2',
+        title: 'Hyperion HAU0 Audio SHM Header Integrity (Zero Samples Read)',
+        status: 'skip',
+        severity: 'info',
+        summary: !isRunning
+          ? 'VM detenida; verificación de cabecera HAU0 omitida.'
+          : 'Audio virtual deshabilitado en la configuración de la VM.',
+        evidence: { audio_enabled: audioEnabled, hau0_exists: Boolean(audioPath) },
+        durationMs: Date.now() - t0
+      })
+    } else if (!audioPath) {
+      checks.push({
+        id: 'L2-HDA-01',
+        layer: 'L2',
+        title: 'Hyperion HAU0 Audio SHM Header Integrity (Zero Samples Read)',
+        status: isHyperion ? 'warn' : 'skip',
+        severity: isHyperion ? 'warning' : 'info',
+        summary: isHyperion
+          ? 'Archivo SHM de audio HAU0 no encontrado en /dev/shm/hyperion.'
+          : 'No aplica a hypervisor QEMU sin HAU0.',
+        evidence: { audio_enabled: audioEnabled, hau0_exists: false },
+        durationMs: Date.now() - t0
+      })
+    } else {
+      // Read ONLY bytes 0x00..0x160 (strictly inside header; rings start at 0x1000)
+      const hdrBuf = readFirstBytes(audioPath, 0x160)
+      const parsed = hdrBuf ? parseHau0Header(hdrBuf) : null
+      const badMagic = !parsed || !parsed.magicOk || parsed.shutdownFlag
+      const hasOverrun = Boolean(parsed && (parsed.pbOverrun || parsed.capOverrun))
+      const validRate = Boolean(parsed && parsed.pbSampleRate > 0 && parsed.pbChannels > 0)
+      const status = badMagic ? 'fail' : (hasOverrun || !validRate ? 'warn' : 'pass')
+
+      checks.push({
+        id: 'L2-HDA-01',
+        layer: 'L2',
+        title: 'Hyperion HAU0 Audio SHM Header Integrity (Zero Samples Read)',
+        status,
+        severity: status === 'fail' ? 'critical' : status === 'warn' ? 'warning' : 'info',
+        summary: badMagic
+          ? 'Cabecera HAU0 inválida o marcada con flag SHUTDOWN.'
+          : hasOverrun
+            ? `Overrun detectado en anillo HAU0 (pb_overrun=${parsed!.pbOverrun}, cap_overrun=${parsed!.capOverrun}).`
+            : `HAU0 válido (pb=${parsed!.pbSampleRate}Hz/${parsed!.pbChannels}ch, cap=${parsed!.capSampleRate}Hz/${parsed!.capChannels}ch, overruns=0).`,
+        evidence: {
+          hau0_exists: true,
+          hau0_magic_ok: parsed?.magicOk ?? false,
+          hau0_version: parsed?.version ?? 0,
+          pb_sample_rate: parsed?.pbSampleRate ?? 0,
+          pb_channels: parsed?.pbChannels ?? 0,
+          pb_buffered_bytes: parsed?.pbBufferedBytes ?? 0,
+          pb_overrun: parsed?.pbOverrun ?? false,
+          cap_sample_rate: parsed?.capSampleRate ?? 0,
+          cap_channels: parsed?.capChannels ?? 0,
+          cap_buffered_bytes: parsed?.capBufferedBytes ?? 0,
+          cap_overrun: parsed?.capOverrun ?? false,
+          shutdown_flag: parsed?.shutdownFlag ?? false
+        },
+        durationMs: Date.now() - t0
+      })
+    }
+  }
+
+  // 6. L2-BOOT-01: UEFI Firmware & virtio-win.iso Readability
+  {
+    const t0 = Date.now()
+    const isReadable = (p: string): boolean => {
+      try {
+        fs.accessSync(p, fs.constants.R_OK)
+        return true
+      } catch {
+        return false
+      }
+    }
+
+    const configuredFirmware = vm.configuration?.uefiFirmware?.trim() || ''
+    const defaultFirmwareCandidates = [
+      '/usr/share/OVMF/OVMF_CODE.fd',
+      '/usr/share/OVMF/OVMF_CODE_4M.fd',
+      '/usr/share/OVMF/OVMF_CODE_4M.secboot.fd',
+      '/usr/share/edk2/ovmf/OVMF_CODE.fd',
+      '/usr/share/qemu/OVMF.fd'
+    ]
+    const configuredFirmwareReadable = configuredFirmware ? isReadable(configuredFirmware) : null
+    const fallbackFirmwareFound = defaultFirmwareCandidates.some(isReadable)
+    const uefiOk = configuredFirmware ? Boolean(configuredFirmwareReadable) : fallbackFirmwareFound
+
+    const isWindows = /win/i.test(vm.os)
+    const virtioWinCandidates = [
+      process.env.VIRTIO_WIN_ISO_PATH || '',
+      '/var/lib/infinibay/isos/virtio-win.iso',
+      '/opt/infinibay/virtio-win.iso',
+      '/usr/share/virtio-win/virtio-win.iso'
+    ].filter(Boolean)
+    const virtioWinReadable = virtioWinCandidates.some(isReadable)
+
+    const firmwareFail = Boolean(configuredFirmware && !configuredFirmwareReadable)
+    const bootWarn = !firmwareFail && (!uefiOk || (isWindows && vm.configuration?.setupComplete === false && !virtioWinReadable))
+    const status = firmwareFail ? 'fail' : bootWarn ? 'warn' : 'pass'
+
+    checks.push({
+      id: 'L2-BOOT-01',
+      layer: 'L2',
+      title: 'UEFI Firmware & VirtIO-Win ISO Readability',
+      status,
+      severity: status === 'fail' ? 'critical' : status === 'warn' ? 'warning' : 'info',
+      summary: firmwareFail
+        ? 'El firmware UEFI configurado en la VM no existe o no es legible.'
+        : bootWarn
+          ? `Artefacto de arranque faltante (uefi_readable=${uefiOk}, virtio_win_iso_readable=${virtioWinReadable}).`
+          : `Artefactos de arranque accesibles (uefi_readable=${uefiOk}, virtio_win_iso_readable=${virtioWinReadable}).`,
+      evidence: {
+        uefi_configured: Boolean(configuredFirmware),
+        uefi_readable: uefiOk,
+        secureboot_enabled: Boolean(vm.configuration?.secureboot),
+        guest_os_windows: isWindows,
+        virtio_win_iso_readable: virtioWinReadable
+      },
+      recommendation: status !== 'pass'
+        ? 'Verificar permisos de OVMF_CODE.fd y disponibilidad de virtio-win.iso en `/var/lib/infinibay/isos/`.'
+        : undefined,
+      durationMs: Date.now() - t0
+    })
   }
 
   return checks

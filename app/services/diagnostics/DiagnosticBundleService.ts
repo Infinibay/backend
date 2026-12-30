@@ -17,7 +17,10 @@ import { collectL6ControlPlane } from './collectors/L6ControlPlaneCollector'
 import {
   CANONICAL_LAYER_ORDER,
   LAYER_METADATA,
+  type CachedClientSnapshot,
+  type CachedOfflineGuestDiag,
   type CanaryGateReport,
+  type ClientTelemetrySnapshot,
   type DebugModeState,
   type DiagnosticBundleResult,
   type DiagnosticBundleSubject,
@@ -27,6 +30,7 @@ import {
   type DiagnosticRunOptions,
   type DiagnosticStatus,
   type DiagnosticVmContext,
+  type EvidenceValue,
   type LayerReport
 } from './types'
 
@@ -42,9 +46,36 @@ export interface DiagnosticBundleServiceOptions {
   maxCachedBundles?: number
   minRunIntervalMs?: number
   perCollectorTimeoutMs?: number
+  clientSnapshotTtlMs?: number
+  offlineGuestDiagTtlMs?: number
+  reaperIntervalMs?: number
+  debugStateFilePath?: string
+  disableDebugStatePersistence?: boolean
+  notifyDebugTargets?: (
+    vmId: string,
+    enabled: boolean,
+    ttlSec: number
+  ) => Promise<DebugModeState['targetsNotified']>
   collectors?: Partial<Record<DiagnosticLayerId, LayerCollectorFn>>
   /** Optional test hook applied to file entries after sanitization and before CanaryScanner. */
   beforeCanaryScanHook?: (files: DiagnosticFileEntry[]) => DiagnosticFileEntry[]
+}
+
+export class DiagnosticValidationError extends Error {
+  constructor (message: string) {
+    super(message)
+    this.name = 'DiagnosticValidationError'
+  }
+}
+
+export class DiagnosticPayloadTooLargeError extends Error {
+  public readonly maxBytes: number
+
+  constructor (maxBytes: number) {
+    super(`Diagnostic payload exceeds maximum allowed size (${maxBytes} bytes)`)
+    this.name = 'DiagnosticPayloadTooLargeError'
+    this.maxBytes = maxBytes
+  }
 }
 
 export class DiagnosticRateLimitError extends Error {
@@ -80,19 +111,169 @@ export interface CachedDiagnosticBundle {
 interface InternalDebugEntry {
   vmId: string
   ttlMinutes: number
+  enabledAtMs: number
+  expiresAtMs: number
   enabledAtIso: string
   expiresAtIso: string
   expiresMonoMs: number
   targetsNotified: DebugModeState['targetsNotified']
 }
 
+interface PersistedDebugEntry {
+  vmId: string
+  enabledAtMs: number
+  expiresAtMs: number
+  ttlMinutes: number
+}
+
+export const MAX_OFFLINE_GUEST_DIAG_BYTES = 128 * 1024 // 128 KiB
 const DEFAULT_BUNDLE_TTL_MS = 15 * 60 * 1000 // 15 minutes
+const DEFAULT_CLIENT_SNAPSHOT_TTL_MS = 10 * 60 * 1000 // 10 minutes
+const DEFAULT_OFFLINE_GUEST_DIAG_TTL_MS = 15 * 60 * 1000 // 15 minutes
 const DEFAULT_MAX_CACHED_BUNDLES = 25
 const DEFAULT_MIN_RUN_INTERVAL_MS = 3_000 // 3 seconds per VM
 const DEFAULT_COLLECTOR_TIMEOUT_MS = 6_000
+const DEFAULT_REAPER_INTERVAL_MS = 60_000
 const MIN_DEBUG_TTL_MINUTES = 5
 const MAX_DEBUG_TTL_MINUTES = 120
 const DEFAULT_DEBUG_TTL_MINUTES = 30
+
+const CLIENT_SNAPSHOT_ALLOWED_KEYS = new Set([
+  'client_type',
+  'client_os',
+  'client_version',
+  'protocol_version',
+  'decoder_backend',
+  'hwdec_active',
+  'cuvid_pipe_enabled',
+  'rtt_p50_ms',
+  'rtt_p95_ms',
+  'jitter_ms',
+  'decode_p95_ms',
+  'trapped_frames',
+  'p_frame_drops',
+  'pacer_wired',
+  'audio_underruns',
+  'audio_stereo_aligned',
+  'abi_version_hex',
+  'self_test_ok',
+  'fps',
+  'usb_err'
+])
+
+const OFFLINE_GUEST_ALLOWED_CHECK_KEYS: Record<string, 'number' | 'string' | 'boolean'> = {
+  viosock_pnp_err: 'number',
+  viosock_driver_ver: 'string',
+  wsp_service_state: 'string',
+  wsp_start_type: 'string',
+  infiniservice_state: 'string',
+  infiniservice_depends_on_wsp: 'boolean',
+  helios_agent_state: 'string',
+  helios_agent_pipe_ok: 'boolean',
+  helios_shm_driver: 'string',
+  helios_shm_loaded: 'boolean',
+  helios_shm_dev_present: 'boolean',
+  helios_broker_sock_present: 'boolean',
+  helios_vga_driver: 'string',
+  helios_vga_hz: 'number',
+  khronos_reg_ok: 'boolean',
+  vulkan_icd_json_present: 'boolean',
+  helios_vk_icd_so_present: 'boolean',
+  vulkan_driver_name: 'string',
+  dxvk_present: 'boolean',
+  hvci_enabled: 'boolean',
+  secure_boot_enabled: 'boolean',
+  testsigning_enabled: 'boolean',
+  display_server: 'string',
+  pipewire_sink_state: 'string'
+}
+
+function resolveDefaultDebugStateFilePath (): string {
+  if (process.env.INFINIBAY_DEBUG_STATE_PATH?.trim()) {
+    return process.env.INFINIBAY_DEBUG_STATE_PATH.trim()
+  }
+  if (process.env.NODE_ENV !== 'test') {
+    const primaryDir = '/opt/infinibay'
+    try {
+      if (fs.existsSync(primaryDir)) {
+        fs.accessSync(primaryDir, fs.constants.W_OK)
+        return path.join(primaryDir, 'debug-mode-state.json')
+      }
+    } catch {
+      // Fallback to /tmp below
+    }
+  }
+  return '/tmp/infinibay-debug-mode-state.json'
+}
+
+function validateClientSnapshotPayload (raw: unknown): ClientTelemetrySnapshot {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new DiagnosticValidationError('Client snapshot payload must be a JSON object')
+  }
+  const obj = raw as Record<string, unknown>
+  for (const key of Object.keys(obj)) {
+    if (!CLIENT_SNAPSHOT_ALLOWED_KEYS.has(key)) {
+      throw new DiagnosticValidationError(`Disallowed field in client snapshot: ${key}`)
+    }
+  }
+
+  const readTokenStr = (key: string, maxLen: number, fallback: string): string => {
+    const v = obj[key]
+    if (v === undefined) return fallback
+    if (typeof v !== 'string') {
+      throw new DiagnosticValidationError(`Field "${key}" must be a string`)
+    }
+    const trimmed = v.trim()
+    if (trimmed.length === 0 || trimmed.length > maxLen || !/^[a-zA-Z0-9._+-]+$/.test(trimmed)) {
+      throw new DiagnosticValidationError(`Field "${key}" contains invalid characters or length`)
+    }
+    return trimmed
+  }
+
+  const readBoundedNum = (key: string, min: number, max: number, integer: boolean, fallback = 0): number => {
+    const v = obj[key]
+    if (v === undefined) return fallback
+    if (typeof v !== 'number' || !Number.isFinite(v)) {
+      throw new DiagnosticValidationError(`Field "${key}" must be a finite number`)
+    }
+    if (integer && !Number.isInteger(v)) {
+      throw new DiagnosticValidationError(`Field "${key}" must be an integer`)
+    }
+    if (v < min || v > max) {
+      throw new DiagnosticValidationError(`Field "${key}" out of bounds [${min}..${max}]`)
+    }
+    return v
+  }
+
+  const readBool = (key: string, fallback = false): boolean => {
+    const v = obj[key]
+    if (v === undefined) return fallback
+    if (typeof v !== 'boolean') {
+      throw new DiagnosticValidationError(`Field "${key}" must be a boolean`)
+    }
+    return v
+  }
+
+  return {
+    client_type: readTokenStr('client_type', 32, 'unknown'),
+    client_os: readTokenStr('client_os', 32, 'unknown'),
+    client_version: readTokenStr('client_version', 48, 'unknown'),
+    protocol_version: readBoundedNum('protocol_version', 0, 1000, true, 0),
+    decoder_backend: readTokenStr('decoder_backend', 32, 'unknown'),
+    hwdec_active: readBool('hwdec_active', false),
+    cuvid_pipe_enabled: readBool('cuvid_pipe_enabled', false),
+    rtt_p50_ms: readBoundedNum('rtt_p50_ms', 0, 60_000, false, 0),
+    rtt_p95_ms: readBoundedNum('rtt_p95_ms', 0, 60_000, false, 0),
+    jitter_ms: readBoundedNum('jitter_ms', 0, 60_000, false, 0),
+    decode_p95_ms: readBoundedNum('decode_p95_ms', 0, 60_000, false, 0),
+    trapped_frames: readBoundedNum('trapped_frames', 0, 10_000_000, true, 0),
+    p_frame_drops: readBoundedNum('p_frame_drops', 0, 10_000_000, true, 0),
+    pacer_wired: readBool('pacer_wired', true),
+    audio_underruns: readBoundedNum('audio_underruns', 0, 10_000_000, true, 0),
+    fps: readBoundedNum('fps', 0, 1000, false, 0),
+    usb_err: readBoundedNum('usb_err', 0, 10_000_000, true, 0)
+  }
+}
 
 const LAYER_FILE_NAMES: Record<DiagnosticLayerId, string> = {
   L1: 'layers/L1-host.json',
@@ -248,6 +429,14 @@ export class DiagnosticBundleService {
   private readonly maxCachedBundles: number
   private readonly minRunIntervalMs: number
   private readonly perCollectorTimeoutMs: number
+  private readonly clientSnapshotTtlMs: number
+  private readonly offlineGuestDiagTtlMs: number
+  private readonly debugStateFilePath: string | null
+  private readonly notifyTargetsImpl: (
+    vmId: string,
+    enabled: boolean,
+    ttlSec: number
+  ) => Promise<DebugModeState['targetsNotified']>
   private readonly collectors: Record<DiagnosticLayerId, LayerCollectorFn>
   private readonly beforeCanaryScanHook?: (files: DiagnosticFileEntry[]) => DiagnosticFileEntry[]
 
@@ -257,6 +446,8 @@ export class DiagnosticBundleService {
   private readonly bundleCache = new Map<string, CachedDiagnosticBundle>()
   private readonly lastRunByVm = new Map<string, number>()
   private readonly debugModes = new Map<string, InternalDebugEntry>()
+  private readonly clientSnapshots = new Map<string, CachedClientSnapshot>()
+  private readonly offlineGuestDiags = new Map<string, CachedOfflineGuestDiag>()
   private readonly cleanupTimer: ReturnType<typeof setInterval>
 
   constructor (options: DiagnosticBundleServiceOptions = {}) {
@@ -264,6 +455,12 @@ export class DiagnosticBundleService {
     this.maxCachedBundles = options.maxCachedBundles ?? DEFAULT_MAX_CACHED_BUNDLES
     this.minRunIntervalMs = options.minRunIntervalMs ?? DEFAULT_MIN_RUN_INTERVAL_MS
     this.perCollectorTimeoutMs = options.perCollectorTimeoutMs ?? DEFAULT_COLLECTOR_TIMEOUT_MS
+    this.clientSnapshotTtlMs = options.clientSnapshotTtlMs ?? DEFAULT_CLIENT_SNAPSHOT_TTL_MS
+    this.offlineGuestDiagTtlMs = options.offlineGuestDiagTtlMs ?? DEFAULT_OFFLINE_GUEST_DIAG_TTL_MS
+    this.debugStateFilePath = options.disableDebugStatePersistence
+      ? null
+      : (options.debugStateFilePath ?? resolveDefaultDebugStateFilePath())
+    this.notifyTargetsImpl = options.notifyDebugTargets ?? this.defaultNotifyDebugTargets.bind(this)
     this.beforeCanaryScanHook = options.beforeCanaryScanHook
     this.collectors = {
       L1: options.collectors?.L1 ?? collectL1Host,
@@ -274,23 +471,144 @@ export class DiagnosticBundleService {
       L6: options.collectors?.L6 ?? collectL6ControlPlane
     }
 
+    this.loadPersistedDebugModes()
+
+    const reaperMs = options.reaperIntervalMs ?? DEFAULT_REAPER_INTERVAL_MS
     this.cleanupTimer = setInterval(() => {
       this.evictExpiredBundles()
-      this.evictExpiredDebugModes()
-    }, 60_000)
+      this.evictExpiredSnapshots()
+      void this.reapExpiredDebugModes()
+    }, reaperMs)
     this.cleanupTimer.unref?.()
   }
 
   public dispose (): void {
     clearInterval(this.cleanupTimer)
+    for (const item of this.bundleCache.values()) {
+      item.archiveBuffer.fill(0)
+    }
     this.bundleCache.clear()
     this.debugModes.clear()
+    this.clientSnapshots.clear()
+    this.offlineGuestDiags.clear()
     this.lastRunByVm.clear()
   }
 
+  private async defaultNotifyDebugTargets (
+    vmId: string,
+    enabled: boolean,
+    ttlSec: number
+  ): Promise<DebugModeState['targetsNotified']> {
+    const heliosUrl = (process.env.HELIOS_HOST_HTTP_URL || 'http://127.0.0.1:9454').replace(/\/+$/, '')
+    const infiniUrl = (process.env.INFINIGPU_HOST_HTTP_URL || 'http://127.0.0.1:9444').replace(/\/+$/, '')
+
+    const [hyperionSt, heliosSt, infiniSt] = await Promise.all([
+      notifyHyperionDebugTrace(vmId, enabled, ttlSec),
+      notifyHttpDebugTrace(
+        `${heliosUrl}/v1/vms/${encodeURIComponent(vmId)}/debug-trace`,
+        'X-Helios-Secret',
+        (process.env.HELIOS_CONTROL_SECRET || process.env.HELIOS_AUTH_SECRET || process.env.HELIOS_SECRET || '').trim(),
+        { enabled, ttl_sec: ttlSec }
+      ),
+      notifyHttpDebugTrace(
+        `${infiniUrl}/vm/${encodeURIComponent(vmId)}/debug-trace`,
+        'X-InfiniGPU-Secret',
+        (process.env.INFINIGPU_CONTROL_SECRET || process.env.INFINIGPU_SECRET || process.env.INFINIGPU_SESSION_SECRET || process.env.TOKENKEY || '').trim(),
+        { enabled, ttl_sec: ttlSec }
+      )
+    ])
+
+    return {
+      hyperion: hyperionSt,
+      heliosHost: heliosSt,
+      infiniGpuHost: infiniSt
+    }
+  }
+
   // --------------------------------------------------------------------------
-  // Bounded Debug Mode Manager (clamped 5..120 min, auto-expiring)
+  // Bounded Debug Mode Manager (clamped 5..120 min, persisted & auto-reaped)
   // --------------------------------------------------------------------------
+
+  private persistDebugModes (): void {
+    if (!this.debugStateFilePath) return
+    try {
+      const entries: PersistedDebugEntry[] = []
+      for (const entry of this.debugModes.values()) {
+        // Strictly Zero-PII: only { vmId, enabledAtMs, expiresAtMs, ttlMinutes }
+        entries.push({
+          vmId: entry.vmId,
+          enabledAtMs: entry.enabledAtMs,
+          expiresAtMs: entry.expiresAtMs,
+          ttlMinutes: entry.ttlMinutes
+        })
+      }
+      const dir = path.dirname(this.debugStateFilePath)
+      if (!fs.existsSync(dir)) {
+        fs.mkdirSync(dir, { recursive: true })
+      }
+      const tmpPath = `${this.debugStateFilePath}.tmp-${process.pid}`
+      fs.writeFileSync(tmpPath, JSON.stringify(entries, null, 2), { encoding: 'utf8', mode: 0o600 })
+      fs.renameSync(tmpPath, this.debugStateFilePath)
+    } catch (err) {
+      debug.debug(`Could not persist debug-mode state file: ${err instanceof Error ? err.message : 'err'}`)
+    }
+  }
+
+  private loadPersistedDebugModes (): void {
+    if (!this.debugStateFilePath) return
+    try {
+      if (!fs.existsSync(this.debugStateFilePath)) return
+      const raw = fs.readFileSync(this.debugStateFilePath, 'utf8')
+      const parsed = JSON.parse(raw) as unknown
+      if (!Array.isArray(parsed)) return
+
+      const nowMs = Date.now()
+      const nowMono = monotonicNowMs()
+      const expiredOnStartup: string[] = []
+
+      for (const item of parsed) {
+        if (!item || typeof item !== 'object') continue
+        const rec = item as Partial<PersistedDebugEntry>
+        if (
+          typeof rec.vmId !== 'string' ||
+          !rec.vmId.trim() ||
+          typeof rec.enabledAtMs !== 'number' ||
+          typeof rec.expiresAtMs !== 'number' ||
+          typeof rec.ttlMinutes !== 'number'
+        ) {
+          continue
+        }
+        const remainingMs = rec.expiresAtMs - nowMs
+        if (remainingMs <= 0) {
+          expiredOnStartup.push(rec.vmId)
+          continue
+        }
+        this.debugModes.set(rec.vmId, {
+          vmId: rec.vmId,
+          ttlMinutes: rec.ttlMinutes,
+          enabledAtMs: rec.enabledAtMs,
+          expiresAtMs: rec.expiresAtMs,
+          enabledAtIso: new Date(rec.enabledAtMs).toISOString(),
+          expiresAtIso: new Date(rec.expiresAtMs).toISOString(),
+          expiresMonoMs: nowMono + remainingMs,
+          targetsNotified: {
+            hyperion: 'skipped',
+            heliosHost: 'skipped',
+            infiniGpuHost: 'skipped'
+          }
+        })
+      }
+
+      if (expiredOnStartup.length > 0) {
+        this.persistDebugModes()
+        for (const vmId of expiredOnStartup) {
+          void this.notifyTargetsImpl(vmId, false, 0).catch(() => {})
+        }
+      }
+    } catch (err) {
+      debug.debug(`Could not reload debug-mode state file: ${err instanceof Error ? err.message : 'err'}`)
+    }
+  }
 
   public getDebugMode (vmId: string): DebugModeState {
     const entry = this.debugModes.get(vmId)
@@ -311,8 +629,10 @@ export class DiagnosticBundleService {
     }
 
     const nowMono = monotonicNowMs()
-    if (nowMono >= entry.expiresMonoMs) {
+    if (nowMono >= entry.expiresMonoMs || Date.now() >= entry.expiresAtMs) {
       this.debugModes.delete(vmId)
+      this.persistDebugModes()
+      void this.notifyTargetsImpl(vmId, false, 0).catch(() => {})
       return {
         vmId,
         enabled: false,
@@ -355,34 +675,11 @@ export class DiagnosticBundleService {
       : 0
 
     const ttlSec = ttlMinutes * 60
-
-    const heliosUrl = (process.env.HELIOS_HOST_HTTP_URL || 'http://127.0.0.1:9454').replace(/\/+$/, '')
-    const infiniUrl = (process.env.INFINIGPU_HOST_HTTP_URL || 'http://127.0.0.1:9444').replace(/\/+$/, '')
-
-    const [hyperionSt, heliosSt, infiniSt] = await Promise.all([
-      notifyHyperionDebugTrace(vmId, enabled, ttlSec),
-      notifyHttpDebugTrace(
-        `${heliosUrl}/v1/vms/${encodeURIComponent(vmId)}/debug-trace`,
-        'X-Helios-Secret',
-        process.env.HELIOS_CONTROL_SECRET?.trim() ?? '',
-        { enabled, ttl_sec: ttlSec }
-      ),
-      notifyHttpDebugTrace(
-        `${infiniUrl}/vm/${encodeURIComponent(vmId)}/debug-trace`,
-        'X-InfiniGPU-Secret',
-        (process.env.INFINIGPU_SESSION_SECRET || process.env.TOKENKEY || '').trim(),
-        { enabled, ttl_sec: ttlSec }
-      )
-    ])
-
-    const targetsNotified: DebugModeState['targetsNotified'] = {
-      hyperion: hyperionSt,
-      heliosHost: heliosSt,
-      infiniGpuHost: infiniSt
-    }
+    const targetsNotified = await this.notifyTargetsImpl(vmId, enabled, ttlSec)
 
     if (!enabled) {
       this.debugModes.delete(vmId)
+      this.persistDebugModes()
       return {
         vmId,
         enabled: false,
@@ -400,23 +697,255 @@ export class DiagnosticBundleService {
     const entry: InternalDebugEntry = {
       vmId,
       ttlMinutes,
+      enabledAtMs: nowMs,
+      expiresAtMs,
       enabledAtIso: new Date(nowMs).toISOString(),
       expiresAtIso: new Date(expiresAtMs).toISOString(),
       expiresMonoMs,
       targetsNotified
     }
     this.debugModes.set(vmId, entry)
+    this.persistDebugModes()
 
     return this.getDebugMode(vmId)
   }
 
-  private evictExpiredDebugModes (): void {
+  /**
+   * Reaps all expired Debug Mode entries and sends `enabled: false` to
+   * hyperion / helios-host / infinigpu-host. Called every 60s by the unref'd reaper timer.
+   */
+  public async reapExpiredDebugModes (): Promise<string[]> {
     const nowMono = monotonicNowMs()
+    const nowMs = Date.now()
+    const expiredVmIds: string[] = []
     for (const [vmId, entry] of this.debugModes) {
-      if (nowMono >= entry.expiresMonoMs) {
+      if (nowMono >= entry.expiresMonoMs || nowMs >= entry.expiresAtMs) {
         this.debugModes.delete(vmId)
+        expiredVmIds.push(vmId)
       }
     }
+    if (expiredVmIds.length > 0) {
+      this.persistDebugModes()
+      await Promise.all(
+        expiredVmIds.map(vmId =>
+          this.notifyTargetsImpl(vmId, false, 0).catch(() => ({
+            hyperion: 'error' as const,
+            heliosHost: 'error' as const,
+            infiniGpuHost: 'error' as const
+          }))
+        )
+      )
+    }
+    return expiredVmIds
+  }
+
+  // --------------------------------------------------------------------------
+  // Client Telemetry Snapshot Cache (L4-CLI-01, 10-min RAM TTL) &
+  // Tier 3 Offline Guest Diag Cache (L5-OFFLINE-01, 15-min RAM TTL)
+  // --------------------------------------------------------------------------
+
+  private evictExpiredSnapshots (): void {
+    const now = Date.now()
+    for (const [vmId, snap] of this.clientSnapshots) {
+      if (snap.expiresAtMs <= now) this.clientSnapshots.delete(vmId)
+    }
+    for (const [vmId, diag] of this.offlineGuestDiags) {
+      if (diag.expiresAtMs <= now) this.offlineGuestDiags.delete(vmId)
+    }
+  }
+
+  public storeClientSnapshot (
+    vm: DiagnosticVmContext,
+    rawPayload: unknown
+  ): { accepted: true; expiresAt: string } {
+    const validated = validateClientSnapshotPayload(rawPayload)
+
+    const sanitizer = new DiagnosticSanitizer({
+      vmId: vm.vmId,
+      vmName: vm.vmName,
+      internalName: vm.internalName,
+      nodeId: vm.nodeId,
+      nodeName: vm.nodeName,
+      userId: vm.userId,
+      userEmail: vm.ownerEmail,
+      userName: vm.ownerName,
+      departmentId: vm.departmentId,
+      departmentName: vm.departmentName
+    })
+    const scrubbed = sanitizer.scrubValue(validated)
+
+    const canary = new CanaryScanner({
+      vmId: vm.vmId,
+      vmName: vm.vmName,
+      internalName: vm.internalName,
+      ownerEmail: vm.ownerEmail,
+      ownerName: vm.ownerName,
+      nodeName: vm.nodeName,
+      departmentName: vm.departmentName
+    })
+    const gate = canary.scan([
+      { path: 'client-snapshot.json', content: JSON.stringify(scrubbed) }
+    ])
+    if (!gate.passed) {
+      throw new DiagnosticCanaryBlockedError(gate)
+    }
+
+    const nowMs = Date.now()
+    const expiresAtMs = nowMs + this.clientSnapshotTtlMs
+    const expiresAtIso = new Date(expiresAtMs).toISOString()
+    this.clientSnapshots.set(vm.vmId, {
+      vmId: vm.vmId,
+      snapshot: scrubbed,
+      uploadedAtIso: new Date(nowMs).toISOString(),
+      expiresAtMs,
+      expiresAtIso
+    })
+    return { accepted: true, expiresAt: expiresAtIso }
+  }
+
+  public getClientSnapshot (vmId: string): CachedClientSnapshot | null {
+    const entry = this.clientSnapshots.get(vmId)
+    if (!entry) return null
+    if (entry.expiresAtMs <= Date.now()) {
+      this.clientSnapshots.delete(vmId)
+      return null
+    }
+    return entry
+  }
+
+  public storeOfflineGuestDiag (
+    vm: DiagnosticVmContext,
+    rawPayload: unknown
+  ): {
+    accepted: true
+    os: string
+    checksMergedCount: number
+    expiresAt: string
+    canaryGate: CanaryGateReport
+  } {
+    if (!rawPayload || typeof rawPayload !== 'object' || Array.isArray(rawPayload)) {
+      throw new DiagnosticValidationError('Offline guest diagnostic payload must be a JSON object')
+    }
+
+    const serializedRaw = JSON.stringify(rawPayload)
+    const rawBytes = Buffer.byteLength(serializedRaw, 'utf8')
+    if (rawBytes > MAX_OFFLINE_GUEST_DIAG_BYTES) {
+      throw new DiagnosticPayloadTooLargeError(MAX_OFFLINE_GUEST_DIAG_BYTES)
+    }
+
+    const canary = new CanaryScanner({
+      vmId: vm.vmId,
+      vmName: vm.vmName,
+      internalName: vm.internalName,
+      ownerEmail: vm.ownerEmail,
+      ownerName: vm.ownerName,
+      nodeName: vm.nodeName,
+      departmentName: vm.departmentName
+    })
+
+    // Stage A (Fail-Closed): Reject uploaded guest JSON immediately if ANY PII/secret is present!
+    const rawGate = canary.scan([{ path: 'offline-guest-diag.json', content: serializedRaw }])
+    if (!rawGate.passed) {
+      debug.warn(
+        `Fail-closed Canary Gate BLOCKED offline-guest-diag upload: ` +
+        `hits=${rawGate.hitsCount} categories=${rawGate.categoriesHit.join(',')}`
+      )
+      throw new DiagnosticCanaryBlockedError(rawGate)
+    }
+
+    const obj = rawPayload as Record<string, unknown>
+    const nestedChecks =
+      obj.checks && typeof obj.checks === 'object' && !Array.isArray(obj.checks)
+        ? (obj.checks as Record<string, unknown>)
+        : {}
+
+    const osRaw = typeof obj.os === 'string' && obj.os.trim() ? obj.os.trim().slice(0, 64) : (vm.os || 'unknown')
+    const osVersionRaw = typeof obj.os_version === 'string' && obj.os_version.trim()
+      ? obj.os_version.trim().slice(0, 64)
+      : 'unknown'
+
+    const extracted: Record<string, EvidenceValue> = {}
+    for (const [key, expectedType] of Object.entries(OFFLINE_GUEST_ALLOWED_CHECK_KEYS)) {
+      const val = key in nestedChecks ? nestedChecks[key] : obj[key]
+      if (val === undefined || val === null) continue
+      if (expectedType === 'number' && typeof val === 'number' && Number.isFinite(val)) {
+        extracted[key] = val
+      } else if (expectedType === 'boolean' && typeof val === 'boolean') {
+        extracted[key] = val
+      } else if (expectedType === 'string' && typeof val === 'string') {
+        extracted[key] = val.trim().slice(0, 128)
+      }
+    }
+
+    const checksMergedCount = Object.keys(extracted).length
+    if (checksMergedCount === 0) {
+      throw new DiagnosticValidationError('Offline guest diagnostic payload contained no recognized allowlisted checks')
+    }
+
+    // Stage B: Unconditionally pass every extracted byte through Host Stages 2-4 Zero-PII Sanitizer
+    const sanitizer = new DiagnosticSanitizer({
+      vmId: vm.vmId,
+      vmName: vm.vmName,
+      internalName: vm.internalName,
+      nodeId: vm.nodeId,
+      nodeName: vm.nodeName,
+      userId: vm.userId,
+      userEmail: vm.ownerEmail,
+      userName: vm.ownerName,
+      departmentId: vm.departmentId,
+      departmentName: vm.departmentName
+    })
+    const scrubbedChecks = sanitizer.scrubValue(extracted)
+    const scrubbedOs = sanitizer.scrubString(osRaw, 'os')
+    const scrubbedOsVersion = sanitizer.scrubString(osVersionRaw, 'os_version')
+
+    // Stage C: Final Canary Gate verification on the scrubbed merged object before caching
+    const finalGate = canary.scan([
+      {
+        path: 'offline-guest-diag.json',
+        content: JSON.stringify({
+          os: scrubbedOs,
+          os_version: scrubbedOsVersion,
+          checks: scrubbedChecks
+        })
+      }
+    ])
+    if (!finalGate.passed) {
+      throw new DiagnosticCanaryBlockedError(finalGate)
+    }
+
+    const nowMs = Date.now()
+    const expiresAtMs = nowMs + this.offlineGuestDiagTtlMs
+    const expiresAtIso = new Date(expiresAtMs).toISOString()
+
+    this.offlineGuestDiags.set(vm.vmId, {
+      vmId: vm.vmId,
+      os: scrubbedOs,
+      osVersion: scrubbedOsVersion,
+      checks: scrubbedChecks,
+      checksCount: checksMergedCount,
+      uploadedAtIso: new Date(nowMs).toISOString(),
+      expiresAtMs,
+      expiresAtIso
+    })
+
+    return {
+      accepted: true,
+      os: scrubbedOs,
+      checksMergedCount,
+      expiresAt: expiresAtIso,
+      canaryGate: finalGate
+    }
+  }
+
+  public getOfflineGuestDiag (vmId: string): CachedOfflineGuestDiag | null {
+    const entry = this.offlineGuestDiags.get(vmId)
+    if (!entry) return null
+    if (entry.expiresAtMs <= Date.now()) {
+      this.offlineGuestDiags.delete(vmId)
+      return null
+    }
+    return entry
   }
 
   // --------------------------------------------------------------------------
@@ -488,9 +1017,20 @@ export class DiagnosticBundleService {
     // Dynamic canaries registered during collection (e.g. short-lived InfiniGPU probe ticket)
     const mintedTickets: string[] = []
     const sharedState: NonNullable<DiagnosticRunOptions['sharedState']> = {}
+    const debugStateBefore = this.getDebugMode(vm.vmId)
+    const clientSnapshot = options.clientSnapshot !== undefined
+      ? options.clientSnapshot
+      : this.getClientSnapshot(vm.vmId)
+    const offlineGuestDiag = options.offlineGuestDiag !== undefined
+      ? options.offlineGuestDiag
+      : this.getOfflineGuestDiag(vm.vmId)
 
     const collectorOptions: DiagnosticRunOptions = {
       ...options,
+      includeActiveProbes: options.includeActiveProbes !== false,
+      debugModeActive: options.debugModeActive ?? debugStateBefore.enabled,
+      clientSnapshot,
+      offlineGuestDiag,
       sharedState,
       registerDynamicCanary: (secret: string) => {
         if (secret && !mintedTickets.includes(secret)) {
@@ -625,6 +1165,8 @@ export class DiagnosticBundleService {
       generated_date_utc: generatedDateUtc,
       overall_status: overallStatus,
       counts: totalCounts,
+      client_snapshot_present: clientSnapshot !== null,
+      offline_guest_diag_present: offlineGuestDiag !== null,
       subject: sanitizedSubject,
       root_causes: sanitizedRootCauses,
       standalone_findings: sanitizedStandalone,
@@ -735,7 +1277,9 @@ export class DiagnosticBundleService {
       files,
       archiveSizeBytes: archiveBuffer.length,
       archiveSha256,
-      downloadFilename
+      downloadFilename,
+      clientSnapshotPresent: clientSnapshot !== null,
+      offlineGuestDiagPresent: offlineGuestDiag !== null
     }
 
     this.storeBundleInCache({

@@ -50,7 +50,9 @@ interface InfiniGpuTelemetryPayload {
 async function fetchInfiniGpuJson (
   baseUrl: string,
   route: string,
-  timeoutMs = 2000
+  timeoutMs = 2000,
+  method: 'GET' | 'POST' = 'GET',
+  body?: Record<string, unknown>
 ): Promise<{ ok: boolean; status: number; data?: unknown; error?: string }> {
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), timeoutMs)
@@ -59,11 +61,15 @@ async function fetchInfiniGpuJson (
   if (secret) {
     headers['X-InfiniGPU-Secret'] = secret
   }
+  if (body) {
+    headers['Content-Type'] = 'application/json'
+  }
 
   try {
     const res = await fetch(`${baseUrl}${route}`, {
-      method: 'GET',
+      method,
       headers,
+      body: body ? JSON.stringify(body) : undefined,
       signal: controller.signal
     })
     const text = await res.text()
@@ -108,14 +114,29 @@ export async function collectL4InfiniGpu (
   const isInfiniGpuVm = protocol === 'infinigpu'
   const isRunning = vm.status.toLowerCase() === 'running'
 
-  // 1. L4-HOST-01: infinigpu-host /health & /telemetry
+  // 1. L4-HOST-01: infinigpu-host /health, /telemetry & /diag/gpu-caps
   let telemetry: InfiniGpuTelemetryPayload | null = null
+  let gpuCaps: Record<string, unknown> | null = null
+  let infiniReachable = false
   {
     const t0 = Date.now()
-    const [health, telem] = await Promise.all([
+    const [health, telem, capsRes] = await Promise.all([
       fetchInfiniGpuJson(baseUrl, '/health'),
-      fetchInfiniGpuJson(baseUrl, '/telemetry')
+      fetchInfiniGpuJson(baseUrl, '/telemetry'),
+      fetchInfiniGpuJson(baseUrl, '/diag/gpu-caps')
     ])
+
+    if (capsRes.ok && capsRes.data && typeof capsRes.data === 'object') {
+      gpuCaps = capsRes.data as Record<string, unknown>
+      if (options.sharedState) {
+        if (typeof gpuCaps.version === 'string' && gpuCaps.version) {
+          options.sharedState.infiniGpuVersion = gpuCaps.version
+        }
+        if (typeof gpuCaps.proto_ver === 'number' && gpuCaps.proto_ver > 0) {
+          options.sharedState.infiniGpuProtoVer = gpuCaps.proto_ver
+        }
+      }
+    }
 
     if (!health.ok) {
       checks.push({
@@ -138,6 +159,7 @@ export async function collectL4InfiniGpu (
         durationMs: Date.now() - t0
       })
     } else {
+      infiniReachable = true
       telemetry = (telem.ok && telem.data && typeof telem.data === 'object')
         ? (telem.data as InfiniGpuTelemetryPayload)
         : null
@@ -161,6 +183,7 @@ export async function collectL4InfiniGpu (
           infinigpu_reachable: true,
           health_http_status: health.status,
           telemetry_ok: telem.ok,
+          gpu_caps_ok: gpuCaps !== null,
           host_gpus: Number(healthObj.gpus ?? telemetry?.gpus?.length ?? 0),
           active_sessions_total: sessions.length,
           vm_active_sessions: vmSessions.length,
@@ -173,26 +196,40 @@ export async function collectL4InfiniGpu (
     }
   }
 
-  // 2. L4-ENC-01: Hardware Encoder (NVENC / VA-API vs Software Fallback)
+  // 2. L4-ENC-01: Hardware Encoder (NVENC / VA-API vs Software Fallback, enriched by /diag/gpu-caps)
   {
     const t0 = Date.now()
-    if (!telemetry?.encoder_stats) {
+    const enc = telemetry?.encoder_stats
+    if (!enc && !gpuCaps) {
       checks.push({
         id: 'L4-ENC-01',
         layer: 'L4',
         title: 'Hardware Video Encoder (NVENC / VA-API)',
         status: 'skip',
         severity: 'info',
-        summary: 'Telemetría encoder_stats no disponible en infinigpu-host.',
-        evidence: { encoder_stats_available: false },
+        summary: 'Telemetría encoder_stats y /diag/gpu-caps no disponibles en infinigpu-host.',
+        evidence: { encoder_stats_available: false, gpu_caps_available: false },
         durationMs: Date.now() - t0
       })
     } else {
-      const enc = telemetry.encoder_stats
-      const backendName = String(enc.backend ?? 'unknown')
+      const nvencAvailable = Boolean(gpuCaps?.nvenc_available ?? enc?.nvenc_active ?? false)
+      const vaapiAvailable = Boolean(gpuCaps?.vaapi_available ?? enc?.vaapi_active ?? false)
+      const rawBackend = String(enc?.backend ?? gpuCaps?.encoder_backend ?? gpuCaps?.preferred_encoder ?? 'unknown')
+      const backendName =
+        rawBackend && rawBackend !== 'unknown'
+          ? rawBackend
+          : nvencAvailable
+            ? 'nvenc'
+            : vaapiAvailable
+              ? 'vaapi'
+              : gpuCaps
+                ? 'software'
+                : 'unknown'
+
       const swFallback =
-        enc.software_fallback === true ||
-        enc.hw_enabled === false ||
+        enc?.software_fallback === true ||
+        enc?.hw_enabled === false ||
+        (gpuCaps !== null && !nvencAvailable && !vaapiAvailable) ||
         /soft|x264|raw|cpu/i.test(backendName)
 
       checks.push({
@@ -203,18 +240,178 @@ export async function collectL4InfiniGpu (
         severity: swFallback ? 'warning' : 'info',
         summary: swFallback
           ? `Codificador en fallback por software (${backendName}); NVENC/VA-API deshabilitado o degradado.`
-          : `Codificador hardware operativo (${backendName}, frames=${enc.frames_encoded ?? 0}).`,
+          : `Codificador hardware operativo (${backendName}, nvenc=${nvencAvailable}, vaapi=${vaapiAvailable}, frames=${enc?.frames_encoded ?? 0}).`,
         evidence: {
           encoder_backend: backendName,
+          nvenc_available: nvencAvailable,
+          vaapi_available: vaapiAvailable,
+          gpu_caps_available: gpuCaps !== null,
           software_fallback: swFallback,
-          frames_encoded: Number(enc.frames_encoded ?? 0),
-          avg_encode_us: Number(enc.avg_encode_us ?? 0)
+          frames_encoded: Number(enc?.frames_encoded ?? 0),
+          avg_encode_us: Number(enc?.avg_encode_us ?? 0)
         },
         recommendation: swFallback
           ? 'Revisar librerías NVENC staged o drivers VA-API (mesa-va-drivers / intel-media-va-driver-non-free).'
           : undefined,
         durationMs: Date.now() - t0
       })
+    }
+  }
+
+  // 2b. L4-ENC-02: Isolated __diag_ephemeral__ active probe (zero-reorder/HPRS/audio/input)
+  {
+    const t0 = Date.now()
+    if (options.includeActiveProbes === false) {
+      checks.push({
+        id: 'L4-ENC-02',
+        layer: 'L4',
+        title: 'InfiniGPU Ephemeral Active Probe (Encoder / HPRS / Audio / Input)',
+        status: 'skip',
+        severity: 'info',
+        summary: 'Sondas activas deshabilitadas (`includeActiveProbes=false`).',
+        evidence: { active_probes_enabled: false },
+        durationMs: Date.now() - t0
+      })
+    } else if (!infiniReachable) {
+      checks.push({
+        id: 'L4-ENC-02',
+        layer: 'L4',
+        title: 'InfiniGPU Ephemeral Active Probe (Encoder / HPRS / Audio / Input)',
+        status: 'skip',
+        severity: 'info',
+        summary: 'infinigpu-host inalcanzable; sonda activa omitida.',
+        evidence: { infinigpu_reachable: false },
+        durationMs: Date.now() - t0
+      })
+    } else {
+      const probeRes = await fetchInfiniGpuJson(
+        baseUrl,
+        '/diag/active-probe',
+        3000,
+        'POST',
+        { vm_id: '__diag_ephemeral__' }
+      )
+      if (probeRes.status === 404 || probeRes.status === 405) {
+        checks.push({
+          id: 'L4-ENC-02',
+          layer: 'L4',
+          title: 'InfiniGPU Ephemeral Active Probe (Encoder / HPRS / Audio / Input)',
+          status: 'skip',
+          severity: 'info',
+          summary: 'Endpoint /diag/active-probe no soportado en esta versión de infinigpu-host.',
+          evidence: { endpoint_supported: false, http_status: probeRes.status },
+          durationMs: Date.now() - t0
+        })
+      } else if (!probeRes.ok || !probeRes.data || typeof probeRes.data !== 'object') {
+        checks.push({
+          id: 'L4-ENC-02',
+          layer: 'L4',
+          title: 'InfiniGPU Ephemeral Active Probe (Encoder / HPRS / Audio / Input)',
+          status: 'fail',
+          severity: 'critical',
+          summary: `Sonda activa InfiniGPU falló (${probeRes.error ?? `HTTP ${probeRes.status}`}).`,
+          evidence: { endpoint_supported: true, http_status: probeRes.status, probe_ok: false },
+          durationMs: Date.now() - t0
+        })
+      } else {
+        const p = probeRes.data as Record<string, unknown>
+        const probeOk = p.ok !== false
+        const zeroReorderOk = p.zero_reorder_ok !== false
+        const hprsOk = (p.hprs_socket_ok ?? p.hprs_ok) !== false
+        const audioOk = (p.audio_align_ok ?? p.audio_ok) !== false
+        const inputOk = (p.input_clamp_ok ?? p.input_ok) !== false
+        const viewerVramZeroOk = p.viewer_vram_zero_ok !== false
+        const allOk = probeOk && zeroReorderOk && hprsOk && audioOk && inputOk && viewerVramZeroOk
+        const status = !probeOk ? 'fail' : (!allOk ? 'warn' : 'pass')
+
+        checks.push({
+          id: 'L4-ENC-02',
+          layer: 'L4',
+          title: 'InfiniGPU Ephemeral Active Probe (Encoder / HPRS / Audio / Input)',
+          status,
+          severity: status === 'fail' ? 'critical' : status === 'warn' ? 'warning' : 'info',
+          summary: allOk
+            ? `Sonda activa __diag_ephemeral__ OK (backend=${String(p.encoder_backend ?? 'hw')}, zero_reorder=${zeroReorderOk}, hprs=${hprsOk}, audio=${audioOk}, input=${inputOk}).`
+            : `Anomalía en sonda activa InfiniGPU (ok=${probeOk}, zero_reorder=${zeroReorderOk}, hprs=${hprsOk}, audio=${audioOk}, input=${inputOk}).`,
+          evidence: {
+            endpoint_supported: true,
+            probe_ok: probeOk,
+            encoder_backend: String(p.encoder_backend ?? 'unknown'),
+            zero_reorder_ok: zeroReorderOk,
+            hprs_ok: hprsOk,
+            audio_ok: audioOk,
+            input_ok: inputOk,
+            viewer_vram_zero_ok: viewerVramZeroOk,
+            encode_us: Number(p.encode_us ?? 0) || 0,
+            probe_duration_ms: Number(p.duration_ms ?? (Date.now() - t0)) || 0
+          },
+          durationMs: Date.now() - t0
+        })
+      }
+    }
+  }
+
+  // 2c. L4-TRACE-01: infinigpu-host /vm/:id/debug-trace (when Debug Mode is active)
+  {
+    const t0 = Date.now()
+    if (!options.debugModeActive || !infiniReachable) {
+      checks.push({
+        id: 'L4-TRACE-01',
+        layer: 'L4',
+        title: 'InfiniGPU Host Debug Trace (/vm/:id/debug-trace)',
+        status: 'skip',
+        severity: 'info',
+        summary: !options.debugModeActive
+          ? 'Debug Mode inactivo; traza de infinigpu-host omitida.'
+          : 'infinigpu-host inalcanzable; traza omitida.',
+        evidence: { debug_mode_active: Boolean(options.debugModeActive), infinigpu_reachable: infiniReachable },
+        durationMs: Date.now() - t0
+      })
+    } else {
+      const traceRes = await fetchInfiniGpuJson(baseUrl, `/vm/${encodeURIComponent(vm.vmId)}/debug-trace`, 2000)
+      if (traceRes.status === 404 || traceRes.status === 405) {
+        checks.push({
+          id: 'L4-TRACE-01',
+          layer: 'L4',
+          title: 'InfiniGPU Host Debug Trace (/vm/:id/debug-trace)',
+          status: 'skip',
+          severity: 'info',
+          summary: 'Endpoint /vm/:id/debug-trace no soportado en esta versión de infinigpu-host.',
+          evidence: { endpoint_supported: false, http_status: traceRes.status },
+          durationMs: Date.now() - t0
+        })
+      } else if (!traceRes.ok || !traceRes.data || typeof traceRes.data !== 'object') {
+        checks.push({
+          id: 'L4-TRACE-01',
+          layer: 'L4',
+          title: 'InfiniGPU Host Debug Trace (/vm/:id/debug-trace)',
+          status: 'warn',
+          severity: 'warning',
+          summary: `No se pudo leer debug-trace de infinigpu-host (${traceRes.error ?? `HTTP ${traceRes.status}`}).`,
+          evidence: { http_status: traceRes.status },
+          durationMs: Date.now() - t0
+        })
+      } else {
+        const d = traceRes.data as Record<string, unknown>
+        const events = Array.isArray(d.events) ? d.events : (Array.isArray(d.entries) ? d.entries : [])
+        const encErrors = Number(d.encode_errors ?? d.error_count ?? 0) || 0
+        checks.push({
+          id: 'L4-TRACE-01',
+          layer: 'L4',
+          title: 'InfiniGPU Host Debug Trace (/vm/:id/debug-trace)',
+          status: encErrors > 0 ? 'warn' : 'pass',
+          severity: encErrors > 0 ? 'warning' : 'info',
+          summary: `Traza InfiniGPU recolectada (${events.length} entradas, encode_errors=${encErrors}).`,
+          evidence: {
+            trace_enabled: Boolean(d.enabled ?? true),
+            trace_entries_count: events.length,
+            encode_errors: encErrors,
+            dropped_frames: Number(d.dropped_frames ?? 0) || 0,
+            ttl_remaining_sec: Number(d.ttl_remaining_sec ?? 0) || 0
+          },
+          durationMs: Date.now() - t0
+        })
+      }
     }
   }
 
@@ -395,6 +592,78 @@ export async function collectL4InfiniGpu (
       } finally {
         getInfiniGpuSessionManager().revokeSession(session.ticket)
       }
+    }
+  }
+
+  // 5. L4-CLI-01: Cached Client Telemetry Snapshot (uploaded via POST /vms/:id/client-snapshot, 10-min TTL)
+  {
+    const t0 = Date.now()
+    const cachedSnap = options.clientSnapshot
+    if (!cachedSnap) {
+      checks.push({
+        id: 'L4-CLI-01',
+        layer: 'L4',
+        title: 'InfiniGPU Client Telemetry Snapshot (Decoder / RTT / Pacer)',
+        status: 'skip',
+        severity: 'info',
+        summary: 'No se recibió snapshot de telemetría del cliente en los últimos 10 minutos.',
+        evidence: { client_snapshot_present: false },
+        durationMs: Date.now() - t0
+      })
+    } else {
+      const s = cachedSnap.snapshot
+      const hostProto = options.sharedState?.infiniGpuProtoVer ?? 0
+      const protoMismatch = hostProto > 0 && s.protocol_version > 0 && hostProto !== s.protocol_version
+      const failCond = protoMismatch || s.trapped_frames > 10 || s.p_frame_drops > 20
+      const warnCond =
+        !failCond &&
+        (!s.hwdec_active ||
+          !s.pacer_wired ||
+          s.rtt_p95_ms > 100 ||
+          s.decode_p95_ms > 25 ||
+          s.audio_underruns > 5 ||
+          s.usb_err > 0 ||
+          s.trapped_frames > 0 ||
+          s.p_frame_drops > 0)
+      const status = failCond ? 'fail' : warnCond ? 'warn' : 'pass'
+
+      checks.push({
+        id: 'L4-CLI-01',
+        layer: 'L4',
+        title: 'InfiniGPU Client Telemetry Snapshot (Decoder / RTT / Pacer)',
+        status,
+        severity: status === 'fail' ? 'critical' : status === 'warn' ? 'warning' : 'info',
+        summary: protoMismatch
+          ? `Versión de protocolo del cliente (v${s.protocol_version}) difiere de infinigpu-host (v${hostProto}).`
+          : failCond
+            ? `Degradación severa reportada por cliente ${s.client_type}/${s.client_os} (trapped_frames=${s.trapped_frames}, p_frame_drops=${s.p_frame_drops}).`
+            : `Cliente ${s.client_type} v${s.client_version} (${s.client_os}, dec=${s.decoder_backend}, hwdec=${s.hwdec_active}, RTT p95=${s.rtt_p95_ms}ms, FPS=${s.fps}).`,
+        evidence: {
+          client_snapshot_present: true,
+          client_type: s.client_type,
+          client_os: s.client_os,
+          client_version: s.client_version,
+          protocol_version: s.protocol_version,
+          protocol_mismatch: protoMismatch,
+          decoder_backend: s.decoder_backend,
+          hwdec_active: s.hwdec_active,
+          cuvid_pipe_enabled: s.cuvid_pipe_enabled,
+          rtt_p50_ms: s.rtt_p50_ms,
+          rtt_p95_ms: s.rtt_p95_ms,
+          jitter_ms: s.jitter_ms,
+          decode_p95_ms: s.decode_p95_ms,
+          trapped_frames: s.trapped_frames,
+          p_frame_drops: s.p_frame_drops,
+          pacer_wired: s.pacer_wired,
+          audio_underruns: s.audio_underruns,
+          fps: s.fps,
+          usb_err: s.usb_err
+        },
+        recommendation: status !== 'pass'
+          ? 'Revisar decodificador hardware del cliente, red/RTT o paridad de versión con infinigpu-host.'
+          : undefined,
+        durationMs: Date.now() - t0
+      })
     }
   }
 

@@ -1,3 +1,7 @@
+import * as fs from 'fs'
+import * as os from 'os'
+import * as path from 'path'
+import { execFileSync } from 'child_process'
 import express from 'express'
 import request from 'supertest'
 import {
@@ -14,6 +18,10 @@ import {
 import { DiagnosticCorrelator } from '@services/diagnostics/DiagnosticCorrelator'
 import { DiagnosticSanitizer } from '@services/diagnostics/DiagnosticSanitizer'
 import { SummaryRenderer } from '@services/diagnostics/SummaryRenderer'
+import { collectL1Host } from '@services/diagnostics/collectors/L1HostCollector'
+import { parseHau0Header } from '@services/diagnostics/collectors/L2VmmCollector'
+import { collectL4InfiniGpu } from '@services/diagnostics/collectors/L4InfiniGpuCollector'
+import { collectL5Guest } from '@services/diagnostics/collectors/L5GuestCollector'
 import {
   HELIOS_SHM_MAGIC_U32,
   HSB_DEFAULT_BASE,
@@ -690,5 +698,455 @@ describe('DiagnosticBundleService & Express Routes (Fail-Closed 422, Download, D
     expect(dbgDisable.body.enabled).toBe(false)
 
     svc.dispose()
+  })
+})
+
+describe('Phase 2 & Phase 3 Diagnostics (Netns Orphan, Client Snapshot, Offline Guest Merge, Debug Persistence/Reaper, diag-verify CLI)', () => {
+  const mockMachineRecord = {
+    id: SAMPLE_VM.vmId,
+    name: SAMPLE_VM.vmName,
+    internalName: SAMPLE_VM.internalName,
+    status: SAMPLE_VM.status,
+    os: SAMPLE_VM.os,
+    cpuCores: SAMPLE_VM.cpuCores,
+    ramGB: SAMPLE_VM.ramGB,
+    diskSizeGB: SAMPLE_VM.diskSizeGB,
+    userId: SAMPLE_VM.userId,
+    nodeId: SAMPLE_VM.nodeId,
+    departmentId: SAMPLE_VM.departmentId,
+    configuration: SAMPLE_VM.configuration,
+    user: { email: SAMPLE_VM.ownerEmail, firstName: 'Alice', lastName: 'Smith' },
+    node: { name: SAMPLE_VM.nodeName },
+    department: { name: SAMPLE_VM.departmentName }
+  }
+
+  test('L1-NET-01 flags FAIL when fresh daemon-meta.json has diverging netns_inode/pidns_inode (service:backend orphan) and emits L1-OS-02/L1-OS-04', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'infinibay-l1-netns-'))
+    const infiniMetaPath = path.join(tmpDir, 'infinigpu-meta.json')
+    const heliosMetaPath = path.join(tmpDir, 'helios-meta.json')
+    const prevInfiniPath = process.env.INFINIGPU_DAEMON_META_PATH
+    const prevHeliosPath = process.env.HELIOS_DAEMON_META_PATH
+
+    try {
+      const nowSec = Math.floor(Date.now() / 1000)
+      fs.writeFileSync(
+        infiniMetaPath,
+        JSON.stringify({
+          netns_inode: 9999999991,
+          pidns_inode: 9999999992,
+          ts_unix: nowSec,
+          fd_count: 42,
+          proto_ver: 2
+        })
+      )
+      fs.writeFileSync(
+        heliosMetaPath,
+        JSON.stringify({
+          netns_inode: 9999999993,
+          pidns_inode: 9999999994,
+          ts_unix: nowSec,
+          fd_count: 30,
+          proto_ver: 1
+        })
+      )
+      process.env.INFINIGPU_DAEMON_META_PATH = infiniMetaPath
+      process.env.HELIOS_DAEMON_META_PATH = heliosMetaPath
+
+      const checks = await collectL1Host(SAMPLE_VM)
+      const netCheck = checks.find(c => c.id === 'L1-NET-01')
+      const osCapsCheck = checks.find(c => c.id === 'L1-OS-02')
+      const fdCheck = checks.find(c => c.id === 'L1-OS-04')
+
+      expect(netCheck).toBeDefined()
+      expect(netCheck?.status).toBe('fail')
+      expect(netCheck?.evidence.netns_match_infinigpu).toBe(false)
+      expect(netCheck?.evidence.pidns_match_infinigpu).toBe(false)
+      expect(netCheck?.evidence.netns_match_helios).toBe(false)
+      expect(netCheck?.evidence.infinigpu_fd_count).toBe(42)
+      expect(netCheck?.evidence.infinigpu_proto_ver).toBe(2)
+
+      expect(osCapsCheck).toBeDefined()
+      expect(typeof osCapsCheck?.evidence.cap_sys_nice).toBe('boolean')
+      expect(typeof osCapsCheck?.evidence.vm_max_map_count).toBe('number')
+
+      expect(fdCheck).toBeDefined()
+      expect(Number(fdCheck?.evidence.open_fd_count)).toBeGreaterThan(0)
+    } finally {
+      if (prevInfiniPath === undefined) delete process.env.INFINIGPU_DAEMON_META_PATH
+      else process.env.INFINIGPU_DAEMON_META_PATH = prevInfiniPath
+      if (prevHeliosPath === undefined) delete process.env.HELIOS_DAEMON_META_PATH
+      else process.env.HELIOS_DAEMON_META_PATH = prevHeliosPath
+      fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  test('L2 parseHau0Header parses HAU0 magic, sample rate, channels, and overrun detection from header only', () => {
+    const hdr = Buffer.alloc(0x160, 0)
+    hdr.writeUInt32LE(0x48415530, 0x00) // "HAU0"
+    hdr.writeUInt32LE(1, 0x04) // version 1
+    hdr.writeUInt32LE(3, 0x08) // playback + capture active
+    hdr.writeUInt32LE(48000, 0x10)
+    hdr.writeUInt32LE(2, 0x14)
+    hdr.writeBigUInt64LE(BigInt(0x20000), 0x28)
+    hdr.writeBigUInt64LE(BigInt(0x25000), 0x40) // write_pos
+    hdr.writeBigUInt64LE(BigInt(0x1000), 0x80) // read_pos -> buffered 0x24000 > 0x20000 (overrun!)
+    hdr.writeUInt32LE(48000, 0xc0)
+    hdr.writeUInt32LE(1, 0xc4)
+    hdr.writeBigUInt64LE(BigInt(0x20000), 0xd8)
+    hdr.writeBigUInt64LE(BigInt(4096), 0x100)
+    hdr.writeBigUInt64LE(BigInt(4096), 0x140)
+
+    const parsed = parseHau0Header(hdr)
+    expect(parsed.magicOk).toBe(true)
+    expect(parsed.pbSampleRate).toBe(48000)
+    expect(parsed.pbChannels).toBe(2)
+    expect(parsed.pbOverrun).toBe(true)
+    expect(parsed.capSampleRate).toBe(48000)
+    expect(parsed.capChannels).toBe(1)
+    expect(parsed.capOverrun).toBe(false)
+    expect(parsed.shutdownFlag).toBe(false)
+  })
+
+  test('POST /vms/:id/client-snapshot validates allowlist and merges telemetry into L4-CLI-01 on run', async () => {
+    const svc = new DiagnosticBundleService({
+      minRunIntervalMs: 0,
+      disableDebugStatePersistence: true,
+      collectors: {
+        L1: makePassCollector('L1', 'L1-OS-01'),
+        L2: makePassCollector('L2', 'L2-VMM-01'),
+        L3: makePassCollector('L3', 'L3-HOST-01'),
+        L4: async (vm, opts) => {
+          const all = await collectL4InfiniGpu(vm, { ...opts, includeHeadlessProbe: false, includeActiveProbes: false })
+          return all.filter(c => c.id === 'L4-CLI-01')
+        },
+        L5: makePassCollector('L5', 'L5-HB-01'),
+        L6: makePassCollector('L6', 'L6-DB-01')
+      }
+    })
+
+    ;(verifyRequestAuth as jest.Mock).mockResolvedValue({ user: { id: 'admin-1' } })
+    ;(prisma.machine.findFirst as jest.Mock).mockResolvedValue(mockMachineRecord)
+
+    const app = express()
+    app.use(express.json())
+    app.use('/api/diagnostics', createDiagnosticsRouter(() => svc))
+
+    // Reject unknown field (strict allowlist)
+    const badRes = await request(app)
+      .post(`/api/diagnostics/vms/${SAMPLE_VM.vmId}/client-snapshot`)
+      .send({ client_type: 'gpui', evil_extra_field: 'nope' })
+    expect(badRes.status).toBe(400)
+
+    // Accept valid Zero-PII client telemetry
+    const okRes = await request(app)
+      .post(`/api/diagnostics/vms/${SAMPLE_VM.vmId}/client-snapshot`)
+      .send({
+        client_type: 'gpui',
+        client_os: 'linux',
+        client_version: '0.4.2',
+        protocol_version: 1,
+        decoder_backend: 'nvdec',
+        hwdec_active: true,
+        cuvid_pipe_enabled: true,
+        rtt_p50_ms: 4.2,
+        rtt_p95_ms: 9.8,
+        jitter_ms: 1.1,
+        decode_p95_ms: 3.4,
+        trapped_frames: 0,
+        p_frame_drops: 0,
+        pacer_wired: true,
+        audio_underruns: 0,
+        fps: 60,
+        usb_err: 0
+      })
+    expect(okRes.status).toBe(200)
+    expect(okRes.body.accepted).toBe(true)
+    expect(typeof okRes.body.expiresAt).toBe('string')
+
+    // Run diagnostics and confirm L4-CLI-01 merged + clientSnapshotPresent === true
+    const runRes = await request(app)
+      .post(`/api/diagnostics/vms/${SAMPLE_VM.vmId}/run`)
+      .send({ includeHeadlessProbe: false, includeActiveProbes: false })
+    expect(runRes.status).toBe(200)
+    expect(runRes.body.clientSnapshotPresent).toBe(true)
+    expect(runRes.body.offlineGuestDiagPresent).toBe(false)
+
+    const l4Layer = (runRes.body.layers as LayerReport[]).find(l => l.layer === 'L4')
+    const cliCheck = l4Layer?.checks.find(c => c.id === 'L4-CLI-01')
+    expect(cliCheck).toBeDefined()
+    expect(cliCheck?.status).toBe('pass')
+    expect(cliCheck?.evidence.client_snapshot_present).toBe(true)
+    expect(cliCheck?.evidence.decoder_backend).toBe('nvdec')
+    expect(cliCheck?.evidence.fps).toBe(60)
+
+    svc.dispose()
+  })
+
+  test('POST /vms/:id/offline-guest-diag merges clean report into L5-OFFLINE-01 + RC-01, and blocks planted PII with fail-closed 422', async () => {
+    const svc = new DiagnosticBundleService({
+      minRunIntervalMs: 0,
+      disableDebugStatePersistence: true,
+      collectors: {
+        L1: makePassCollector('L1', 'L1-OS-01'),
+        L2: makePassCollector('L2', 'L2-VMM-01'),
+        L3: makePassCollector('L3', 'L3-HOST-01'),
+        L4: makePassCollector('L4', 'L4-HOST-01'),
+        L5: async (vm, opts) => {
+          const all = await collectL5Guest(vm, { ...opts, includeGuestProbe: false })
+          return all.filter(c => c.id === 'L5-OFFLINE-01')
+        },
+        L6: makePassCollector('L6', 'L6-DB-01')
+      }
+    })
+
+    ;(verifyRequestAuth as jest.Mock).mockResolvedValue({ user: { id: 'admin-1' } })
+    ;(prisma.machine.findFirst as jest.Mock).mockResolvedValue(mockMachineRecord)
+
+    const app = express()
+    app.use(express.json())
+    app.use('/api/diagnostics', createDiagnosticsRouter(() => svc))
+
+    // 1. Fail-closed 422 when PII (email + Windows user path) is planted inside uploaded JSON!
+    const piiRes = await request(app)
+      .post(`/api/diagnostics/vms/${SAMPLE_VM.vmId}/offline-guest-diag`)
+      .send({
+        os: 'windows',
+        checks: {
+          viosock_pnp_err: 0,
+          wsp_service_state: 'running',
+          leaked_note: 'user alice.leaked@secret-corp.example at C:\\Users\\AliceSecret\\Desktop'
+        }
+      })
+    expect(piiRes.status).toBe(422)
+    expect(piiRes.body.code).toBe('DIAGNOSTIC_SANITIZATION_GATE_BLOCKED')
+    expect(piiRes.body.canaryGate.passed).toBe(false)
+    expect(piiRes.body.canaryGate.categoriesHit).toEqual(expect.arrayContaining(['email', 'home_user_path']))
+    expect(JSON.stringify(piiRes.body)).not.toContain('alice.leaked@secret-corp.example')
+
+    // 2. Clean Tier 3 Windows offline report with viosock PnP error 10 + stopped VirtioSocketWSP
+    const uploadRes = await request(app)
+      .post(`/api/diagnostics/vms/${SAMPLE_VM.vmId}/offline-guest-diag`)
+      .send({
+        schema_version: 'infinibay.guest-diag.v1',
+        os: 'windows',
+        os_version: '10.0.22631',
+        checks: {
+          viosock_pnp_err: 10,
+          wsp_service_state: 'stopped',
+          infiniservice_depends_on_wsp: false,
+          helios_shm_driver: 'helios_shm.sys',
+          helios_vga_hz: 60,
+          khronos_reg_ok: true,
+          dxvk_present: true,
+          hvci_enabled: false
+        }
+      })
+    expect(uploadRes.status).toBe(200)
+    expect(uploadRes.body.accepted).toBe(true)
+    expect(uploadRes.body.os).toBe('windows')
+    expect(uploadRes.body.checksMergedCount).toBe(8)
+    expect(uploadRes.body.canaryGate.passed).toBe(true)
+
+    // 3. Run diagnostics and verify Layer 5 merge + RC-01 correlation
+    const runRes = await request(app)
+      .post(`/api/diagnostics/vms/${SAMPLE_VM.vmId}/run`)
+      .send({ includeHeadlessProbe: false, includeActiveProbes: false })
+    expect(runRes.status).toBe(200)
+    expect(runRes.body.offlineGuestDiagPresent).toBe(true)
+
+    const l5Layer = (runRes.body.layers as LayerReport[]).find(l => l.layer === 'L5')
+    const offlineCheck = l5Layer?.checks.find(c => c.id === 'L5-OFFLINE-01')
+    expect(offlineCheck).toBeDefined()
+    expect(offlineCheck?.status).toBe('fail')
+    expect(offlineCheck?.evidence.viosock_pnp_err).toBe(10)
+    expect(offlineCheck?.evidence.wsp_service_state).toBe('stopped')
+    expect(offlineCheck?.evidence.infiniservice_depends_on_wsp).toBe(false)
+    expect(offlineCheck?.evidence.helios_shm_driver).toBe('helios_shm.sys')
+    expect(offlineCheck?.evidence.helios_vga_hz).toBe(60)
+    expect(offlineCheck?.evidence.khronos_reg_ok).toBe(true)
+    expect(offlineCheck?.evidence.dxvk_present).toBe(true)
+    expect(offlineCheck?.evidence.hvci_enabled).toBe(false)
+
+    expect((runRes.body.rootCauses as Array<{ id: string }>).map(r => r.id)).toContain('RC-01')
+
+    svc.dispose()
+  })
+
+  test('Debug Mode persists zero-PII state to disk, reloads on restart, and reaper sends enabled:false on expiry', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'infinibay-dbg-state-'))
+    const stateFile = path.join(tmpDir, 'debug-mode-state.json')
+    const notifications: Array<{ vmId: string; enabled: boolean; ttlSec: number }> = []
+    const mockNotify = async (vmId: string, enabled: boolean, ttlSec: number) => {
+      notifications.push({ vmId, enabled, ttlSec })
+      return { hyperion: 'ok' as const, heliosHost: 'ok' as const, infiniGpuHost: 'ok' as const }
+    }
+
+    try {
+      const svc1 = new DiagnosticBundleService({
+        debugStateFilePath: stateFile,
+        notifyDebugTargets: mockNotify
+      })
+      const enabledState = await svc1.setDebugMode(SAMPLE_VM.vmId, true, 15)
+      expect(enabledState.enabled).toBe(true)
+      expect(fs.existsSync(stateFile)).toBe(true)
+
+      const rawDisk = JSON.parse(fs.readFileSync(stateFile, 'utf8')) as Array<Record<string, unknown>>
+      expect(rawDisk).toHaveLength(1)
+      expect(Object.keys(rawDisk[0]).sort()).toEqual(['enabledAtMs', 'expiresAtMs', 'ttlMinutes', 'vmId'])
+      expect(rawDisk[0].vmId).toBe(SAMPLE_VM.vmId)
+      svc1.dispose()
+
+      // Reload into a fresh service instance (simulating backend restart)
+      const svc2 = new DiagnosticBundleService({
+        debugStateFilePath: stateFile,
+        notifyDebugTargets: mockNotify
+      })
+      const reloaded = svc2.getDebugMode(SAMPLE_VM.vmId)
+      expect(reloaded.enabled).toBe(true)
+      expect(reloaded.ttlMinutes).toBe(15)
+      expect(reloaded.remainingSeconds).toBeGreaterThan(0)
+      svc2.dispose()
+
+      // Write an expired entry to disk, reload -> should auto-reap & send enabled: false!
+      const pastMs = Date.now() - 5_000
+      fs.writeFileSync(
+        stateFile,
+        JSON.stringify([
+          {
+            vmId: SAMPLE_VM.vmId,
+            enabledAtMs: pastMs - 300_000,
+            expiresAtMs: pastMs,
+            ttlMinutes: 5
+          }
+        ])
+      )
+      notifications.length = 0
+
+      // Also test live reaper via a fresh instance with an already-expired internal entry
+      const svc3 = new DiagnosticBundleService({
+        debugStateFilePath: stateFile,
+        notifyDebugTargets: mockNotify
+      })
+      // Allow startup async disable notification to flush
+      await new Promise(resolve => setTimeout(resolve, 20))
+      expect(svc3.getDebugMode(SAMPLE_VM.vmId).enabled).toBe(false)
+      expect(notifications.some(n => n.vmId === SAMPLE_VM.vmId && n.enabled === false && n.ttlSec === 0)).toBe(true)
+
+      // Test active reaper directly on an expired entry
+      notifications.length = 0
+      await svc3.setDebugMode('vm-reap-test', true, 5)
+      const internalMap = (svc3 as unknown as { debugModes: Map<string, { expiresAtMs: number; expiresMonoMs: number }> }).debugModes
+      const entry = internalMap.get('vm-reap-test')
+      expect(entry).toBeDefined()
+      entry!.expiresAtMs = Date.now() - 1000
+      entry!.expiresMonoMs = 0
+
+      const reaped = await svc3.reapExpiredDebugModes()
+      expect(reaped).toEqual(['vm-reap-test'])
+      expect(notifications.some(n => n.vmId === 'vm-reap-test' && n.enabled === false)).toBe(true)
+      expect(svc3.getDebugMode('vm-reap-test').enabled).toBe(false)
+
+      svc3.dispose()
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  test('scripts/diag-verify CLI passes valid .tar.gz bundle and rejects PII-tainted bundle', async () => {
+    const cliCandidates = [
+      path.resolve(__dirname, '../../../scripts/diag-verify'),
+      '/workspace/scripts/diag-verify',
+      '/opt/infinibay/scripts/diag-verify'
+    ]
+    const cliPath = cliCandidates.find(p => fs.existsSync(p)) ?? null
+
+    const svc = new DiagnosticBundleService({
+      minRunIntervalMs: 0,
+      disableDebugStatePersistence: true,
+      collectors: {
+        L1: makePassCollector('L1', 'L1-OS-01'),
+        L2: makePassCollector('L2', 'L2-VMM-01'),
+        L3: makePassCollector('L3', 'L3-HOST-01'),
+        L4: makePassCollector('L4', 'L4-HOST-01'),
+        L5: makePassCollector('L5', 'L5-HB-01'),
+        L6: makePassCollector('L6', 'L6-DB-01')
+      }
+    })
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'infinibay-diag-cli-'))
+    try {
+      const result = await svc.runDiagnostics(SAMPLE_VM, 'admin-1')
+      const cached = svc.getCachedBundle(result.bundleId)
+      expect(cached).not.toBeNull()
+
+      // Verify manifest SHA-256 of every file inside the .tar.gz archive
+      const entries = listTarGzEntries(cached!.archiveBuffer)
+      const manifestEntry = entries.find(e => e.name.endsWith('/manifest.json'))
+      expect(manifestEntry).toBeDefined()
+      const manifest = JSON.parse(manifestEntry!.content.toString('utf8')) as {
+        files: Array<{ path: string; bytes: number; sha256: string }>
+      }
+      expect(manifest.files.length).toBeGreaterThanOrEqual(8)
+      for (const mf of manifest.files) {
+        const tarEntry = entries.find(e => e.name.endsWith(`/${mf.path}`))
+        expect(tarEntry).toBeDefined()
+        expect(tarEntry!.checksumValid).toBe(true)
+        expect(tarEntry!.content.length).toBe(mf.bytes)
+        const digest = require('crypto').createHash('sha256').update(tarEntry!.content).digest('hex')
+        expect(digest).toBe(mf.sha256)
+      }
+
+      if (cliPath) {
+        const cleanBundlePath = path.join(tmpDir, 'clean-bundle.tar.gz')
+        fs.writeFileSync(cleanBundlePath, cached!.archiveBuffer)
+
+        const outJson = execFileSync(process.execPath, [cliPath, '--json', cleanBundlePath], {
+          encoding: 'utf8'
+        })
+        const parsedOut = JSON.parse(outJson) as { passed: boolean; piiHits: unknown[]; entriesCount: number }
+        expect(parsedOut.passed).toBe(true)
+        expect(parsedOut.piiHits).toEqual([])
+        expect(parsedOut.entriesCount).toBeGreaterThanOrEqual(9)
+
+        // Build a tainted .tar.gz containing an email leak & verify CLI exits non-zero
+        const taintedSummary = '# Report\nLeaked: leaked.user@example.org\n'
+        const taintedManifest = JSON.stringify({
+          schema_version: 'infinibay.diag.manifest.v1',
+          files: [
+            {
+              path: 'summary.md',
+              bytes: Buffer.byteLength(taintedSummary, 'utf8'),
+              sha256: require('crypto').createHash('sha256').update(taintedSummary).digest('hex')
+            }
+          ]
+        })
+        const taintedGz = buildTarGzArchive(
+          [
+            { path: 'summary.md', content: taintedSummary },
+            { path: 'manifest.json', content: taintedManifest }
+          ],
+          { rootPrefix: 'infinibay-tainted' }
+        )
+        const taintedPath = path.join(tmpDir, 'tainted-bundle.tar.gz')
+        fs.writeFileSync(taintedPath, taintedGz)
+
+        let failedExitCode = 0
+        let failStdout = ''
+        try {
+          execFileSync(process.execPath, [cliPath, '--json', taintedPath], { encoding: 'utf8' })
+        } catch (err) {
+          const e = err as { status?: number; stdout?: string }
+          failedExitCode = e.status ?? 0
+          failStdout = e.stdout ?? ''
+        }
+        expect(failedExitCode).toBe(1)
+        const parsedFail = JSON.parse(failStdout) as { passed: boolean; piiHits: Array<{ categories: string[] }> }
+        expect(parsedFail.passed).toBe(false)
+        expect(parsedFail.piiHits[0].categories).toContain('email')
+      }
+    } finally {
+      svc.dispose()
+      fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
   })
 })

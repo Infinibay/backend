@@ -38,7 +38,12 @@ const VERSION_KEYS = new Set([
   'dxvk_ver',
   'vkd3d_ver',
   'viosock_driver_ver',
-  'mesa_ver'
+  'mesa_ver',
+  'infinigpu_version',
+  'helios_version',
+  'os_version',
+  'offline_os_version',
+  'vulkan_api_version'
 ])
 
 const STATIC_EMAIL_RX = /[^\s@"'<>\\/,;:()[\]{}]+@[^\s@"'<>\\/,;:()[\]{}]+\.[^\s@"'<>\\/,;:()[\]{}]{2,}/u
@@ -229,7 +234,11 @@ export class CanaryScanner {
       const envSecrets = [
         process.env.TOKENKEY,
         process.env.INFINIGPU_SESSION_SECRET,
+        process.env.INFINIGPU_CONTROL_SECRET,
+        process.env.INFINIGPU_SECRET,
         process.env.HELIOS_CONTROL_SECRET,
+        process.env.HELIOS_AUTH_SECRET,
+        process.env.HELIOS_SECRET,
         process.env.IDENTITY_SECRET_KEY
       ]
       for (const s of envSecrets) {

@@ -69,7 +69,12 @@ const VERSION_LIKE_KEYS = new Set([
   'dxvk_ver',
   'vkd3d_ver',
   'viosock_driver_ver',
-  'mesa_ver'
+  'mesa_ver',
+  'infinigpu_version',
+  'helios_version',
+  'os_version',
+  'offline_os_version',
+  'vulkan_api_version'
 ])
 
 const ALLOWLISTED_HEX_KEYS = new Set([
@@ -83,7 +88,8 @@ const ALLOWLISTED_HEX_KEYS = new Set([
   'vsock_status_hex',
   'last_off_hex',
   'features_hex',
-  'active_features_hex'
+  'active_features_hex',
+  'cap_eff_hex'
 ])
 
 // Strict RFC-compliant 0..255 IPv4 pattern with version-prefix negative lookbehind
@@ -283,7 +289,11 @@ export class DiagnosticSanitizer {
     const envSecrets = [
       process.env.TOKENKEY,
       process.env.INFINIGPU_SESSION_SECRET,
+      process.env.INFINIGPU_CONTROL_SECRET,
+      process.env.INFINIGPU_SECRET,
       process.env.HELIOS_CONTROL_SECRET,
+      process.env.HELIOS_AUTH_SECRET,
+      process.env.HELIOS_SECRET,
       process.env.IDENTITY_SECRET_KEY
     ]
     for (const s of envSecrets) {
