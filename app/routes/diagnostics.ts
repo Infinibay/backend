@@ -33,14 +33,28 @@ export interface DiagnosticsRouterDeps {
   watcherProvider?: () => DiagnosticsWatcherLike | null
 }
 
-function resolveRequestOrigin (req: Request): string {
+function isLoopbackHostname (hostname: string): boolean {
+  const h = hostname.trim().toLowerCase()
+  return h === 'localhost' || h === '127.0.0.1' || h === '::1' || h === '[::1]'
+}
+
+function resolveRequestOrigin (req: Request, guestGatewayIp?: string | null): string {
   const safeOriginPattern = /^https?:\/\/[a-zA-Z0-9._:[\]-]+$/
+  const backendPort = process.env.PORT ?? '4000'
+  const guestGatewayOrigin =
+    guestGatewayIp && /^[0-9.]+$/.test(guestGatewayIp.trim())
+      ? `http://${guestGatewayIp.trim()}:${backendPort}`
+      : null
 
   const normalizeOrigin = (candidate: string | undefined): string | null => {
     if (!candidate) return null
     try {
       const parsed = new URL(candidate)
       if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null
+      // Inside a guest VM, localhost/127.0.0.1 points to the VM itself — prefer the VM's bridge gateway!
+      if (isLoopbackHostname(parsed.hostname) && guestGatewayOrigin) {
+        return guestGatewayOrigin
+      }
       const origin = parsed.origin
       if (!safeOriginPattern.test(origin)) return null
       return origin
@@ -121,7 +135,7 @@ async function loadAuthorizedVm (
   req: Request,
   res: Response,
   vmId: string
-): Promise<{ userId: string; vm: DiagnosticVmContext } | null> {
+): Promise<{ userId: string; vm: DiagnosticVmContext; gatewayIp: string | null } | null> {
   const { user } = await verifyRequestAuth(req, { method: 'fallback' })
   if (!user) {
     res.status(401).json({ error: 'Unauthorized' })
@@ -199,7 +213,7 @@ async function loadAuthorizedVm (
       : null
   }
 
-  return { userId: user.id, vm: vmCtx }
+  return { userId: user.id, vm: vmCtx, gatewayIp: machine.department?.gatewayIP ?? null }
 }
 
 async function authorizeBundleAccess (
@@ -762,7 +776,7 @@ export function createDiagnosticsRouter (
       // Case B: HyperBus offline (or execution fallback) -> mint single-use 5-min upload token
       const currentStatus = serviceProvider().getOfflineGuestDiagStatus(vmId)
       const minted = serviceProvider().mintOfflineUploadToken(vmId, auth.userId, auth.vm)
-      const origin = resolveRequestOrigin(req)
+      const origin = resolveRequestOrigin(req, auth.gatewayIp)
       const winScriptUrl = `${origin}/api/diagnostics/guest-script/windows?token=${minted.token}`
       const linuxScriptUrl = `${origin}/api/diagnostics/guest-script/linux?token=${minted.token}`
       const uploadUrl = `${origin}/api/diagnostics/offline-upload/${minted.token}`
