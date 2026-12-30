@@ -128,7 +128,8 @@ export class CreateMachineServiceV2 {
     gpuMode?: 'none' | 'vfio' | 'shared',
     gpuRenderNode?: string | null,
     gpuVramMinMb?: number | null,
-    gpuVramMaxMb?: number | null
+    gpuVramMaxMb?: number | null,
+    gpuDriverMode?: 'legacy' | 'helios-wddm'
   ): Promise<boolean> {
     this.debug.debug(`Creating machine ${machine.name} using infinization`)
 
@@ -254,7 +255,8 @@ export class CreateMachineServiceV2 {
         effectiveGpuMode,
         allocatedRenderNode,
         persistedGpuVramMinMb,
-        persistedGpuVramMaxMb
+        persistedGpuVramMaxMb,
+        gpuDriverMode
       )
 
       // Create and start VM via infinization (on the owning node)
@@ -522,7 +524,8 @@ export class CreateMachineServiceV2 {
     gpuMode: 'none' | 'vfio' | 'shared' = 'none',
     gpuRenderNode: string | null = null,
     gpuVramMinMb: number | null = null,
-    gpuVramMaxMb: number | null = null
+    gpuVramMaxMb: number | null = null,
+    gpuDriverMode?: 'legacy' | 'helios-wddm'
   ): Promise<VMCreateConfig> {
     // Get hardware specs (template takes precedence)
     const ramGB = template ? template.ram : machine.ramGB
@@ -720,6 +723,11 @@ export class CreateMachineServiceV2 {
     // non-loopback (and would otherwise ship an unauthenticated console).
     const displayPassword = this.generatePassword()
 
+    const isWindowsOs = effectiveOs.toLowerCase().includes('windows')
+    const effectiveGpuDriverMode: 'legacy' | 'helios-wddm' = getHypervisorKind() === 'hyperion'
+      ? (gpuDriverMode ?? (process.env.INFINIBAY_HELIOS_WDDM === '1' && isWindowsOs ? 'helios-wddm' : 'legacy'))
+      : 'legacy'
+
     // Build the VMCreateConfig
     const config: VMCreateConfig = {
       vmId: machine.id,
@@ -758,6 +766,9 @@ export class CreateMachineServiceV2 {
 
       // Optional hardware configuration
       gpuMode,
+      ...(gpuDriverMode !== undefined || effectiveGpuDriverMode === 'helios-wddm'
+        ? { gpuDriverMode: effectiveGpuDriverMode }
+        : {}),
       gpuRenderNode: gpuRenderNode ?? undefined,
       gpuVramMinMb: gpuVramMinMb ?? undefined,
       gpuVramMaxMb: gpuVramMaxMb ?? undefined,
