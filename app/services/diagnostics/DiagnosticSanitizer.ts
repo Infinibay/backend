@@ -23,6 +23,16 @@ interface EntityRule {
   shortWordBoundary: boolean
 }
 
+const GENERIC_ENTITY_STOP_WORDS = new Set([
+  'admin', 'administrator', 'user', 'users', 'guest', 'root', 'system', 'default',
+  'operator', 'owner', 'staff', 'team', 'info', 'support', 'service', 'local',
+  'host', 'node', 'desktop', 'server', 'client', 'test', 'demo', 'master', 'main'
+])
+
+function isGenericEntityWord (raw: string): boolean {
+  return GENERIC_ENTITY_STOP_WORDS.has(raw.trim().toLowerCase())
+}
+
 const SENSITIVE_KEY_EXACT = new Set([
   'password',
   'graphicpassword',
@@ -246,28 +256,34 @@ export class DiagnosticSanitizer {
       if (atIdx > 0) {
         const localPart = email.slice(0, atIdx)
         const domainPart = email.slice(atIdx + 1)
-        this.addEntity(localPart, 'user-01')
+        if (!isGenericEntityWord(localPart)) {
+          this.addEntity(localPart, 'user-01')
+        }
         if (domainPart.length >= 4) {
           this.addEntity(domainPart, '[REDACTED_DOMAIN]')
         }
         for (const tok of localPart.split(/[._+-]+/)) {
-          if (tok.length >= 4) {
+          if (tok.length >= 4 && !isGenericEntityWord(tok)) {
             this.addEntity(tok, 'user-01')
           }
         }
       }
     }
     if (seed.userName) {
-      this.addEntity(seed.userName, 'user-01')
+      if (!isGenericEntityWord(seed.userName)) {
+        this.addEntity(seed.userName, 'user-01')
+      }
       for (const tok of seed.userName.trim().split(/\s+/)) {
-        if (tok.length >= 3) {
+        if (tok.length >= 3 && !isGenericEntityWord(tok)) {
           this.addEntity(tok, 'user-01')
         }
       }
     }
 
     this.addEntity(seed.departmentId, 'dept-01')
-    this.addEntity(seed.departmentName, 'dept-01')
+    if (seed.departmentName && !isGenericEntityWord(seed.departmentName)) {
+      this.addEntity(seed.departmentName, 'dept-01')
+    }
 
     const hostName = os.hostname()
     if (hostName && hostName !== 'localhost' && hostName.length >= 4) {

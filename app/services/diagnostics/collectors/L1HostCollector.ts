@@ -232,10 +232,10 @@ export async function collectL1Host (
       severity: status === 'fail' ? 'critical' : status === 'warn' ? 'warning' : 'info',
       summary:
         status === 'pass'
-          ? `Kernel ${tuple.major}.${tuple.minor}.${tuple.patch}; /dev/kvm y /dev/vhost-vsock accesibles; ${renderNodes.length} nodo(s) DRM render.`
+          ? `Kernel ${tuple.major}.${tuple.minor}.${tuple.patch}; /dev/kvm and /dev/vhost-vsock accessible; ${renderNodes.length} DRM render node(s).`
           : !kvmRw
-            ? '/dev/kvm no es accesible en lectura/escritura dentro de infinibay-backend.'
-            : '/dev/vhost-vsock no está disponible (HyperBus/vsock degradado).',
+            ? '/dev/kvm is not readable/writable inside infinibay-backend.'
+            : '/dev/vhost-vsock is unavailable (HyperBus/vsock degraded).',
       evidence: {
         kernel_major: tuple.major,
         kernel_minor: tuple.minor,
@@ -248,7 +248,7 @@ export async function collectL1Host (
       },
       recommendation:
         status !== 'pass'
-          ? 'Verificar módulos kvm_intel/kvm_amd y vhost_vsock en el host y el mapeo de dispositivos en docker-compose.'
+          ? 'Verify kvm_intel/kvm_amd and vhost_vsock kernel modules on the host and device mappings in docker-compose.'
           : undefined,
       durationMs: Date.now() - t0
     })
@@ -269,8 +269,8 @@ export async function collectL1Host (
       status,
       severity: status === 'warn' ? 'warning' : 'info',
       summary: lowMapCount
-        ? `vm.max_map_count bajo (${maxMapCount} < 65530); CAP_SYS_NICE=${hasCapSysNice}, Seccomp=${seccompMode}.`
-        : `Capacidades y límites del proceso OK (CAP_SYS_NICE=${hasCapSysNice}, Seccomp=${seccompMode}, max_map_count=${maxMapCount}).`,
+        ? `Low vm.max_map_count (${maxMapCount} < 65530); CAP_SYS_NICE=${hasCapSysNice}, Seccomp=${seccompMode}.`
+        : `Process capabilities and limits OK (CAP_SYS_NICE=${hasCapSysNice}, Seccomp=${seccompMode}, max_map_count=${maxMapCount}).`,
       evidence: {
         cap_eff_hex: capEffHex,
         cap_sys_nice: hasCapSysNice,
@@ -278,7 +278,7 @@ export async function collectL1Host (
         vm_max_map_count: maxMapCount
       },
       recommendation: lowMapCount
-        ? 'Incrementar `vm.max_map_count` en el host (ej. `sysctl -w vm.max_map_count=262144`) para cargas 3D/Vulkan.'
+        ? 'Increase `vm.max_map_count` on the host (e.g. `sysctl -w vm.max_map_count=262144`) for 3D/Vulkan workloads.'
         : undefined,
       durationMs: Date.now() - t0
     })
@@ -302,17 +302,17 @@ export async function collectL1Host (
       status,
       severity: status === 'fail' ? 'critical' : status === 'warn' ? 'warning' : 'info',
       summary: fdFail
-        ? `Agotamiento inminente de descriptores de archivo (${openFds}/${softLimit}, ${fdUsagePct}%).`
+        ? `Imminent file descriptor exhaustion (${openFds}/${softLimit}, ${fdUsagePct}%).`
         : fdWarn
-          ? `Uso elevado de descriptores de archivo (${openFds}/${softLimit > 0 ? softLimit : 'n/d'}).`
-          : `Descriptores abiertos saludables (${openFds}/${softLimit > 0 ? softLimit : 'n/d'}).`,
+          ? `Elevated open file descriptor usage (${openFds}/${softLimit > 0 ? softLimit : 'n/a'}).`
+          : `Open file descriptors healthy (${openFds}/${softLimit > 0 ? softLimit : 'n/a'}).`,
       evidence: {
         open_fd_count: openFds,
         fd_soft_limit: softLimit,
         fd_usage_pct: fdUsagePct
       },
       recommendation: status !== 'pass'
-        ? 'Revisar posibles fugas de sockets/FDs o elevar `ulimit -n` en el contenedor backend.'
+        ? 'Inspect for socket/FD leaks or raise `ulimit -n` on the backend container.'
         : undefined,
       durationMs: Date.now() - t0
     })
@@ -348,8 +348,8 @@ export async function collectL1Host (
       severity: status === 'fail' ? 'critical' : status === 'warn' ? 'warning' : 'info',
       summary:
         status === 'pass'
-          ? `Memoria disponible ${mem?.availPct ?? 0}%, carga 1m=${load.load1}/${cpuCount} CPUs, disco libre ${disk?.freePct ?? 0}%.`
-          : 'Presión de memoria, disco o tmpfs SHM en el host.',
+          ? `Available memory ${mem?.availPct ?? 0}%, load 1m=${load.load1}/${cpuCount} CPUs, free disk ${disk?.freePct ?? 0}%.`
+          : 'Memory, disk, or SHM tmpfs pressure detected on the host.',
       evidence: {
         cpu_count: cpuCount,
         load_1m: load.load1,
@@ -365,7 +365,7 @@ export async function collectL1Host (
       },
       recommendation:
         status !== 'pass'
-          ? 'Liberar espacio en disco/snapshots o incrementar memoria/tmpfs SHM del host.'
+          ? 'Free disk/snapshot space or increase host memory/SHM tmpfs capacity.'
           : undefined,
       durationMs: Date.now() - t0
     })
@@ -392,7 +392,7 @@ export async function collectL1Host (
           title: 'Host Hardware GPU Status (nvidia-smi)',
           status: 'warn',
           severity: 'warning',
-          summary: 'nvidia-smi respondió sin GPUs enumeradas.',
+          summary: 'nvidia-smi returned no enumerated GPUs.',
           evidence: { nvidia_dev_present: hasNvidiaDev, gpu_count: 0 },
           durationMs: Date.now() - t0
         })
@@ -415,7 +415,7 @@ export async function collectL1Host (
           title: 'Host Hardware GPU Status (nvidia-smi)',
           status,
           severity: status === 'fail' ? 'critical' : status === 'warn' ? 'warning' : 'info',
-          summary: `${lines.length} GPU(s) NVIDIA (${gpuName}), driver ${driverVer}, VRAM ${vramUsedMb}/${vramTotalMb} MiB, ${tempC}°C.`,
+          summary: `${lines.length} NVIDIA GPU(s) (${gpuName}), driver ${driverVer}, VRAM ${vramUsedMb}/${vramTotalMb} MiB, ${tempC}°C.`,
           evidence: {
             gpu_vendor: 'nvidia',
             gpu_count: lines.length,
@@ -427,7 +427,7 @@ export async function collectL1Host (
             gpu_util_pct: utilPct,
             gpu_temp_c: tempC
           },
-          recommendation: highTemp ? 'Temperatura crítica de GPU: revisar refrigeración/throttling térmico.' : undefined,
+          recommendation: highTemp ? 'Critical GPU temperature: check cooling and thermal throttling.' : undefined,
           durationMs: Date.now() - t0
         })
       }
@@ -439,8 +439,8 @@ export async function collectL1Host (
         status: 'skip',
         severity: 'info',
         summary: hasNvidiaDev
-          ? 'nvidia-smi no disponible dentro del contenedor backend (verificar telemetría en L3/L4).'
-          : 'No se detectó GPU NVIDIA (/dev/nvidiactl ausente); check omitido (AMD/Intel/sin GPU).',
+          ? 'nvidia-smi unavailable inside backend container (check L3/L4 GPU telemetry).'
+          : 'No NVIDIA GPU detected (/dev/nvidiactl absent); check skipped (AMD/Intel/no GPU).',
         evidence: {
           nvidia_dev_present: hasNvidiaDev,
           nvidia_smi_available: false
@@ -507,12 +507,12 @@ export async function collectL1Host (
       severity: status === 'fail' ? 'critical' : status === 'warn' ? 'warning' : 'info',
       summary:
         anyOrphan
-          ? 'Divergencia de netns/pidns detectada entre infinibay-backend y los sidecars GPU (service:backend huérfano).'
+          ? 'netns/pidns divergence detected between infinibay-backend and GPU sidecars (orphaned service:backend namespace).'
           : portsDown
-            ? `Puerto(s) InfiniGPU loopback cerrados (9443=${p9443.ok}, 9444=${p9444.ok}).`
+            ? `InfiniGPU loopback port(s) closed (9443=${p9443.ok}, 9444=${p9444.ok}).`
             : anyStale
-              ? `Heartbeat daemon-meta.json obsoleto (infinigpu_age=${infiniAgeSec}s, helios_age=${heliosAgeSec}s).`
-              : `Loopback sidecars: :9443=${p9443.ok}, :9444=${p9444.ok}, :9454=${p9454.ok}.`,
+              ? `Stale daemon-meta.json heartbeat (infinigpu_age=${infiniAgeSec}s, helios_age=${heliosAgeSec}s).`
+              : `Sidecar loopback ports: :9443=${p9443.ok}, :9444=${p9444.ok}, :9454=${p9454.ok}.`,
       evidence: {
         self_netns_inode: selfNetns ?? 'unknown',
         self_pidns_inode: selfPidns ?? 'unknown',
@@ -539,7 +539,7 @@ export async function collectL1Host (
       },
       recommendation:
         status === 'fail'
-          ? 'Recrear los sidecars: `docker compose up -d --no-deps --force-recreate infinigpu-host helios-host`.'
+          ? 'Recreate GPU sidecars: `docker compose up -d --no-deps --force-recreate infinigpu-host helios-host`.'
           : undefined,
       durationMs: Date.now() - t0
     })
@@ -566,8 +566,8 @@ export async function collectL1Host (
       status: plausible ? 'pass' : 'fail',
       severity: plausible ? 'info' : 'critical',
       summary: plausible
-        ? `Reloj del host consistente (clocksource=${clocksource}).`
-        : 'El reloj del sistema está fuera de rango válido (puede invalidar tickets HMAC y TLS).',
+        ? `Host clock is sane (clocksource=${clocksource}).`
+        : 'System clock is outside the valid range (may invalidate HMAC tickets and TLS).',
       evidence: {
         clock_plausible: plausible,
         clocksource,

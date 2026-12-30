@@ -25,6 +25,16 @@ interface StaticCategoryRule {
   test: (text: string, isJsonLeaf?: boolean, keyHint?: string) => boolean
 }
 
+const GENERIC_IDENTITY_STOP_WORDS = new Set([
+  'admin', 'administrator', 'user', 'users', 'guest', 'root', 'system', 'default',
+  'operator', 'owner', 'staff', 'team', 'info', 'support', 'service', 'local',
+  'host', 'node', 'desktop', 'server', 'client', 'test', 'demo', 'master', 'main'
+])
+
+function isGenericStopWord (raw: string): boolean {
+  return GENERIC_IDENTITY_STOP_WORDS.has(raw.trim().toLowerCase())
+}
+
 const VERSION_KEYS = new Set([
   'version',
   'driver_version',
@@ -191,7 +201,9 @@ export class CanaryScanner {
     this.addToken(seed.vmName, 'dynamic_vm_identity', 3)
     this.addToken(seed.internalName, 'dynamic_vm_identity', 4)
     this.addToken(seed.nodeName, 'dynamic_node_identity', 4)
-    this.addToken(seed.departmentName, 'dynamic_department_identity', 3)
+    if (seed.departmentName && !isGenericStopWord(seed.departmentName)) {
+      this.addToken(seed.departmentName, 'dynamic_department_identity', 3)
+    }
 
     if (seed.ownerEmail) {
       const email = seed.ownerEmail.trim()
@@ -199,15 +211,17 @@ export class CanaryScanner {
       const atIdx = email.indexOf('@')
       if (atIdx > 0) {
         const local = email.slice(0, atIdx)
-        if (local.length >= 4) {
+        if (local.length >= 4 && !isGenericStopWord(local)) {
           this.addToken(local, 'dynamic_owner_identity', 4)
         }
       }
     }
     if (seed.ownerName) {
-      this.addToken(seed.ownerName, 'dynamic_owner_identity', 3)
+      if (!isGenericStopWord(seed.ownerName)) {
+        this.addToken(seed.ownerName, 'dynamic_owner_identity', 3)
+      }
       for (const part of seed.ownerName.trim().split(/\s+/)) {
-        if (part.length >= 3) {
+        if (part.length >= 3 && !isGenericStopWord(part)) {
           this.addToken(part, 'dynamic_owner_identity', 3)
         }
       }

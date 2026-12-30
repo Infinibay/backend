@@ -8,12 +8,110 @@ import {
   DiagnosticCanaryBlockedError,
   DiagnosticPayloadTooLargeError,
   DiagnosticRateLimitError,
+  DiagnosticUploadTokenExpiredError,
+  DiagnosticUploadTokenNotFoundError,
   DiagnosticValidationError,
   getDiagnosticBundleService
 } from '@services/diagnostics/DiagnosticBundleService'
+import { getGuestDiagScript, type GuestDiagOs } from '@services/diagnostics/guestDiagScripts'
 import type { DiagnosticVmContext } from '@services/diagnostics/types'
+import {
+  getVirtioSocketWatcherServiceOrNull,
+  type VirtioSocketWatcherService
+} from '@services/VirtioSocketWatcherService'
 
 const debug = logger.child({ module: 'diagnostics-route' })
+
+const GUEST_DIAG_HYPERBUS_TIMEOUT_MS = 10_000
+
+export type DiagnosticsWatcherLike = Pick<
+  VirtioSocketWatcherService,
+  'isVmConnected' | 'sendMaintenancePowerShellScript' | 'sendUnsafeCommand'
+>
+
+export interface DiagnosticsRouterDeps {
+  watcherProvider?: () => DiagnosticsWatcherLike | null
+}
+
+function resolveRequestOrigin (req: Request): string {
+  const safeOriginPattern = /^https?:\/\/[a-zA-Z0-9._:[\]-]+$/
+
+  const normalizeOrigin = (candidate: string | undefined): string | null => {
+    if (!candidate) return null
+    try {
+      const parsed = new URL(candidate)
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null
+      const origin = parsed.origin
+      if (!safeOriginPattern.test(origin)) return null
+      return origin
+    } catch {
+      return null
+    }
+  }
+
+  const originHeader = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : undefined
+  const fromOriginHeader = normalizeOrigin(originHeader)
+  if (fromOriginHeader) return fromOriginHeader
+
+  const fwdProtoRaw = req.headers['x-forwarded-proto']
+  const proto = typeof fwdProtoRaw === 'string' && fwdProtoRaw.trim()
+    ? (fwdProtoRaw.split(',')[0].trim().toLowerCase() === 'https' ? 'https' : 'http')
+    : (req.secure ? 'https' : 'http')
+
+  const fwdHostRaw = req.headers['x-forwarded-host']
+  const host = typeof fwdHostRaw === 'string' && fwdHostRaw.trim()
+    ? fwdHostRaw.split(',')[0].trim()
+    : (typeof req.headers.host === 'string' ? req.headers.host.trim() : '')
+
+  const fromHost = host ? normalizeOrigin(`${proto}://${host}`) : null
+  if (fromHost) return fromHost
+
+  const fallbackPort = process.env.PORT ?? '4000'
+  return `http://127.0.0.1:${fallbackPort}`
+}
+
+function parseGuestDiagJsonFromOutput (
+  stdout: string | undefined,
+  data: unknown
+): Record<string, unknown> | null {
+  if (data && typeof data === 'object' && !Array.isArray(data)) {
+    const obj = data as Record<string, unknown>
+    if ('checks' in obj || 'os' in obj || 'schema_version' in obj) {
+      return obj
+    }
+  }
+
+  const candidates: string[] = []
+  if (typeof stdout === 'string' && stdout.trim()) candidates.push(stdout)
+  if (typeof data === 'string' && data.trim()) candidates.push(data)
+
+  for (const raw of candidates) {
+    const trimmed = raw.trim()
+    try {
+      const parsed = JSON.parse(trimmed) as unknown
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>
+      }
+    } catch {
+      // Attempt to extract the JSON object between the first '{' and last '}'
+      const firstBrace = trimmed.indexOf('{')
+      const lastBrace = trimmed.lastIndexOf('}')
+      if (firstBrace >= 0 && lastBrace > firstBrace) {
+        try {
+          const slice = trimmed.slice(firstBrace, lastBrace + 1)
+          const parsed = JSON.parse(slice) as unknown
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            return parsed as Record<string, unknown>
+          }
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+
+  return null
+}
 
 function extractParam (raw: string | string[] | undefined): string {
   return (Array.isArray(raw) ? raw[0] : raw)?.trim() ?? ''
@@ -133,8 +231,12 @@ async function authorizeBundleAccess (
   return true
 }
 
-export function createDiagnosticsRouter (serviceProvider: () => DiagnosticBundleService = getDiagnosticBundleService): Router {
+export function createDiagnosticsRouter (
+  serviceProvider: () => DiagnosticBundleService = getDiagnosticBundleService,
+  deps: DiagnosticsRouterDeps = {}
+): Router {
   const router = Router()
+  const watcherProvider = deps.watcherProvider ?? getVirtioSocketWatcherServiceOrNull
 
   /**
    * POST /api/diagnostics/vms/:id/run
@@ -432,6 +534,260 @@ export function createDiagnosticsRouter (serviceProvider: () => DiagnosticBundle
       }
       debug.error(`Failed to store offline guest diag for VM ${vmId}:`, error)
       res.status(500).json({ error: 'Failed to store offline guest diagnostic report' })
+    }
+  })
+
+  /**
+   * GET /api/diagnostics/vms/:id/offline-guest-diag/status
+   * Returns whether a Zero-PII Tier 3 guest diagnostic payload is currently staged in RAM.
+   */
+  router.get('/vms/:id/offline-guest-diag/status', async (req: Request, res: Response): Promise<void> => {
+    const vmId = extractParam(req.params.id)
+    if (!vmId) {
+      res.status(400).json({ error: 'Machine ID is required' })
+      return
+    }
+
+    try {
+      const auth = await loadAuthorizedVm(req, res, vmId)
+      if (!auth) return
+
+      const status = serviceProvider().getOfflineGuestDiagStatus(vmId)
+      res.setHeader('Cache-Control', 'no-store')
+      res.setHeader('X-Content-Type-Options', 'nosniff')
+      res.status(200).json(status)
+    } catch (error) {
+      debug.error(`Failed to get offline guest diag status for VM ${vmId}:`, error)
+      res.status(500).json({ error: 'Failed to check offline guest diagnostic status' })
+    }
+  })
+
+  /**
+   * GET /api/diagnostics/guest-script/:os
+   * Serves the read-only Zero-PII guest diagnostic script (`windows` | `linux`) as plain text.
+   * Authorized via authenticated session OR a valid single-use offline upload `?token=`.
+   */
+  router.get('/guest-script/:os', async (req: Request, res: Response): Promise<void> => {
+    const rawOs = extractParam(req.params.os).toLowerCase()
+    if (rawOs !== 'windows' && rawOs !== 'linux') {
+      res.status(400).json({ error: 'Unsupported guest OS. Expected "windows" or "linux".' })
+      return
+    }
+    const os: GuestDiagOs = rawOs
+
+    try {
+      const queryToken = typeof req.query.token === 'string' ? req.query.token.trim() : ''
+      const hasValidToken = Boolean(queryToken && serviceProvider().validateOfflineUploadToken(queryToken))
+
+      if (!hasValidToken) {
+        const { user } = await verifyRequestAuth(req, { method: 'fallback' })
+        if (!user) {
+          res.status(401).json({ error: 'Unauthorized' })
+          return
+        }
+      }
+
+      const script = getGuestDiagScript(os)
+      res.setHeader('Content-Type', 'text/plain; charset=utf-8')
+      res.setHeader('Cache-Control', 'no-store')
+      res.setHeader('X-Content-Type-Options', 'nosniff')
+      res.status(200).send(script)
+    } catch (error) {
+      debug.error(`Failed to serve guest diagnostic script (${os}):`, error)
+      res.status(500).json({ error: 'Failed to load guest diagnostic script' })
+    }
+  })
+
+  /**
+   * POST /api/diagnostics/offline-upload/:token
+   * Single-use 5-minute token endpoint for self-uploading guest diagnostic 1-liners.
+   * Enforces <= 128 KiB cap, Stages 2-4 Zero-PII Sanitizer, and fail-closed Canary Gate (422).
+   */
+  router.post('/offline-upload/:token', async (req: Request, res: Response): Promise<void> => {
+    const token = extractParam(req.params.token)
+    if (!token) {
+      res.status(400).json({ error: 'Upload token is required' })
+      return
+    }
+
+    try {
+      const result = serviceProvider().ingestOfflineGuestDiagWithToken(token, req.body)
+      res.setHeader('Cache-Control', 'no-store')
+      res.setHeader('X-Content-Type-Options', 'nosniff')
+      res.status(200).json({
+        accepted: result.accepted,
+        os: result.os,
+        checksMergedCount: result.checksMergedCount,
+        expiresAt: result.expiresAt,
+        canaryGate: result.canaryGate
+      })
+    } catch (error) {
+      if (error instanceof DiagnosticUploadTokenNotFoundError) {
+        res.setHeader('Cache-Control', 'no-store')
+        res.status(404).json({
+          error: error.message,
+          code: 'DIAGNOSTIC_UPLOAD_TOKEN_NOT_FOUND'
+        })
+        return
+      }
+      if (error instanceof DiagnosticUploadTokenExpiredError) {
+        res.setHeader('Cache-Control', 'no-store')
+        res.status(410).json({
+          error: error.message,
+          code: 'DIAGNOSTIC_UPLOAD_TOKEN_EXPIRED'
+        })
+        return
+      }
+      if (error instanceof DiagnosticPayloadTooLargeError) {
+        res.status(413).json({
+          error: error.message,
+          code: 'DIAGNOSTIC_PAYLOAD_TOO_LARGE',
+          maxBytes: error.maxBytes
+        })
+        return
+      }
+      if (error instanceof DiagnosticValidationError) {
+        res.status(400).json({
+          error: error.message,
+          code: 'DIAGNOSTIC_INVALID_OFFLINE_GUEST_DIAG'
+        })
+        return
+      }
+      if (error instanceof DiagnosticCanaryBlockedError) {
+        res.setHeader('Cache-Control', 'no-store')
+        res.status(422).json({
+          error: 'Offline guest diagnostic report blocked by fail-closed Zero-PII Canary Gate',
+          code: 'DIAGNOSTIC_SANITIZATION_GATE_BLOCKED',
+          canaryGate: error.canaryGate
+        })
+        return
+      }
+      debug.error('Failed to ingest tokenized offline guest diag upload:', error)
+      res.status(500).json({ error: 'Failed to store offline guest diagnostic report' })
+    }
+  })
+
+  /**
+   * POST /api/diagnostics/vms/:id/run-guest-diag
+   * 1-click guest diagnostic collector:
+   *  - Case A (HyperBus connected): runs bounded read-only script inside guest (10s timeout),
+   *    verifies via Zero-PII Sanitizer + fail-closed Canary Gate (422), and stages immediately.
+   *  - Case B (HyperBus offline or execution fallback): mints a single-use 5-min upload token
+   *    and returns ready-to-paste Windows & Linux self-uploading 1-liners.
+   */
+  router.post('/vms/:id/run-guest-diag', async (req: Request, res: Response): Promise<void> => {
+    const vmId = extractParam(req.params.id)
+    if (!vmId) {
+      res.status(400).json({ error: 'Machine ID is required' })
+      return
+    }
+
+    try {
+      const auth = await loadAuthorizedVm(req, res, vmId)
+      if (!auth) return
+
+      const watcher = watcherProvider()
+      const isConnected = Boolean(watcher && watcher.isVmConnected(vmId))
+      let fallbackReason = 'HyperBus is currently offline for this desktop'
+
+      if (isConnected && watcher) {
+        const isWindows = /win/i.test(auth.vm.os)
+        try {
+          const cmdResponse = isWindows
+            ? await watcher.sendMaintenancePowerShellScript(
+                vmId,
+                getGuestDiagScript('windows'),
+                {
+                  scriptType: 'inline',
+                  timeoutSeconds: Math.floor(GUEST_DIAG_HYPERBUS_TIMEOUT_MS / 1000),
+                  environmentVars: { INFINIBAY_DIAG_STDOUT: '1' },
+                  runAsAdmin: false
+                },
+                GUEST_DIAG_HYPERBUS_TIMEOUT_MS
+              )
+            : await watcher.sendUnsafeCommand(
+                vmId,
+                getGuestDiagScript('linux'),
+                {
+                  shell: 'bash',
+                  timeout: Math.floor(GUEST_DIAG_HYPERBUS_TIMEOUT_MS / 1000),
+                  envVars: { INFINIBAY_DIAG_STDOUT: '1' }
+                },
+                GUEST_DIAG_HYPERBUS_TIMEOUT_MS
+              )
+
+          const parsedPayload = parseGuestDiagJsonFromOutput(cmdResponse?.stdout, cmdResponse?.data)
+          if (parsedPayload) {
+            const ingested = serviceProvider().ingestOfflineGuestDiag(auth.vm, parsedPayload)
+            res.setHeader('Cache-Control', 'no-store')
+            res.setHeader('X-Content-Type-Options', 'nosniff')
+            res.status(200).json({
+              mode: 'auto_executed',
+              accepted: true,
+              os: ingested.os,
+              checksMergedCount: ingested.checksMergedCount,
+              expiresAt: ingested.expiresAt,
+              canaryGate: ingested.canaryGate
+            })
+            return
+          }
+
+          fallbackReason = 'HyperBus did not return a valid diagnostic JSON payload; run the self-uploading command in the desktop console instead.'
+        } catch (execErr) {
+          if (execErr instanceof DiagnosticCanaryBlockedError) {
+            res.setHeader('Cache-Control', 'no-store')
+            res.status(422).json({
+              error: 'Guest diagnostic output blocked by fail-closed Zero-PII Canary Gate',
+              code: 'DIAGNOSTIC_SANITIZATION_GATE_BLOCKED',
+              canaryGate: execErr.canaryGate
+            })
+            return
+          }
+          if (execErr instanceof DiagnosticPayloadTooLargeError) {
+            res.status(413).json({
+              error: execErr.message,
+              code: 'DIAGNOSTIC_PAYLOAD_TOO_LARGE',
+              maxBytes: execErr.maxBytes
+            })
+            return
+          }
+          debug.warn(
+            `HyperBus guest diag execution failed for VM ${vmId}, falling back to console 1-liner: ` +
+            `${execErr instanceof Error ? execErr.message : String(execErr)}`
+          )
+          fallbackReason = 'HyperBus execution timed out or could not complete; run the self-uploading command in the desktop console instead.'
+        }
+      }
+
+      // Case B: HyperBus offline (or execution fallback) -> mint single-use 5-min upload token
+      const currentStatus = serviceProvider().getOfflineGuestDiagStatus(vmId)
+      const minted = serviceProvider().mintOfflineUploadToken(vmId, auth.userId, auth.vm)
+      const origin = resolveRequestOrigin(req)
+      const winScriptUrl = `${origin}/api/diagnostics/guest-script/windows?token=${minted.token}`
+      const linuxScriptUrl = `${origin}/api/diagnostics/guest-script/linux?token=${minted.token}`
+      const uploadUrl = `${origin}/api/diagnostics/offline-upload/${minted.token}`
+
+      const oneLinerWin =
+        `$s=Invoke-RestMethod '${winScriptUrl}'; ` +
+        `$j=& ([scriptblock]::Create($s)) -Stdout; ` +
+        `Invoke-RestMethod -Method Post -Uri '${uploadUrl}' -ContentType 'application/json' -Body $j`
+      const oneLinerLinux =
+        `curl -fsSL '${linuxScriptUrl}' | bash | ` +
+        `curl -fsS -X POST -H 'Content-Type: application/json' --data-binary @- '${uploadUrl}'`
+
+      res.setHeader('Cache-Control', 'no-store')
+      res.setHeader('X-Content-Type-Options', 'nosniff')
+      res.status(200).json({
+        mode: 'console_one_liner',
+        reason: fallbackReason,
+        expiresAt: minted.expiresAt,
+        currentReceivedAt: currentStatus.receivedAt,
+        oneLinerWin,
+        oneLinerLinux
+      })
+    } catch (error) {
+      debug.error(`Failed to run guest diagnostics for VM ${vmId}:`, error)
+      res.status(500).json({ error: 'Failed to run guest diagnostics' })
     }
   })
 

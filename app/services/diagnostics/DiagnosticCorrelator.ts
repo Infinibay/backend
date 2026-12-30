@@ -107,14 +107,14 @@ export class DiagnosticCorrelator {
       rootCauses.push({
         id: 'RC-01',
         severity: 'critical',
-        title: `virtio-vsock atascado antes de 0x0F (${vsockStatusHex || 'viosock/WSP fallido'}) — HyperBus caído`,
+        title: `virtio-vsock stuck before 0x0F (${vsockStatusHex || 'viosock/WSP failed'}) — HyperBus offline`,
         summary:
-          'El dispositivo PCI virtio-vsock del guest (o VirtioSocketWSP en Windows) no alcanzó DRIVER_OK (0x0F), impidiendo que Infiniservice establezca la sesión HyperBus y dejando sin telemetría de ventanas a las tarjetas de privacidad.',
+          'The guest virtio-vsock PCI device (or VirtioSocketWSP on Windows) did not reach DRIVER_OK (0x0F), preventing Infiniservice from establishing a HyperBus session and leaving privacy cards without window geometry telemetry.',
         affectedLayers: uniqueLayers(related, ['L2', 'L5', 'L6']),
         checkIds: related.map(c => c.id),
         evidence: pickEvidence([l2Vsock, l5Offline, l5Hyperbus, l5Agent]),
         recommendedAction:
-          'En Windows 11, verificar el servicio VirtioSocketWSP, configurar dependencia `sc config Infiniservice depend= VirtioSocketWSP`, revisar MSI-X shared vector 0 (MessageNumberLimit=1) y confirmar que viosock.sys complete la transición 0x0B -> 0x0F.',
+          'On Windows 11, verify the VirtioSocketWSP service, configure the dependency `sc config Infiniservice depend= VirtioSocketWSP`, inspect MSI-X shared vector 0 (MessageNumberLimit=1), and confirm viosock.sys completes the 0x0B -> 0x0F transition.',
         suppressedCascadeIds: cascades
       })
     }
@@ -139,23 +139,23 @@ export class DiagnosticCorrelator {
       for (const c of related) coveredIds.add(c.id)
 
       const reasonParts: string[] = []
-      if (heliosDown) reasonParts.push('helios-host (:9454) inalcanzable')
-      if (stickyLost) reasonParts.push('sticky_device_lost activo')
-      if (shmBadHandshake) reasonParts.push(`handshake SHM incompleto (host_state=${shmHostState}, guest_state=${shmGuestState})`)
-      if (q0Stuck) reasonParts.push('cola Q0 cmd con backlog atascado (head != tail)')
-      if (syncStall) reasonParts.push('sync_slots WSI/DXVK atascados o en valor impar')
+      if (heliosDown) reasonParts.push('helios-host (:9454) unreachable')
+      if (stickyLost) reasonParts.push('sticky_device_lost active')
+      if (shmBadHandshake) reasonParts.push(`incomplete SHM handshake (host_state=${shmHostState}, guest_state=${shmGuestState})`)
+      if (q0Stuck) reasonParts.push('Q0 command queue backlog stalled (head != tail)')
+      if (syncStall) reasonParts.push('WSI/DXVK sync_slots stalled or stuck at odd value')
 
       rootCauses.push({
         id: 'RC-02',
         severity: 'critical',
-        title: `Bloqueo o degradación en Helios vGPU SHM / WSI (${reasonParts.join('; ')})`,
+        title: `Helios vGPU SHM / WSI stall or degradation (${reasonParts.join('; ')})`,
         summary:
-          'Se detectó un fallo en el plano de datos Helios vGPU (superblock SHM, cola Q0 o tabla sync_slots de HostStatusBlock en 0x1100), lo cual explica congelamientos de renderizado 3D/DXVK o pérdida de frames presentados.',
+          'A fault was detected in the Helios vGPU data plane (SHM superblock, Q0 command ring, or HostStatusBlock sync_slots table at 0x1100), which causes 3D/DXVK rendering freezes or dropped presented frames.',
         affectedLayers: uniqueLayers(related, ['L3']),
         checkIds: related.map(c => c.id),
         evidence: pickEvidence([l3Shm, l3Sync, l3Health]),
         recommendedAction:
-          'Inspeccionar el estado de helios-host (`docker logs infinibay-helios-host`), verificar `sticky_device_lost` / `sync_slots` en `/dev/shm/helios/<vm>.shm` y confirmar que el ICD guest y helios-host comparten el mismo `session_epoch` y avance de `encode_done_val`.',
+          'Inspect helios-host logs (`docker logs infinibay-helios-host`), verify `sticky_device_lost` / `sync_slots` in `/dev/shm/helios/<vm>.shm`, and confirm the guest ICD and helios-host share the same `session_epoch` and advance `encode_done_val`.',
         suppressedCascadeIds: []
       })
     }
@@ -186,14 +186,14 @@ export class DiagnosticCorrelator {
       rootCauses.push({
         id: 'RC-03',
         severity: 'critical',
-        title: 'InfiniGPU Host inaccesible o namespace de red `service:backend` huérfano (:9443/:9444)',
+        title: 'InfiniGPU Host unreachable or orphaned `service:backend` network namespace (:9443/:9444)',
         summary:
-          'infinigpu-host no responde en loopback (:9444/:9443) o divergió su netns respecto a infinibay-backend, provocando resets TCP (ECONNRESET) y bloqueando streaming y vistas previas.',
+          'infinigpu-host is not responding on loopback (:9444/:9443) or its network namespace diverged from infinibay-backend, causing TCP resets (ECONNRESET) and blocking streaming and desktop previews.',
         affectedLayers: uniqueLayers(related, ['L1', 'L4']),
         checkIds: related.map(c => c.id),
         evidence: pickEvidence([l1Net, l4Health, l4Probe]),
         recommendedAction:
-          'Recrear los sidecars sin reiniciar backend de forma aislada: `docker compose up -d --no-deps --force-recreate infinigpu-host helios-host` (o `./dev.sh restart`).',
+          'Recreate the GPU sidecars without restarting backend in isolation: `docker compose up -d --no-deps --force-recreate infinigpu-host helios-host` (or `./dev.sh restart`).',
         suppressedCascadeIds: cascades
       })
     }
@@ -217,14 +217,14 @@ export class DiagnosticCorrelator {
       rootCauses.push({
         id: 'RC-04',
         severity: 'critical',
-        title: 'Incompatibilidad de versión/protocolo entre infinigpu-client e infinigpu-host',
+        title: 'Protocol/version mismatch between infinigpu-client and infinigpu-host',
         summary:
-          'Se detectó un desajuste de versión de protocolo (código de salida 3, snapshot de cliente o paridad entre daemons) entre el cliente nativo y el daemon infinigpu-host.',
+          'A protocol version mismatch was detected (headless probe exit code 3, client telemetry snapshot, or cross-daemon parity check) between the native client and the infinigpu-host daemon.',
         affectedLayers: uniqueLayers(related, ['L4']),
         checkIds: related.map(c => c.id),
         evidence: pickEvidence([l4Ver, l4Probe, l4Cli, l6Ops]),
         recommendedAction:
-          'Alinear las versiones de `infinigpu-host` e `infinigpu-client` recompilando y desplegando ambos desde el mismo commit (`./dev.sh build`).',
+          'Align `infinigpu-host` and `infinigpu-client` versions by rebuilding and deploying both from the same commit (`./dev.sh build`).',
         suppressedCascadeIds: []
       })
     }
@@ -244,14 +244,14 @@ export class DiagnosticCorrelator {
       rootCauses.push({
         id: 'RC-05',
         severity: related.some(c => c.status === 'fail') ? 'critical' : 'warning',
-        title: 'Codificador de video por hardware degradado (NVENC/VA-API en fallback por software)',
+        title: 'Hardware video encoder degraded (NVENC/VA-API software fallback)',
         summary:
-          'infinigpu-host no dispone de codificación por hardware activa (NVENC/VA-API) o falló la sonda activa del pipeline de video, incrementando latencia y uso de CPU.',
+          'infinigpu-host does not have active hardware encoding (NVENC/VA-API) or the active video pipeline probe failed, increasing streaming latency and host CPU usage.',
         affectedLayers: ['L4'],
         checkIds: related.map(c => c.id),
         evidence: pickEvidence(related),
         recommendedAction:
-          'Verificar librerías NVIDIA staged (`./infinigpu/scripts/stage-nvidia-egl.sh`), permisos de `/dev/dri/renderD*` y drivers VA-API (`mesa-va-drivers` / `intel-media-va-driver-non-free`).',
+          'Verify staged NVIDIA libraries (`./infinigpu/scripts/stage-nvidia-egl.sh`), `/dev/dri/renderD*` permissions, and VA-API drivers (`mesa-va-drivers` / `intel-media-va-driver-non-free`).',
         suppressedCascadeIds: []
       })
     }
@@ -279,14 +279,14 @@ export class DiagnosticCorrelator {
       rootCauses.push({
         id: 'RC-06',
         severity: 'critical',
-        title: 'Agente del guest (Infiniservice / HeliosGuestAgent) desconectado',
+        title: 'Guest agent (Infiniservice / HeliosGuestAgent) disconnected',
         summary:
-          'El transporte VMM está sano (o no es el cuello de botella), pero Infiniservice no mantiene una conexión HyperBus activa con el backend.',
+          'The VMM transport is healthy (or not the bottleneck), but Infiniservice does not maintain an active HyperBus connection to the backend.',
         affectedLayers: uniqueLayers(related, ['L5']),
         checkIds: related.map(c => c.id),
         evidence: pickEvidence([l5Hyperbus, l5Agent, l2Vsock]),
         recommendedAction:
-          'Verificar dentro del guest que el servicio `Infiniservice` / `infiniservice` y `HeliosGuestAgent` estén en ejecución y que `hyperbus-bridge` esté activo en el host.',
+          'Verify inside the guest that `Infiniservice` / `infiniservice` and `HeliosGuestAgent` are running and that `hyperbus-bridge` is active on the host.',
         suppressedCascadeIds: cascades
       })
     }
@@ -307,14 +307,14 @@ export class DiagnosticCorrelator {
       rootCauses.push({
         id: 'RC-07',
         severity: l3Vram?.status === 'fail' || l3Shm?.evidence.vram_pressure_level === 2 ? 'critical' : 'warning',
-        title: 'Presión o agotamiento de cuota VRAM de GPU',
+        title: 'GPU VRAM quota pressure or exhaustion',
         summary:
-          'El uso de VRAM del escritorio alcanzó el umbral soft/hard configurado en el ledger de Helios/InfiniGPU, lo que puede provocar degradación de rendimiento o fallos de asignación.',
+          'Desktop VRAM usage reached the soft/hard threshold configured in the Helios/InfiniGPU ledger, which may cause performance degradation or allocation failures.',
         affectedLayers: uniqueLayers(related, ['L3']),
         checkIds: related.map(c => c.id),
         evidence: pickEvidence([l3Vram, l3Shm]),
         recommendedAction:
-          'Incrementar `gpuVramMaxMb` en la configuración del escritorio o reducir la concurrencia de escritorios 3D activos en la misma GPU.',
+          'Increase `gpuVramMaxMb` in the desktop configuration or reduce concurrent active 3D desktops sharing the same GPU.',
         suppressedCascadeIds: []
       })
     }
@@ -339,14 +339,14 @@ export class DiagnosticCorrelator {
       rootCauses.push({
         id: 'RC-08',
         severity: related.some(c => c.status === 'fail') ? 'critical' : 'warning',
-        title: 'Pipeline de vistas previas / tarjetas de privacidad sin geometría de ventanas',
+        title: 'Desktop preview / privacy card pipeline missing window geometry',
         summary:
-          'No se dispone de snapshot reciente de `window_geometry` o el endpoint de miniaturas no está listo, provocando fallback a blur completo o ausencia de vista previa.',
+          'No recent `window_geometry` snapshot is available or the thumbnail endpoint is not ready, causing full-blur fallback or missing desktop previews.',
         affectedLayers: uniqueLayers(related, ['L5', 'L6']),
         checkIds: related.map(c => c.id),
         evidence: pickEvidence([l5Geom, l6Preview]),
         recommendedAction:
-          'Verificar que el helper de geometría de ventanas en sesión de usuario (Session-1 en Windows / Wayland-X11 en Linux) envíe `window_geometry` con `reliable: true` y que el framebuffer HFB0 esté activo.',
+          'Verify that the user-session window geometry helper (Session-1 on Windows / Wayland-X11 on Linux) reports `window_geometry` with `reliable: true` and that the HFB0 framebuffer is active.',
         suppressedCascadeIds: []
       })
     }

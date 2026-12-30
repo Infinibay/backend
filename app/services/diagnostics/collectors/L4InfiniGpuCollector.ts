@@ -146,15 +146,15 @@ export async function collectL4InfiniGpu (
         status: isInfiniGpuVm ? 'fail' : 'skip',
         severity: isInfiniGpuVm ? 'critical' : 'info',
         summary: isInfiniGpuVm
-          ? `infinigpu-host no responde en ${baseUrl}/health (${health.error ?? `HTTP ${health.status}`}).`
-          : 'infinigpu-host inactivo y el escritorio no usa protocolo infinigpu.',
+          ? `infinigpu-host is not responding at ${baseUrl}/health (${health.error ?? `HTTP ${health.status}`}).`
+          : 'infinigpu-host is inactive and this desktop does not use the infinigpu protocol.',
         evidence: {
           infinigpu_reachable: false,
           health_http_status: health.status,
           protocol
         },
         recommendation: isInfiniGpuVm
-          ? 'Verificar contenedor infinibay-infinigpu-host o recrear sidecars si infinibay-backend fue reiniciado.'
+          ? 'Check the infinibay-infinigpu-host container or recreate GPU sidecars if infinibay-backend was restarted.'
           : undefined,
         durationMs: Date.now() - t0
       })
@@ -178,7 +178,7 @@ export async function collectL4InfiniGpu (
         title: 'InfiniGPU Host Control Plane (:9444)',
         status: 'pass',
         severity: 'info',
-        summary: `infinigpu-host saludable (GPUs=${Number(healthObj.gpus ?? 0)}, sesiones=${sessions.length}, bridge_adjunto=${Boolean(vmBridge)}).`,
+        summary: `infinigpu-host healthy (GPUs=${Number(healthObj.gpus ?? 0)}, sessions=${sessions.length}, bridge_attached=${Boolean(vmBridge)}).`,
         evidence: {
           infinigpu_reachable: true,
           health_http_status: health.status,
@@ -207,7 +207,7 @@ export async function collectL4InfiniGpu (
         title: 'Hardware Video Encoder (NVENC / VA-API)',
         status: 'skip',
         severity: 'info',
-        summary: 'Telemetría encoder_stats y /diag/gpu-caps no disponibles en infinigpu-host.',
+        summary: 'encoder_stats telemetry and /diag/gpu-caps unavailable on infinigpu-host.',
         evidence: { encoder_stats_available: false, gpu_caps_available: false },
         durationMs: Date.now() - t0
       })
@@ -239,8 +239,8 @@ export async function collectL4InfiniGpu (
         status: swFallback ? 'warn' : 'pass',
         severity: swFallback ? 'warning' : 'info',
         summary: swFallback
-          ? `Codificador en fallback por software (${backendName}); NVENC/VA-API deshabilitado o degradado.`
-          : `Codificador hardware operativo (${backendName}, nvenc=${nvencAvailable}, vaapi=${vaapiAvailable}, frames=${enc?.frames_encoded ?? 0}).`,
+          ? `Encoder running in software fallback (${backendName}); NVENC/VA-API disabled or degraded.`
+          : `Hardware encoder operational (${backendName}, nvenc=${nvencAvailable}, vaapi=${vaapiAvailable}, frames=${enc?.frames_encoded ?? 0}).`,
         evidence: {
           encoder_backend: backendName,
           nvenc_available: nvencAvailable,
@@ -251,7 +251,7 @@ export async function collectL4InfiniGpu (
           avg_encode_us: Number(enc?.avg_encode_us ?? 0)
         },
         recommendation: swFallback
-          ? 'Revisar librerías NVENC staged o drivers VA-API (mesa-va-drivers / intel-media-va-driver-non-free).'
+          ? 'Verify staged NVENC libraries or VA-API drivers (mesa-va-drivers / intel-media-va-driver-non-free).'
           : undefined,
         durationMs: Date.now() - t0
       })
@@ -268,7 +268,7 @@ export async function collectL4InfiniGpu (
         title: 'InfiniGPU Ephemeral Active Probe (Encoder / HPRS / Audio / Input)',
         status: 'skip',
         severity: 'info',
-        summary: 'Sondas activas deshabilitadas (`includeActiveProbes=false`).',
+        summary: 'Active probes disabled (`includeActiveProbes=false`).',
         evidence: { active_probes_enabled: false },
         durationMs: Date.now() - t0
       })
@@ -279,7 +279,7 @@ export async function collectL4InfiniGpu (
         title: 'InfiniGPU Ephemeral Active Probe (Encoder / HPRS / Audio / Input)',
         status: 'skip',
         severity: 'info',
-        summary: 'infinigpu-host inalcanzable; sonda activa omitida.',
+        summary: 'infinigpu-host unreachable; active probe skipped.',
         evidence: { infinigpu_reachable: false },
         durationMs: Date.now() - t0
       })
@@ -298,7 +298,7 @@ export async function collectL4InfiniGpu (
           title: 'InfiniGPU Ephemeral Active Probe (Encoder / HPRS / Audio / Input)',
           status: 'skip',
           severity: 'info',
-          summary: 'Endpoint /diag/active-probe no soportado en esta versión de infinigpu-host.',
+          summary: 'Endpoint /diag/active-probe not supported in this infinigpu-host version.',
           evidence: { endpoint_supported: false, http_status: probeRes.status },
           durationMs: Date.now() - t0
         })
@@ -309,7 +309,7 @@ export async function collectL4InfiniGpu (
           title: 'InfiniGPU Ephemeral Active Probe (Encoder / HPRS / Audio / Input)',
           status: 'fail',
           severity: 'critical',
-          summary: `Sonda activa InfiniGPU falló (${probeRes.error ?? `HTTP ${probeRes.status}`}).`,
+          summary: `InfiniGPU active probe failed (${probeRes.error ?? `HTTP ${probeRes.status}`}).`,
           evidence: { endpoint_supported: true, http_status: probeRes.status, probe_ok: false },
           durationMs: Date.now() - t0
         })
@@ -331,8 +331,8 @@ export async function collectL4InfiniGpu (
           status,
           severity: status === 'fail' ? 'critical' : status === 'warn' ? 'warning' : 'info',
           summary: allOk
-            ? `Sonda activa __diag_ephemeral__ OK (backend=${String(p.encoder_backend ?? 'hw')}, zero_reorder=${zeroReorderOk}, hprs=${hprsOk}, audio=${audioOk}, input=${inputOk}).`
-            : `Anomalía en sonda activa InfiniGPU (ok=${probeOk}, zero_reorder=${zeroReorderOk}, hprs=${hprsOk}, audio=${audioOk}, input=${inputOk}).`,
+            ? `Active probe __diag_ephemeral__ OK (backend=${String(p.encoder_backend ?? 'hw')}, zero_reorder=${zeroReorderOk}, hprs=${hprsOk}, audio=${audioOk}, input=${inputOk}).`
+            : `InfiniGPU active probe anomaly (ok=${probeOk}, zero_reorder=${zeroReorderOk}, hprs=${hprsOk}, audio=${audioOk}, input=${inputOk}).`,
           evidence: {
             endpoint_supported: true,
             probe_ok: probeOk,
@@ -362,8 +362,8 @@ export async function collectL4InfiniGpu (
         status: 'skip',
         severity: 'info',
         summary: !options.debugModeActive
-          ? 'Debug Mode inactivo; traza de infinigpu-host omitida.'
-          : 'infinigpu-host inalcanzable; traza omitida.',
+          ? 'Debug Mode inactive; infinigpu-host trace skipped.'
+          : 'infinigpu-host unreachable; trace skipped.',
         evidence: { debug_mode_active: Boolean(options.debugModeActive), infinigpu_reachable: infiniReachable },
         durationMs: Date.now() - t0
       })
@@ -376,7 +376,7 @@ export async function collectL4InfiniGpu (
           title: 'InfiniGPU Host Debug Trace (/vm/:id/debug-trace)',
           status: 'skip',
           severity: 'info',
-          summary: 'Endpoint /vm/:id/debug-trace no soportado en esta versión de infinigpu-host.',
+          summary: 'Endpoint /vm/:id/debug-trace not supported in this infinigpu-host version.',
           evidence: { endpoint_supported: false, http_status: traceRes.status },
           durationMs: Date.now() - t0
         })
@@ -387,7 +387,7 @@ export async function collectL4InfiniGpu (
           title: 'InfiniGPU Host Debug Trace (/vm/:id/debug-trace)',
           status: 'warn',
           severity: 'warning',
-          summary: `No se pudo leer debug-trace de infinigpu-host (${traceRes.error ?? `HTTP ${traceRes.status}`}).`,
+          summary: `Could not read infinigpu-host debug-trace (${traceRes.error ?? `HTTP ${traceRes.status}`}).`,
           evidence: { http_status: traceRes.status },
           durationMs: Date.now() - t0
         })
@@ -401,7 +401,7 @@ export async function collectL4InfiniGpu (
           title: 'InfiniGPU Host Debug Trace (/vm/:id/debug-trace)',
           status: encErrors > 0 ? 'warn' : 'pass',
           severity: encErrors > 0 ? 'warning' : 'info',
-          summary: `Traza InfiniGPU recolectada (${events.length} entradas, encode_errors=${encErrors}).`,
+          summary: `InfiniGPU trace collected (${events.length} entries, encode_errors=${encErrors}).`,
           evidence: {
             trace_enabled: Boolean(d.enabled ?? true),
             trace_entries_count: events.length,
@@ -431,8 +431,8 @@ export async function collectL4InfiniGpu (
       status,
       severity: status === 'warn' ? 'warning' : 'info',
       summary: sockExists
-        ? `Socket HPRS presente (frames_presented=${hp?.frames_presented ?? 0}, zero_copy=${hp?.frames_zero_copy ?? 0}, fallback_staging=${hp?.frames_fallback_staging ?? 0}).`
-        : 'Socket /run/helios/present.sock no presente; el escritorio usará captura HFB0/staging.',
+        ? `HPRS socket present (frames_presented=${hp?.frames_presented ?? 0}, zero_copy=${hp?.frames_zero_copy ?? 0}, fallback_staging=${hp?.frames_fallback_staging ?? 0}).`
+        : 'Socket /run/helios/present.sock not found; desktop will use HFB0/staging capture.',
       evidence: {
         hprs_socket_exists: sockExists,
         active_surfaces: Number(hp?.active_surfaces ?? 0),
@@ -457,10 +457,10 @@ export async function collectL4InfiniGpu (
         title: 'InfiniGPU Headless Streaming & Protocol Probe',
         status: 'skip',
         severity: 'info',
-        summary: 'Binario de sonda headless no encontrado; omitido (instalar en /opt/infinibay/infinigpu-diag o configurar INFINIGPU_DIAG_BIN).',
+        summary: 'Headless probe binary not found; skipped (install at /opt/infinibay/infinigpu-diag or set INFINIGPU_DIAG_BIN).',
         evidence: { diag_binary_staged: false },
         recommendation:
-          'Compilar y copiar `infinigpu-client-core` a `/opt/infinibay/infinigpu-diag` para habilitar pruebas activas de streaming.',
+          'Build and stage `infinigpu-client-core` at `/opt/infinibay/infinigpu-diag` to enable active streaming probes.',
         durationMs: Date.now() - t0
       })
     } else {
@@ -521,8 +521,8 @@ export async function collectL4InfiniGpu (
           status: ok ? 'pass' : 'warn',
           severity: ok ? 'info' : 'warning',
           summary: ok
-            ? `Sonda headless OK (${framesReceived} frames, ${idrFrames} IDR, ${width}x${height} ${codec}, RTT=${pingRttMs} ms, FPS=${measuredFps}).`
-            : `Sonda headless conectó pero recibió ${framesReceived} frames.`,
+            ? `Headless probe OK (${framesReceived} frames, ${idrFrames} IDR, ${width}x${height} ${codec}, RTT=${pingRttMs} ms, FPS=${measuredFps}).`
+            : `Headless probe connected but received ${framesReceived} frames.`,
           evidence: {
             diag_binary_staged: true,
             exit_code: 0,
@@ -561,7 +561,7 @@ export async function collectL4InfiniGpu (
             title: 'InfiniGPU Client/Host Protocol Version Parity',
             status: 'fail',
             severity: 'critical',
-            summary: `Incompatibilidad de versión de protocolo entre infinigpu-client (v${String(parsed.protocol_version_client ?? '?')}) e infinigpu-host (v${String(parsed.protocol_version_server ?? '?')}).`,
+            summary: `Protocol version mismatch between infinigpu-client (v${String(parsed.protocol_version_client ?? '?')}) and infinigpu-host (v${String(parsed.protocol_version_server ?? '?')}).`,
             evidence: {
               version_mismatch: true,
               exit_code: 3,
@@ -569,7 +569,7 @@ export async function collectL4InfiniGpu (
               protocol_version_client: Number(parsed.protocol_version_client ?? 0) || 0,
               protocol_version_server: Number(parsed.protocol_version_server ?? 0) || 0
             },
-            recommendation: 'Actualizar infinigpu-client o reconstruir infinigpu-host para que ambos compartan la misma versión de protocolo RFC-0001.',
+            recommendation: 'Update infinigpu-client or rebuild infinigpu-host so both share the same RFC-0001 protocol version.',
             durationMs: Date.now() - t0
           })
         } else {
@@ -580,7 +580,7 @@ export async function collectL4InfiniGpu (
             title: 'InfiniGPU Headless Streaming & Protocol Probe',
             status: 'fail',
             severity: 'critical',
-            summary: `Sonda headless falló (exit_code=${exitCode}, razón=${reason}).`,
+            summary: `Headless probe failed (exit_code=${exitCode}, reason=${reason}).`,
             evidence: {
               diag_binary_staged: true,
               exit_code: exitCode,
@@ -606,7 +606,7 @@ export async function collectL4InfiniGpu (
         title: 'InfiniGPU Client Telemetry Snapshot (Decoder / RTT / Pacer)',
         status: 'skip',
         severity: 'info',
-        summary: 'No se recibió snapshot de telemetría del cliente en los últimos 10 minutos.',
+        summary: 'No client telemetry snapshot received in the last 10 minutes.',
         evidence: { client_snapshot_present: false },
         durationMs: Date.now() - t0
       })
@@ -615,9 +615,12 @@ export async function collectL4InfiniGpu (
       const hostProto = options.sharedState?.infiniGpuProtoVer ?? 0
       const protoMismatch = hostProto > 0 && s.protocol_version > 0 && hostProto !== s.protocol_version
       const failCond = protoMismatch || s.trapped_frames > 10 || s.p_frame_drops > 20
+      // OpenH264 is Infinibay's intentional 0-frame-delay default decoder (not a degraded fallback).
+      const isIntentionalOpenH264 = String(s.decoder_backend ?? '').trim().toLowerCase() === 'openh264'
+      const hwdecDegraded = !s.hwdec_active && !isIntentionalOpenH264
       const warnCond =
         !failCond &&
-        (!s.hwdec_active ||
+        (hwdecDegraded ||
           !s.pacer_wired ||
           s.rtt_p95_ms > 100 ||
           s.decode_p95_ms > 25 ||
@@ -634,10 +637,10 @@ export async function collectL4InfiniGpu (
         status,
         severity: status === 'fail' ? 'critical' : status === 'warn' ? 'warning' : 'info',
         summary: protoMismatch
-          ? `Versión de protocolo del cliente (v${s.protocol_version}) difiere de infinigpu-host (v${hostProto}).`
+          ? `Client protocol version (v${s.protocol_version}) differs from infinigpu-host (v${hostProto}).`
           : failCond
-            ? `Degradación severa reportada por cliente ${s.client_type}/${s.client_os} (trapped_frames=${s.trapped_frames}, p_frame_drops=${s.p_frame_drops}).`
-            : `Cliente ${s.client_type} v${s.client_version} (${s.client_os}, dec=${s.decoder_backend}, hwdec=${s.hwdec_active}, RTT p95=${s.rtt_p95_ms}ms, FPS=${s.fps}).`,
+            ? `Severe degradation reported by ${s.client_type}/${s.client_os} client (trapped_frames=${s.trapped_frames}, p_frame_drops=${s.p_frame_drops}).`
+            : `Client ${s.client_type} v${s.client_version} (${s.client_os}, dec=${s.decoder_backend}, hwdec=${s.hwdec_active}, RTT p95=${s.rtt_p95_ms}ms, FPS=${s.fps}).`,
         evidence: {
           client_snapshot_present: true,
           client_type: s.client_type,
@@ -660,7 +663,7 @@ export async function collectL4InfiniGpu (
           usb_err: s.usb_err
         },
         recommendation: status !== 'pass'
-          ? 'Revisar decodificador hardware del cliente, red/RTT o paridad de versión con infinigpu-host.'
+          ? 'Check client decoder configuration, network RTT/jitter, or protocol version parity with infinigpu-host.'
           : undefined,
         durationMs: Date.now() - t0
       })

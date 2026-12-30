@@ -48,6 +48,7 @@ export interface DiagnosticBundleServiceOptions {
   perCollectorTimeoutMs?: number
   clientSnapshotTtlMs?: number
   offlineGuestDiagTtlMs?: number
+  offlineUploadTokenTtlMs?: number
   reaperIntervalMs?: number
   debugStateFilePath?: string
   disableDebugStatePersistence?: boolean
@@ -98,6 +99,37 @@ export class DiagnosticCanaryBlockedError extends Error {
   }
 }
 
+export class DiagnosticUploadTokenNotFoundError extends Error {
+  constructor (message = 'Offline diagnostic upload token not found') {
+    super(message)
+    this.name = 'DiagnosticUploadTokenNotFoundError'
+  }
+}
+
+export class DiagnosticUploadTokenExpiredError extends Error {
+  constructor (message = 'Offline diagnostic upload token has expired or already been used') {
+    super(message)
+    this.name = 'DiagnosticUploadTokenExpiredError'
+  }
+}
+
+export interface OfflineUploadTokenEntry {
+  token: string
+  vmId: string
+  userId: string
+  vmCtx: DiagnosticVmContext
+  createdAtMs: number
+  expiresAtMs: number
+  expiresAtIso: string
+}
+
+export interface OfflineGuestDiagStatus {
+  present: boolean
+  os: string | null
+  receivedAt: string | null
+  expiresAt: string | null
+}
+
 export interface CachedDiagnosticBundle {
   bundleId: string
   vmId: string
@@ -130,6 +162,9 @@ export const MAX_OFFLINE_GUEST_DIAG_BYTES = 128 * 1024 // 128 KiB
 const DEFAULT_BUNDLE_TTL_MS = 15 * 60 * 1000 // 15 minutes
 const DEFAULT_CLIENT_SNAPSHOT_TTL_MS = 10 * 60 * 1000 // 10 minutes
 const DEFAULT_OFFLINE_GUEST_DIAG_TTL_MS = 15 * 60 * 1000 // 15 minutes
+const DEFAULT_OFFLINE_UPLOAD_TOKEN_TTL_MS = 5 * 60 * 1000 // 5 minutes
+const CONSUMED_UPLOAD_TOKEN_RETAIN_MS = 15 * 60 * 1000 // 15 minutes (for 410 Gone replay feedback)
+const MAX_ACTIVE_UPLOAD_TOKENS = 256
 const DEFAULT_MAX_CACHED_BUNDLES = 25
 const DEFAULT_MIN_RUN_INTERVAL_MS = 3_000 // 3 seconds per VM
 const DEFAULT_COLLECTOR_TIMEOUT_MS = 6_000
@@ -431,6 +466,7 @@ export class DiagnosticBundleService {
   private readonly perCollectorTimeoutMs: number
   private readonly clientSnapshotTtlMs: number
   private readonly offlineGuestDiagTtlMs: number
+  private readonly offlineUploadTokenTtlMs: number
   private readonly debugStateFilePath: string | null
   private readonly notifyTargetsImpl: (
     vmId: string,
@@ -448,6 +484,8 @@ export class DiagnosticBundleService {
   private readonly debugModes = new Map<string, InternalDebugEntry>()
   private readonly clientSnapshots = new Map<string, CachedClientSnapshot>()
   private readonly offlineGuestDiags = new Map<string, CachedOfflineGuestDiag>()
+  private readonly offlineUploadTokens = new Map<string, OfflineUploadTokenEntry>()
+  private readonly consumedUploadTokens = new Map<string, number>()
   private readonly cleanupTimer: ReturnType<typeof setInterval>
 
   constructor (options: DiagnosticBundleServiceOptions = {}) {
@@ -457,6 +495,7 @@ export class DiagnosticBundleService {
     this.perCollectorTimeoutMs = options.perCollectorTimeoutMs ?? DEFAULT_COLLECTOR_TIMEOUT_MS
     this.clientSnapshotTtlMs = options.clientSnapshotTtlMs ?? DEFAULT_CLIENT_SNAPSHOT_TTL_MS
     this.offlineGuestDiagTtlMs = options.offlineGuestDiagTtlMs ?? DEFAULT_OFFLINE_GUEST_DIAG_TTL_MS
+    this.offlineUploadTokenTtlMs = options.offlineUploadTokenTtlMs ?? DEFAULT_OFFLINE_UPLOAD_TOKEN_TTL_MS
     this.debugStateFilePath = options.disableDebugStatePersistence
       ? null
       : (options.debugStateFilePath ?? resolveDefaultDebugStateFilePath())
@@ -491,6 +530,8 @@ export class DiagnosticBundleService {
     this.debugModes.clear()
     this.clientSnapshots.clear()
     this.offlineGuestDiags.clear()
+    this.offlineUploadTokens.clear()
+    this.consumedUploadTokens.clear()
     this.lastRunByVm.clear()
   }
 
@@ -752,6 +793,15 @@ export class DiagnosticBundleService {
     for (const [vmId, diag] of this.offlineGuestDiags) {
       if (diag.expiresAtMs <= now) this.offlineGuestDiags.delete(vmId)
     }
+    for (const [token, entry] of this.offlineUploadTokens) {
+      if (entry.expiresAtMs <= now) {
+        this.offlineUploadTokens.delete(token)
+        this.consumedUploadTokens.set(token, now + CONSUMED_UPLOAD_TOKEN_RETAIN_MS)
+      }
+    }
+    for (const [token, retainUntilMs] of this.consumedUploadTokens) {
+      if (retainUntilMs <= now) this.consumedUploadTokens.delete(token)
+    }
   }
 
   public storeClientSnapshot (
@@ -929,6 +979,9 @@ export class DiagnosticBundleService {
       expiresAtIso
     })
 
+    // Fresh guest diagnostic data arrived — allow immediate diagnostic re-run without hitting the 3s cooldown
+    this.lastRunByVm.delete(vm.vmId)
+
     return {
       accepted: true,
       os: scrubbedOs,
@@ -936,6 +989,19 @@ export class DiagnosticBundleService {
       expiresAt: expiresAtIso,
       canaryGate: finalGate
     }
+  }
+
+  public ingestOfflineGuestDiag (
+    vm: DiagnosticVmContext,
+    rawPayload: unknown
+  ): {
+    accepted: true
+    os: string
+    checksMergedCount: number
+    expiresAt: string
+    canaryGate: CanaryGateReport
+  } {
+    return this.storeOfflineGuestDiag(vm, rawPayload)
   }
 
   public getOfflineGuestDiag (vmId: string): CachedOfflineGuestDiag | null {
@@ -946,6 +1012,110 @@ export class DiagnosticBundleService {
       return null
     }
     return entry
+  }
+
+  public getOfflineGuestDiagStatus (vmId: string): OfflineGuestDiagStatus {
+    const entry = this.getOfflineGuestDiag(vmId)
+    if (!entry) {
+      return {
+        present: false,
+        os: null,
+        receivedAt: null,
+        expiresAt: null
+      }
+    }
+    return {
+      present: true,
+      os: entry.os,
+      receivedAt: entry.uploadedAtIso,
+      expiresAt: entry.expiresAtIso
+    }
+  }
+
+  // --------------------------------------------------------------------------
+  // Single-use 5-min Offline Guest Diagnostic Upload Tokens (RAM-only)
+  // --------------------------------------------------------------------------
+
+  public mintOfflineUploadToken (
+    vmId: string,
+    userId: string,
+    vmCtx: DiagnosticVmContext
+  ): { token: string; expiresAt: string } {
+    this.evictExpiredSnapshots()
+    while (this.offlineUploadTokens.size >= MAX_ACTIVE_UPLOAD_TOKENS) {
+      const oldest = this.offlineUploadTokens.keys().next().value
+      if (!oldest) break
+      this.offlineUploadTokens.delete(oldest)
+    }
+
+    const token = crypto.randomBytes(32).toString('hex')
+    const nowMs = Date.now()
+    const expiresAtMs = nowMs + this.offlineUploadTokenTtlMs
+    const expiresAtIso = new Date(expiresAtMs).toISOString()
+
+    this.offlineUploadTokens.set(token, {
+      token,
+      vmId,
+      userId,
+      vmCtx,
+      createdAtMs: nowMs,
+      expiresAtMs,
+      expiresAtIso
+    })
+
+    return { token, expiresAt: expiresAtIso }
+  }
+
+  public validateOfflineUploadToken (rawToken: string): OfflineUploadTokenEntry | null {
+    const token = rawToken.trim()
+    if (!/^[a-f0-9]{64}$/i.test(token)) return null
+    const entry = this.offlineUploadTokens.get(token)
+    if (!entry) return null
+    if (entry.expiresAtMs <= Date.now()) {
+      this.offlineUploadTokens.delete(token)
+      this.consumedUploadTokens.set(token, Date.now() + CONSUMED_UPLOAD_TOKEN_RETAIN_MS)
+      return null
+    }
+    return entry
+  }
+
+  public ingestOfflineGuestDiagWithToken (
+    rawToken: string,
+    rawPayload: unknown
+  ): {
+    accepted: true
+    os: string
+    checksMergedCount: number
+    expiresAt: string
+    canaryGate: CanaryGateReport
+  } {
+    const token = rawToken.trim()
+    if (!/^[a-f0-9]{64}$/i.test(token)) {
+      throw new DiagnosticUploadTokenNotFoundError()
+    }
+
+    const entry = this.offlineUploadTokens.get(token)
+    if (!entry) {
+      if (this.consumedUploadTokens.has(token)) {
+        throw new DiagnosticUploadTokenExpiredError()
+      }
+      throw new DiagnosticUploadTokenNotFoundError()
+    }
+
+    const nowMs = Date.now()
+    if (entry.expiresAtMs <= nowMs) {
+      this.offlineUploadTokens.delete(token)
+      this.consumedUploadTokens.set(token, nowMs + CONSUMED_UPLOAD_TOKEN_RETAIN_MS)
+      throw new DiagnosticUploadTokenExpiredError()
+    }
+
+    // Runs full Zero-PII Sanitizer + fail-closed Canary Gate before consuming the single-use token
+    const result = this.ingestOfflineGuestDiag(entry.vmCtx, rawPayload)
+
+    // Consume token on successful ingestion so replays are rejected with 410 Gone
+    this.offlineUploadTokens.delete(token)
+    this.consumedUploadTokens.set(token, Date.now() + CONSUMED_UPLOAD_TOKEN_RETAIN_MS)
+    return result
   }
 
   // --------------------------------------------------------------------------
@@ -1071,7 +1241,7 @@ export class DiagnosticBundleService {
             title: `${meta.title} — Collector Timeout/Error`,
             status: 'fail',
             severity: 'warning',
-            summary: `El recolector ${layerId} no completó a tiempo o arrojó error (${errMsg}).`,
+            summary: `Collector ${layerId} did not complete in time or threw an error (${errMsg}).`,
             evidence: { collector_error: true },
             durationMs: Date.now() - t0
           }

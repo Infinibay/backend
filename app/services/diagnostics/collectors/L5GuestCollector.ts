@@ -32,7 +32,7 @@ export async function collectL5Guest (
         title: 'HyperBus / Infiniservice Agent Connection',
         status: 'skip',
         severity: 'info',
-        summary: `VM en estado '${vm.status}'; conexión de agente omitida.`,
+        summary: `VM is in '${vm.status}' state; guest agent connection check skipped.`,
         evidence: { vm_running: false, connected: false },
         durationMs: Date.now() - t0
       })
@@ -43,7 +43,7 @@ export async function collectL5Guest (
         title: 'HyperBus / Infiniservice Agent Connection',
         status: 'warn',
         severity: 'warning',
-        summary: 'VirtioSocketWatcherService no inicializado en este proceso backend.',
+        summary: 'VirtioSocketWatcherService is not initialized in this backend process.',
         evidence: { watcher_initialized: false, connected: false },
         durationMs: Date.now() - t0
       })
@@ -64,8 +64,8 @@ export async function collectL5Guest (
         status: isConnected ? 'pass' : 'fail',
         severity: isConnected ? 'info' : 'critical',
         summary: isConnected
-          ? `Agente conectado por HyperBus (RTT medio=${avgRttMs >= 0 ? `${avgRttMs} ms` : 'n/d'}, errores=${errorCount}).`
-          : `Infiniservice no está conectado al backend (errores=${errorCount}).`,
+          ? `Guest agent connected over HyperBus (avg RTT=${avgRttMs >= 0 ? `${avgRttMs} ms` : 'n/a'}, errors=${errorCount}).`
+          : `Infiniservice is not connected to backend (errors=${errorCount}).`,
         evidence: {
           watcher_initialized: true,
           connected: isConnected,
@@ -75,7 +75,7 @@ export async function collectL5Guest (
           clock_offset_ms: typeof clockOffsetMs === 'number' ? Math.round(clockOffsetMs) : 0
         },
         recommendation: !isConnected
-          ? 'Verificar transporte virtio-vsock (L2-VSOCK-01), servicio Infiniservice en el guest y hyperbus-bridge en el host.'
+          ? 'Check virtio-vsock transport (L2-VSOCK-01), the Infiniservice guest service, and hyperbus-bridge on the host.'
           : undefined,
         durationMs: Date.now() - t0
       })
@@ -92,7 +92,7 @@ export async function collectL5Guest (
         title: 'Guest Window Geometry Telemetry (Privacy Cards)',
         status: 'skip',
         severity: 'info',
-        summary: 'Telemetría de geometría omitida (VM detenida o watcher no inicializado).',
+        summary: 'Window geometry telemetry skipped (VM stopped or watcher not initialized).',
         evidence: { geom_cache_present: false },
         durationMs: Date.now() - t0
       })
@@ -117,8 +117,8 @@ export async function collectL5Guest (
         status,
         severity: status === 'fail' ? 'critical' : status === 'warn' ? 'warning' : 'info',
         summary: present
-          ? `Geometría activa (reliable=${reliable}, rects=${rectCount}, source=${source}).`
-          : 'Sin snapshot reciente de window_geometry; las vistas previas caerán a blur completo.',
+          ? `Window geometry active (reliable=${reliable}, rects=${rectCount}, source=${source}).`
+          : 'No recent window_geometry snapshot; desktop previews will fall back to full blur.',
         evidence: {
           geom_cache_present: present,
           geom_reliable: reliable,
@@ -129,7 +129,7 @@ export async function collectL5Guest (
         },
         recommendation:
           status !== 'pass'
-            ? 'Verificar que el helper de sesión de usuario (Session-1 en Windows / Wayland-X11 en Linux) reporte window_geometry.'
+            ? 'Verify that the user-session helper (Session-1 on Windows / Wayland-X11 on Linux) reports window_geometry.'
             : undefined,
         durationMs: Date.now() - t0
       })
@@ -146,7 +146,7 @@ export async function collectL5Guest (
         title: 'Guest Critical Services Probe (Infiniservice / HeliosGuestAgent)',
         status: 'fail',
         severity: 'critical',
-        summary: 'Sonda en el guest omitida/fallida porque HyperBus no está conectado.',
+        summary: 'Guest service probe skipped/failed because HyperBus is not connected.',
         evidence: { guest_reachable: false, guest_os_windows: isWindows },
         durationMs: Date.now() - t0
       })
@@ -177,8 +177,8 @@ export async function collectL5Guest (
           status,
           severity: status === 'fail' ? 'critical' : status === 'warn' ? 'warning' : 'info',
           summary: resp.success
-            ? `Sonda de servicios completada (infiniservice=${found.infiniservice ?? 'n/d'}, helios_agent=${heliosSvcState}${isWindows ? `, wsp=${found.virtiosocketwsp ?? 'n/d'}` : ''}).`
-            : 'La consulta segura ServiceList al guest devolvió error.',
+            ? `Guest service probe completed (infiniservice=${found.infiniservice ?? 'n/a'}, helios_agent=${heliosSvcState}${isWindows ? `, wsp=${found.virtiosocketwsp ?? 'n/a'}` : ''}).`
+            : 'Safe ServiceList query to guest returned an error.',
           evidence: {
             guest_reachable: true,
             probe_success: Boolean(resp.success),
@@ -190,7 +190,7 @@ export async function collectL5Guest (
           },
           recommendation:
             status !== 'pass'
-              ? 'Verificar el estado de los servicios Infiniservice, VirtioSocketWSP y HeliosGuestAgent dentro del guest.'
+              ? 'Check the status of Infiniservice, VirtioSocketWSP, and HeliosGuestAgent inside the guest.'
               : undefined,
           durationMs: Date.now() - t0
         })
@@ -201,7 +201,7 @@ export async function collectL5Guest (
           title: 'Guest Critical Services Probe (Infiniservice / HeliosGuestAgent)',
           status: 'warn',
           severity: 'warning',
-          summary: `Timeout o error consultando ServiceList en el guest (${err instanceof Error ? err.message : 'timeout'}).`,
+          summary: `Timeout or error querying ServiceList in guest (${err instanceof Error ? err.message : 'timeout'}).`,
           evidence: {
             guest_reachable: true,
             probe_success: false,
@@ -224,7 +224,7 @@ export async function collectL5Guest (
         title: 'Tier 3 Offline Guest Diagnostic Report Merge',
         status: 'skip',
         severity: 'info',
-        summary: 'No se cargó reporte offline del guest (Tier 3) en los últimos 15 minutos.',
+        summary: 'No Tier 3 offline guest report uploaded in the last 15 minutes.',
         evidence: { offline_diag_present: false },
         durationMs: Date.now() - t0
       })
@@ -276,8 +276,8 @@ export async function collectL5Guest (
         status,
         severity: status === 'fail' ? 'critical' : status === 'warn' ? 'warning' : 'info',
         summary: status === 'pass'
-          ? `Reporte offline Tier 3 (${offline.os}) fusionado sin anomalías (${offline.checksCount} campos verificados).`
-          : `Reporte offline Tier 3 (${offline.os}) detectó anomalías en el guest: ${issueTags.join(', ') || 'revisar evidencia'}.`,
+          ? `Tier 3 offline report (${offline.os}) merged with no anomalies (${offline.checksCount} fields verified).`
+          : `Tier 3 offline report (${offline.os}) detected guest anomalies: ${issueTags.join(', ') || 'check evidence'}.`,
         evidence: {
           offline_diag_present: true,
           offline_os: offline.os,
@@ -286,7 +286,7 @@ export async function collectL5Guest (
           ...c
         },
         recommendation: status !== 'pass'
-          ? 'Corregir los drivers/servicios reportados por el script offline (VirtioSocketWSP, dependencia Infiniservice, helios_shm.sys, registro Khronos Vulkan).'
+          ? 'Fix the guest drivers/services flagged by the offline script (VirtioSocketWSP, Infiniservice dependency, helios_shm.sys, Khronos Vulkan registry).'
           : undefined,
         durationMs: Date.now() - t0
       })

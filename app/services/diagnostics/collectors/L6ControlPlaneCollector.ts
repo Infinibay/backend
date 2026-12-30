@@ -139,8 +139,8 @@ export async function collectL6ControlPlane (
         status,
         severity: status === 'fail' ? 'critical' : status === 'warn' ? 'warning' : 'info',
         summary: migFail
-          ? `PostgreSQL accesible (${latencyMs} ms), pero existen ${failedMigrations} migración(es) Prisma fallidas.`
-          : `PostgreSQL accesible (latencia=${latencyMs} ms, conexiones=${pgConnUsed >= 0 ? pgConnUsed : 'n/d'}, locks_esperando=${pgWaitingLocks >= 0 ? pgWaitingLocks : 'n/d'}).`,
+          ? `PostgreSQL reachable (${latencyMs} ms), but ${failedMigrations} failed Prisma migration(s) exist.`
+          : `PostgreSQL reachable (latency=${latencyMs} ms, connections=${pgConnUsed >= 0 ? pgConnUsed : 'n/a'}, waiting_locks=${pgWaitingLocks >= 0 ? pgWaitingLocks : 'n/a'}).`,
         evidence: {
           pg_reachable: true,
           pg_ping_ms: latencyMs,
@@ -149,9 +149,9 @@ export async function collectL6ControlPlane (
           pg_waiting_locks: pgWaitingLocks
         },
         recommendation: migFail
-          ? 'Resolver migraciones Prisma pendientes/fallidas con `npx prisma migrate status`.'
+          ? 'Resolve pending/failed Prisma migrations with `npx prisma migrate status`.'
           : warnCond
-            ? 'Inspeccionar bloqueos en `pg_stat_activity` o latencia de PostgreSQL.'
+            ? 'Inspect lock contention in `pg_stat_activity` or PostgreSQL query latency.'
             : undefined,
         durationMs: Date.now() - t0
       })
@@ -162,9 +162,9 @@ export async function collectL6ControlPlane (
         title: 'PostgreSQL / Prisma Connectivity, Migrations & Lock Contention',
         status: 'fail',
         severity: 'critical',
-        summary: `Error al consultar PostgreSQL (${err instanceof Error ? err.message : 'db_error'}).`,
+        summary: `Failed querying PostgreSQL (${err instanceof Error ? err.message : 'db_error'}).`,
         evidence: { pg_reachable: false },
-        recommendation: 'Verificar salud de infinibay-postgres y conectividad DATABASE_URL.',
+        recommendation: 'Check infinibay-postgres container health and DATABASE_URL connectivity.',
         durationMs: Date.now() - t0
       })
     }
@@ -193,10 +193,10 @@ export async function collectL6ControlPlane (
       status,
       severity: status === 'fail' ? 'critical' : status === 'warn' ? 'warning' : 'info',
       summary: missingConfig
-        ? 'La VM no posee registro MachineConfiguration asociado.'
+        ? 'VM does not have an associated MachineConfiguration record.'
         : driftDetected
-          ? `Deriva detectada entre DB (status=${dbStatus}) y VMM en ejecución (runtime=${runtimeState}).`
-          : `Registro DB consistente (status=${dbStatus}, protocol=${cfg.graphicProtocol ?? 'vnc'}, gpuMode=${cfg.gpuMode}, setupComplete=${Boolean(cfg.setupComplete)}).`,
+          ? `State drift detected between DB (status=${dbStatus}) and live VMM (runtime=${runtimeState}).`
+          : `DB record consistent (status=${dbStatus}, protocol=${cfg.graphicProtocol ?? 'vnc'}, gpuMode=${cfg.gpuMode}, setupComplete=${Boolean(cfg.setupComplete)}).`,
       evidence: {
         db_status: dbStatus,
         runtime_state: runtimeState ?? 'unknown',
@@ -209,7 +209,7 @@ export async function collectL6ControlPlane (
         setup_complete: Boolean(cfg?.setupComplete)
       },
       recommendation: driftDetected
-        ? 'Sincronizar estado del escritorio o reiniciar limpiamente el proceso VMM.'
+        ? 'Synchronize desktop state or perform a clean restart of the VMM process.'
         : undefined,
       durationMs: Date.now() - t0
     })
@@ -226,7 +226,7 @@ export async function collectL6ControlPlane (
         title: 'Desktop Preview & Privacy Card Telemetry Pipeline',
         status: 'skip',
         severity: 'info',
-        summary: 'VM detenida; pipeline de vistas previas no activo.',
+        summary: 'VM stopped; desktop preview pipeline inactive.',
         evidence: { vm_running: false },
         durationMs: Date.now() - t0
       })
@@ -245,8 +245,8 @@ export async function collectL6ControlPlane (
         severity: status === 'warn' ? 'warning' : 'info',
         summary:
           status === 'pass'
-            ? 'Pipeline de vistas previas y tarjetas de privacidad listo (HFB0 + window_geometry reliable).'
-            : `Pipeline de vistas previas parcial (hfb0_present=${hfb0Exists}, geom_reliable=${geomReady}).`,
+            ? 'Desktop preview and privacy card pipeline ready (HFB0 + reliable window_geometry).'
+            : `Partial desktop preview pipeline (hfb0_present=${hfb0Exists}, geom_reliable=${geomReady}).`,
         evidence: {
           hfb0_present: hfb0Exists,
           geom_cache_present: Boolean(geom),
@@ -254,7 +254,7 @@ export async function collectL6ControlPlane (
         },
         recommendation:
           status !== 'pass'
-            ? 'Confirmar que Infiniservice reporta window_geometry y que infinigpu-host puede leer el framebuffer HFB0.'
+            ? 'Confirm that Infiniservice reports window_geometry and infinigpu-host can read the HFB0 framebuffer.'
             : undefined,
         durationMs: Date.now() - t0
       })
@@ -297,8 +297,8 @@ export async function collectL6ControlPlane (
         status: 'skip',
         severity: 'info',
         summary: !isRunning
-          ? 'VM detenida; sonda de miniatura omitida.'
-          : 'El escritorio no usa protocolo infinigpu; sonda de miniatura omitida.',
+          ? 'VM stopped; thumbnail probe skipped.'
+          : 'Desktop does not use the infinigpu protocol; thumbnail probe skipped.',
         evidence: { vm_running: isRunning, protocol },
         durationMs: Date.now() - t0
       })
@@ -341,8 +341,8 @@ export async function collectL6ControlPlane (
           status,
           severity: status === 'fail' ? 'critical' : status === 'warn' ? 'warning' : 'info',
           summary: status === 'pass'
-            ? `Endpoint /thumbnail OK (${magicFormat.toUpperCase()}, ${payloadSizeKb} KiB, buffer zeroizado en RAM).`
-            : `Anomalía en /thumbnail (HTTP ${res.status}, content_type=${contentType || 'none'}, magic=${magicFormat}, ${payloadSizeKb} KiB).`,
+            ? `/thumbnail endpoint OK (${magicFormat.toUpperCase()}, ${payloadSizeKb} KiB, buffer zeroized in RAM).`
+            : `/thumbnail endpoint anomaly (HTTP ${res.status}, content_type=${contentType || 'none'}, magic=${magicFormat}, ${payloadSizeKb} KiB).`,
           evidence: {
             http_status: res.status,
             content_type: contentType || 'none',
@@ -352,7 +352,7 @@ export async function collectL6ControlPlane (
             buffer_zeroized: true
           },
           recommendation: status !== 'pass'
-            ? 'Verificar captura HFB0/HPRS en infinigpu-host y el encabezado Content-Type de /vm/:id/thumbnail.'
+            ? 'Check HFB0/HPRS capture in infinigpu-host and the Content-Type header on /vm/:id/thumbnail.'
             : undefined,
           durationMs: Date.now() - t0
         })
@@ -363,7 +363,7 @@ export async function collectL6ControlPlane (
           title: 'InfiniGPU Thumbnail Endpoint Probe (Zeroized In-RAM)',
           status: 'fail',
           severity: 'critical',
-          summary: `No se pudo contactar POST /vm/:id/thumbnail (${err instanceof Error ? err.message : 'fetch_error'}).`,
+          summary: `Could not reach POST /vm/:id/thumbnail (${err instanceof Error ? err.message : 'fetch_error'}).`,
           evidence: { http_status: 0, buffer_zeroized: true },
           durationMs: Date.now() - t0
         })
@@ -428,8 +428,8 @@ export async function collectL6ControlPlane (
       status,
       severity: status === 'fail' ? 'critical' : 'info',
       summary: protoMismatch
-        ? `Desajuste de proto_ver detectado (infinigpu_proto=${infiniProto}, client_proto=${clientProto}, expected=${expectedInfiniProto}).`
-        : `Paridad de versiones OK (backend=${backendVersion}, infinigpu=${infiniVer ?? 'n/d'}/p${infiniProto}, helios=${heliosVer ?? 'n/d'}/p${heliosProto}).`,
+        ? `proto_ver mismatch detected (infinigpu_proto=${infiniProto}, client_proto=${clientProto}, expected=${expectedInfiniProto}).`
+        : `Daemon version parity OK (backend=${backendVersion}, infinigpu=${infiniVer ?? 'n/a'}/p${infiniProto}, helios=${heliosVer ?? 'n/a'}/p${heliosProto}).`,
       evidence: {
         backend_version: backendVersion,
         infinigpu_version: infiniVer ?? 'unknown',
@@ -440,7 +440,7 @@ export async function collectL6ControlPlane (
         proto_ver_mismatch: protoMismatch
       },
       recommendation: protoMismatch
-        ? 'Recompilar/desplegar infinigpu-host, helios-host e infinigpu-client desde el mismo commit.'
+        ? 'Rebuild and deploy infinigpu-host, helios-host, and infinigpu-client from the same commit.'
         : undefined,
       durationMs: Date.now() - t0
     })

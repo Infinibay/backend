@@ -17,6 +17,7 @@ export interface ParsedHau0Header {
   pbWritePos: number
   pbReadPos: number
   pbBufferedBytes: number
+  pbIdleNoConsumer: boolean
   pbOverrun: boolean
   capSampleRate: number
   capChannels: number
@@ -44,6 +45,7 @@ export function parseHau0Header (buf: Buffer): ParsedHau0Header {
       pbWritePos: 0,
       pbReadPos: 0,
       pbBufferedBytes: 0,
+      pbIdleNoConsumer: false,
       pbOverrun: false,
       capSampleRate: 0,
       capChannels: 0,
@@ -65,7 +67,10 @@ export function parseHau0Header (buf: Buffer): ParsedHau0Header {
   const pbWritePos = Number(buf.readBigUInt64LE(0x40))
   const pbReadPos = Number(buf.readBigUInt64LE(0x80))
   const pbBufferedBytes = pbWritePos >= pbReadPos ? pbWritePos - pbReadPos : 0
-  const pbOverrun = pbRingSize > 0 && pbBufferedBytes > pbRingSize
+  const pbIdleNoConsumer = pbReadPos === 0
+  // Only flag playback overrun when an InfiniGPU viewer consumer has attached (pbReadPos > 0);
+  // when pbReadPos === 0, pbWritePos naturally advances ahead of pbRingSize while no viewer is streaming.
+  const pbOverrun = pbReadPos > 0 && pbRingSize > 0 && pbBufferedBytes > pbRingSize
 
   const capSampleRate = buf.readUInt32LE(0xc0)
   const capChannels = buf.readUInt32LE(0xc4)
@@ -85,6 +90,7 @@ export function parseHau0Header (buf: Buffer): ParsedHau0Header {
     pbWritePos,
     pbReadPos,
     pbBufferedBytes,
+    pbIdleNoConsumer,
     pbOverrun,
     capSampleRate,
     capChannels,
@@ -317,7 +323,7 @@ export async function collectL2Vmm (
         title: 'Hyperion VMM Control Socket & Runtime Status',
         status: 'skip',
         severity: 'info',
-        summary: `El escritorio está en estado '${vm.status}'; se omite consulta HyperionCtl en vivo.`,
+        summary: `Desktop is in '${vm.status}' state; live HyperionCtl query skipped.`,
         evidence: { vm_status: vm.status, hypervisor: isHyperion ? 'hyperion' : 'qemu' },
         durationMs: Date.now() - t0
       })
@@ -329,14 +335,14 @@ export async function collectL2Vmm (
         status: isHyperion ? 'fail' : 'skip',
         severity: isHyperion ? 'critical' : 'info',
         summary: isHyperion
-          ? 'No se encontró el socket HyperionCtl (.ctl/.sock) para un escritorio en estado running.'
-          : 'Hypervisor QEMU activo; HyperionCtl omitido.',
+          ? 'HyperionCtl socket (.ctl/.sock) not found for a running desktop.'
+          : 'QEMU hypervisor active; HyperionCtl skipped.',
         evidence: {
           hypervisor: isHyperion ? 'hyperion' : 'qemu',
           ctl_socket_found: false
         },
         recommendation: isHyperion
-          ? 'Verificar si el proceso Hyperion sigue vivo y si `/run/hyperion` está compartido correctamente.'
+          ? 'Verify that the Hyperion process is running and `/run/hyperion` is shared across containers.'
           : undefined,
         durationMs: Date.now() - t0
       })
@@ -354,8 +360,8 @@ export async function collectL2Vmm (
         status: statusResp.ok ? 'pass' : 'fail',
         severity: statusResp.ok ? 'info' : 'critical',
         summary: statusResp.ok
-          ? `HyperionCtl operativo (estado=${runtimeState}, RTT=${statusResp.rttMs} ms).`
-          : `Error consultando vm.status en HyperionCtl (${statusResp.error ?? 'unknown'}).`,
+          ? `HyperionCtl operational (state=${runtimeState}, RTT=${statusResp.rttMs} ms).`
+          : `Failed querying vm.status on HyperionCtl (${statusResp.error ?? 'unknown'}).`,
         evidence: {
           ctl_socket_found: true,
           ctl_ok: statusResp.ok,
@@ -383,10 +389,10 @@ export async function collectL2Vmm (
         status: ctlIdStatus,
         severity: ctlIdStatus === 'fail' ? 'critical' : ctlIdStatus === 'warn' ? 'warning' : 'info',
         summary: numericExactMatch
-          ? `HyperionCtl devolvió exactamente id numérico 42 (RTT=${statusResp.rttMs} ms).`
+          ? `HyperionCtl echoed exact numeric id 42 (RTT=${statusResp.rttMs} ms).`
           : stringCoercedMatch
-            ? 'HyperionCtl devolvió id="42" como string en lugar de número 42.'
-            : `HyperionCtl no respetó el eco de id numérico 42 (recibido=${String(statusResp.echoedId ?? 'undefined')}).`,
+            ? 'HyperionCtl echoed id="42" as a string instead of numeric 42.'
+            : `HyperionCtl did not honor numeric id 42 echo contract (received=${String(statusResp.echoedId ?? 'undefined')}).`,
         evidence: {
           numeric_id_sent: 42,
           echoed_id_type: typeof statusResp.echoedId,
@@ -416,7 +422,7 @@ export async function collectL2Vmm (
         title: 'VirtIO-Vsock Driver Status & PCI/MMIO Device Health',
         status: 'skip',
         severity: 'info',
-        summary: 'Telemetría vm.debug.devices no disponible (VM detenida o HyperionCtl no soportado).',
+        summary: 'vm.debug.devices telemetry unavailable (VM stopped or HyperionCtl unsupported).',
         evidence: { debug_devices_available: false },
         durationMs: Date.now() - t0
       })
@@ -436,7 +442,7 @@ export async function collectL2Vmm (
           title: 'VirtIO-Vsock Driver Status & PCI/MMIO Device Health',
           status: 'warn',
           severity: 'warning',
-          summary: `vm.debug.devices reportó ${devices.length} dispositivos pero sin actividad registrada para virtio-vsock.`,
+          summary: `vm.debug.devices reported ${devices.length} device(s) but no recorded activity for virtio-vsock.`,
           evidence: {
             device_count: devices.length,
             vsock_device_seen: false,
@@ -467,8 +473,8 @@ export async function collectL2Vmm (
           status,
           severity: status === 'fail' ? 'critical' : status === 'warn' ? 'warning' : 'info',
           summary: isDriverOk
-            ? `virtio-vsock operativo (last_val=${statusHex} DRIVER_OK, irqs=${vsockDev.irqs ?? 0}).`
-            : `virtio-vsock atascado en ${statusHex} (esperado 0x0F DRIVER_OK; reads=${vsockDev.reads ?? 0}, writes=${vsockDev.writes ?? 0}, irqs=${vsockDev.irqs ?? 0}).`,
+            ? `virtio-vsock operational (last_val=${statusHex} DRIVER_OK, irqs=${vsockDev.irqs ?? 0}).`
+            : `virtio-vsock stuck at ${statusHex} (expected 0x0F DRIVER_OK; reads=${vsockDev.reads ?? 0}, writes=${vsockDev.writes ?? 0}, irqs=${vsockDev.irqs ?? 0}).`,
           evidence: {
             vsock_device_seen: true,
             vsock_status_hex: statusHex,
@@ -483,7 +489,7 @@ export async function collectL2Vmm (
           },
           recommendation:
             status === 'fail'
-              ? 'Verificar VirtioSocketWSP y viosock.sys dentro del guest Windows 11, así como asignación de vector MSI-X 0 en Hyperion.'
+              ? 'Verify VirtioSocketWSP and viosock.sys inside the Windows 11 guest, as well as MSI-X vector 0 assignment in Hyperion.'
               : undefined,
           durationMs: Date.now() - t0
         })
@@ -502,8 +508,8 @@ export async function collectL2Vmm (
         status: 'skip',
         severity: 'info',
         summary: !options.debugModeActive
-          ? 'Debug Mode inactivo; recolección vm.debug.trace_tail omitida.'
-          : 'VM detenida o socket HyperionCtl ausente; trace_tail omitido.',
+          ? 'Debug Mode inactive; vm.debug.trace_tail collection skipped.'
+          : 'VM stopped or HyperionCtl socket missing; trace_tail skipped.',
         evidence: { debug_mode_active: Boolean(options.debugModeActive), ctl_available: Boolean(ctlSock) },
         durationMs: Date.now() - t0
       })
@@ -518,8 +524,8 @@ export async function collectL2Vmm (
           status: unsupported ? 'skip' : 'warn',
           severity: unsupported ? 'info' : 'warning',
           summary: unsupported
-            ? 'HyperionCtl no soporta vm.debug.trace_tail en esta versión.'
-            : `Error consultando vm.debug.trace_tail (${traceResp.error ?? 'unknown'}).`,
+            ? 'HyperionCtl does not support vm.debug.trace_tail in this version.'
+            : `Failed querying vm.debug.trace_tail (${traceResp.error ?? 'unknown'}).`,
           evidence: { trace_tail_ok: false, ctl_rtt_ms: traceResp.rttMs },
           durationMs: Date.now() - t0
         })
@@ -555,7 +561,7 @@ export async function collectL2Vmm (
           title: 'Hyperion Debug Trace Tail (vm.debug.trace_tail)',
           status,
           severity: status === 'warn' ? 'warning' : 'info',
-          summary: `Trace tail recolectado (${events.length} entradas, total=${totalEvents}, vsock_events=${vsockEvents}, resets=${resetCount}).`,
+          summary: `Trace tail collected (${events.length} entries, total=${totalEvents}, vsock_events=${vsockEvents}, resets=${resetCount}).`,
           evidence: {
             trace_tail_ok: true,
             trace_entries_count: events.length,
@@ -593,7 +599,7 @@ export async function collectL2Vmm (
         title: 'HFB0 Shared Framebuffer Header Integrity',
         status: 'skip',
         severity: 'info',
-        summary: 'VM detenida; verificación HFB0 omitida.',
+        summary: 'VM stopped; HFB0 check skipped.',
         evidence: { hfb0_exists: Boolean(fbPath) },
         durationMs: Date.now() - t0
       })
@@ -605,8 +611,8 @@ export async function collectL2Vmm (
         status: isHyperion ? 'warn' : 'skip',
         severity: isHyperion ? 'warning' : 'info',
         summary: isHyperion
-          ? 'No se encontró el archivo SHM HFB0 del framebuffer en /dev/shm/hyperion.'
-          : 'No aplica a QEMU sin HFB0.',
+          ? 'HFB0 framebuffer SHM file not found in /dev/shm/hyperion.'
+          : 'Not applicable to QEMU without HFB0.',
         evidence: { hfb0_exists: false },
         durationMs: Date.now() - t0
       })
@@ -624,8 +630,8 @@ export async function collectL2Vmm (
         status,
         severity: status === 'fail' ? 'critical' : status === 'warn' ? 'warning' : 'info',
         summary: validGeom && !shutdownFlag
-          ? `HFB0 válido (${parsed!.width}x${parsed!.height}, stride=${parsed!.stride}, fmt=${parsed!.pixelFormat}, seq=${parsed!.frameSeq}).`
-          : 'Cabecera HFB0 inválida, sin geometría o marcada con flag SHUTDOWN.',
+          ? `HFB0 valid (${parsed!.width}x${parsed!.height}, stride=${parsed!.stride}, fmt=${parsed!.pixelFormat}, seq=${parsed!.frameSeq}).`
+          : 'Invalid HFB0 header, missing geometry, or SHUTDOWN flag set.',
         evidence: {
           hfb0_exists: true,
           hfb0_magic_ok: parsed?.magicOk ?? false,
@@ -664,7 +670,7 @@ export async function collectL2Vmm (
         title: 'Helios IVSHMEM BAR2 Backing File',
         status: 'skip',
         severity: 'info',
-        summary: 'El escritorio no tiene GPU compartida Helios habilitada.',
+        summary: 'Desktop does not have Helios shared GPU enabled.',
         evidence: { gpu_mode: vm.configuration?.gpuMode ?? 'none', shm_exists: false },
         durationMs: Date.now() - t0
       })
@@ -676,11 +682,11 @@ export async function collectL2Vmm (
         status: isRunning ? 'fail' : 'skip',
         severity: isRunning ? 'critical' : 'info',
         summary: isRunning
-          ? 'Archivo SHM de Helios no encontrado en /dev/shm/helios para VM con gpuMode=shared.'
-          : 'VM detenida; archivo SHM no activo.',
+          ? 'Helios SHM file not found in /dev/shm/helios for VM with gpuMode=shared.'
+          : 'VM stopped; SHM file inactive.',
         evidence: { gpu_mode: vm.configuration?.gpuMode ?? 'none', shm_exists: false },
         recommendation: isRunning
-          ? 'Confirmar que helios-host registró la VM y que `/dev/shm/helios` está compartido entre contenedores.'
+          ? 'Confirm that helios-host registered the VM and `/dev/shm/helios` is shared across containers.'
           : undefined,
         durationMs: Date.now() - t0
       })
@@ -700,8 +706,8 @@ export async function collectL2Vmm (
         status: validSize ? 'pass' : 'fail',
         severity: validSize ? 'info' : 'critical',
         summary: validSize
-          ? `Archivo Helios SHM presente (${sizeMb} MiB).`
-          : `Tamaño de archivo Helios SHM insuficiente (${sizeMb} MiB < 64 MiB).`,
+          ? `Helios SHM backing file present (${sizeMb} MiB).`
+          : `Helios SHM backing file too small (${sizeMb} MiB < 64 MiB).`,
         evidence: {
           shm_exists: true,
           shm_size_mb: sizeMb,
@@ -733,8 +739,8 @@ export async function collectL2Vmm (
         status: 'skip',
         severity: 'info',
         summary: !isRunning
-          ? 'VM detenida; verificación de cabecera HAU0 omitida.'
-          : 'Audio virtual deshabilitado en la configuración de la VM.',
+          ? 'VM stopped; HAU0 header check skipped.'
+          : 'Virtual audio disabled in VM configuration.',
         evidence: { audio_enabled: audioEnabled, hau0_exists: Boolean(audioPath) },
         durationMs: Date.now() - t0
       })
@@ -746,8 +752,8 @@ export async function collectL2Vmm (
         status: isHyperion ? 'warn' : 'skip',
         severity: isHyperion ? 'warning' : 'info',
         summary: isHyperion
-          ? 'Archivo SHM de audio HAU0 no encontrado en /dev/shm/hyperion.'
-          : 'No aplica a hypervisor QEMU sin HAU0.',
+          ? 'HAU0 audio SHM file not found in /dev/shm/hyperion.'
+          : 'Not applicable to QEMU hypervisor without HAU0.',
         evidence: { audio_enabled: audioEnabled, hau0_exists: false },
         durationMs: Date.now() - t0
       })
@@ -767,10 +773,12 @@ export async function collectL2Vmm (
         status,
         severity: status === 'fail' ? 'critical' : status === 'warn' ? 'warning' : 'info',
         summary: badMagic
-          ? 'Cabecera HAU0 inválida o marcada con flag SHUTDOWN.'
+          ? 'Invalid HAU0 header or SHUTDOWN flag set.'
           : hasOverrun
-            ? `Overrun detectado en anillo HAU0 (pb_overrun=${parsed!.pbOverrun}, cap_overrun=${parsed!.capOverrun}).`
-            : `HAU0 válido (pb=${parsed!.pbSampleRate}Hz/${parsed!.pbChannels}ch, cap=${parsed!.capSampleRate}Hz/${parsed!.capChannels}ch, overruns=0).`,
+            ? `Ring overrun detected in HAU0 (pb_overrun=${parsed!.pbOverrun}, cap_overrun=${parsed!.capOverrun}).`
+            : parsed!.pbIdleNoConsumer
+              ? `HAU0 valid (pb=${parsed!.pbSampleRate}Hz/${parsed!.pbChannels}ch, cap=${parsed!.capSampleRate}Hz/${parsed!.capChannels}ch, overruns=0, idle/no viewer attached).`
+              : `HAU0 valid (pb=${parsed!.pbSampleRate}Hz/${parsed!.pbChannels}ch, cap=${parsed!.capSampleRate}Hz/${parsed!.capChannels}ch, overruns=0).`,
         evidence: {
           hau0_exists: true,
           hau0_magic_ok: parsed?.magicOk ?? false,
@@ -778,6 +786,7 @@ export async function collectL2Vmm (
           pb_sample_rate: parsed?.pbSampleRate ?? 0,
           pb_channels: parsed?.pbChannels ?? 0,
           pb_buffered_bytes: parsed?.pbBufferedBytes ?? 0,
+          pb_idle_no_consumer: parsed?.pbIdleNoConsumer ?? false,
           pb_overrun: parsed?.pbOverrun ?? false,
           cap_sample_rate: parsed?.capSampleRate ?? 0,
           cap_channels: parsed?.capChannels ?? 0,
@@ -834,10 +843,10 @@ export async function collectL2Vmm (
       status,
       severity: status === 'fail' ? 'critical' : status === 'warn' ? 'warning' : 'info',
       summary: firmwareFail
-        ? 'El firmware UEFI configurado en la VM no existe o no es legible.'
+        ? 'Configured VM UEFI firmware does not exist or is not readable.'
         : bootWarn
-          ? `Artefacto de arranque faltante (uefi_readable=${uefiOk}, virtio_win_iso_readable=${virtioWinReadable}).`
-          : `Artefactos de arranque accesibles (uefi_readable=${uefiOk}, virtio_win_iso_readable=${virtioWinReadable}).`,
+          ? `Missing boot artifact (uefi_readable=${uefiOk}, virtio_win_iso_readable=${virtioWinReadable}).`
+          : `Boot artifacts accessible (uefi_readable=${uefiOk}, virtio_win_iso_readable=${virtioWinReadable}).`,
       evidence: {
         uefi_configured: Boolean(configuredFirmware),
         uefi_readable: uefiOk,
@@ -846,7 +855,7 @@ export async function collectL2Vmm (
         virtio_win_iso_readable: virtioWinReadable
       },
       recommendation: status !== 'pass'
-        ? 'Verificar permisos de OVMF_CODE.fd y disponibilidad de virtio-win.iso en `/var/lib/infinibay/isos/`.'
+        ? 'Verify OVMF_CODE.fd permissions and virtio-win.iso availability in `/var/lib/infinibay/isos/`.'
         : undefined,
       durationMs: Date.now() - t0
     })

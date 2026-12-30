@@ -339,15 +339,15 @@ export async function collectL3Helios (
         status: expectsGpu ? 'fail' : 'skip',
         severity: expectsGpu ? 'critical' : 'info',
         summary: expectsGpu
-          ? `helios-host no responde en ${baseUrl}/v1/health (${health.error ?? `HTTP ${health.status}`}).`
-          : 'helios-host inactivo y el escritorio no usa GPU compartida Helios.',
+          ? `helios-host is not responding at ${baseUrl}/v1/health (${health.error ?? `HTTP ${health.status}`}).`
+          : 'helios-host is inactive and this desktop does not use Helios shared GPU.',
         evidence: {
           helios_reachable: false,
           health_http_status: health.status,
           expects_gpu: expectsGpu
         },
         recommendation: expectsGpu
-          ? 'Verificar contenedor infinibay-helios-host y recrearlo junto a backend si hubo reinicio.'
+          ? 'Check the infinibay-helios-host container and recreate it alongside backend if backend was restarted.'
           : undefined,
         durationMs: Date.now() - t0
       })
@@ -361,8 +361,8 @@ export async function collectL3Helios (
         status: missingRegistration ? 'fail' : 'pass',
         severity: missingRegistration ? 'critical' : 'info',
         summary: missingRegistration
-          ? `helios-host activo (${gpuList.length} GPU(s)), pero esta VM con gpuMode=shared NO está registrada en /v1/vms.`
-          : `helios-host saludable (${gpuList.length} GPU(s), ${vmList.length} VM(s) registradas, vm_registered=${vmRegistered}).`,
+          ? `helios-host active (${gpuList.length} GPU(s)), but this gpuMode=shared VM is NOT registered in /v1/vms.`
+          : `helios-host healthy (${gpuList.length} GPU(s), ${vmList.length} registered VM(s), vm_registered=${vmRegistered}).`,
         evidence: {
           helios_reachable: true,
           health_http_status: health.status,
@@ -371,7 +371,7 @@ export async function collectL3Helios (
           vm_registered: vmRegistered
         },
         recommendation: missingRegistration
-          ? 'Revisar el registro de Helios en VMLifecycle al arrancar la VM.'
+          ? 'Inspect Helios registration in VMLifecycle when starting the VM.'
           : undefined,
         durationMs: Date.now() - t0
       })
@@ -388,7 +388,7 @@ export async function collectL3Helios (
         title: 'Helios Host Vulkan GPU Capabilities (/v1/diag/gpu-caps)',
         status: 'skip',
         severity: 'info',
-        summary: 'helios-host inalcanzable; /v1/diag/gpu-caps omitido.',
+        summary: 'helios-host unreachable; /v1/diag/gpu-caps skipped.',
         evidence: { helios_reachable: false },
         durationMs: Date.now() - t0
       })
@@ -401,7 +401,7 @@ export async function collectL3Helios (
           title: 'Helios Host Vulkan GPU Capabilities (/v1/diag/gpu-caps)',
           status: 'skip',
           severity: 'info',
-          summary: 'helios-host no expone /v1/diag/gpu-caps (versión anterior del daemon).',
+          summary: 'helios-host does not expose /v1/diag/gpu-caps (older daemon version).',
           evidence: { endpoint_supported: false, http_status: capsRes.status },
           durationMs: Date.now() - t0
         })
@@ -412,7 +412,7 @@ export async function collectL3Helios (
           title: 'Helios Host Vulkan GPU Capabilities (/v1/diag/gpu-caps)',
           status: 'warn',
           severity: 'warning',
-          summary: `Error consultando /v1/diag/gpu-caps (${capsRes.error ?? `HTTP ${capsRes.status}`}).`,
+          summary: `Failed querying /v1/diag/gpu-caps (${capsRes.error ?? `HTTP ${capsRes.status}`}).`,
           evidence: { endpoint_supported: true, http_status: capsRes.status },
           durationMs: Date.now() - t0
         })
@@ -437,8 +437,8 @@ export async function collectL3Helios (
           status: vulkanOk ? 'pass' : 'fail',
           severity: vulkanOk ? 'info' : 'critical',
           summary: vulkanOk
-            ? `Capacidades Vulkan Helios OK (gpus=${gpuCount}, vendor=${vendor}, api=${apiVer}, proto_ver=${protoVer}).`
-            : 'helios-host reporta Vulkan no disponible en el host.',
+            ? `Helios Vulkan capabilities OK (gpus=${gpuCount}, vendor=${vendor}, api=${apiVer}, proto_ver=${protoVer}).`
+            : 'helios-host reports Vulkan unavailable on the host.',
           evidence: {
             endpoint_supported: true,
             vulkan_available: vulkanOk,
@@ -470,8 +470,8 @@ export async function collectL3Helios (
         status: 'skip',
         severity: 'info',
         summary: !options.debugModeActive
-          ? 'Debug Mode inactivo; traza de helios-host omitida.'
-          : 'helios-host inalcanzable; traza omitida.',
+          ? 'Debug Mode inactive; helios-host trace skipped.'
+          : 'helios-host unreachable; trace skipped.',
         evidence: { debug_mode_active: Boolean(options.debugModeActive), helios_reachable: heliosReachable },
         durationMs: Date.now() - t0
       })
@@ -484,7 +484,7 @@ export async function collectL3Helios (
           title: 'Helios Host Debug Trace (/v1/vms/:id/debug-trace)',
           status: 'skip',
           severity: 'info',
-          summary: 'Endpoint /v1/vms/:id/debug-trace no soportado en esta versión de helios-host.',
+          summary: 'Endpoint /v1/vms/:id/debug-trace not supported in this helios-host version.',
           evidence: { endpoint_supported: false, http_status: traceRes.status },
           durationMs: Date.now() - t0
         })
@@ -495,7 +495,7 @@ export async function collectL3Helios (
           title: 'Helios Host Debug Trace (/v1/vms/:id/debug-trace)',
           status: 'warn',
           severity: 'warning',
-          summary: `No se pudo leer debug-trace de helios-host (${traceRes.error ?? `HTTP ${traceRes.status}`}).`,
+          summary: `Could not read helios-host debug-trace (${traceRes.error ?? `HTTP ${traceRes.status}`}).`,
           evidence: { http_status: traceRes.status },
           durationMs: Date.now() - t0
         })
@@ -509,7 +509,7 @@ export async function collectL3Helios (
           title: 'Helios Host Debug Trace (/v1/vms/:id/debug-trace)',
           status: errCount > 0 ? 'warn' : 'pass',
           severity: errCount > 0 ? 'warning' : 'info',
-          summary: `Traza Helios recolectada (${events.length} entradas, errores=${errCount}).`,
+          summary: `Helios trace collected (${events.length} entries, errors=${errCount}).`,
           evidence: {
             trace_enabled: Boolean(data.enabled ?? true),
             trace_entries_count: events.length,
@@ -532,7 +532,7 @@ export async function collectL3Helios (
         title: 'Helios Ephemeral Active Probe (Vulkan / CAS / VRAM Delta=0)',
         status: 'skip',
         severity: 'info',
-        summary: 'Sondas activas deshabilitadas por el operador (`includeActiveProbes=false`).',
+        summary: 'Active probes disabled by operator (`includeActiveProbes=false`).',
         evidence: { active_probes_enabled: false },
         durationMs: Date.now() - t0
       })
@@ -543,7 +543,7 @@ export async function collectL3Helios (
         title: 'Helios Ephemeral Active Probe (Vulkan / CAS / VRAM Delta=0)',
         status: 'skip',
         severity: 'info',
-        summary: 'helios-host inalcanzable; sonda activa omitida.',
+        summary: 'helios-host unreachable; active probe skipped.',
         evidence: { helios_reachable: false },
         durationMs: Date.now() - t0
       })
@@ -562,7 +562,7 @@ export async function collectL3Helios (
           title: 'Helios Ephemeral Active Probe (Vulkan / CAS / VRAM Delta=0)',
           status: 'skip',
           severity: 'info',
-          summary: 'Endpoint /v1/diag/active-probe no soportado en esta versión de helios-host.',
+          summary: 'Endpoint /v1/diag/active-probe not supported in this helios-host version.',
           evidence: { endpoint_supported: false, http_status: probeRes.status },
           durationMs: Date.now() - t0
         })
@@ -573,7 +573,7 @@ export async function collectL3Helios (
           title: 'Helios Ephemeral Active Probe (Vulkan / CAS / VRAM Delta=0)',
           status: 'fail',
           severity: 'critical',
-          summary: `Sonda activa Helios falló (${probeRes.error ?? `HTTP ${probeRes.status}`}).`,
+          summary: `Helios active probe failed (${probeRes.error ?? `HTTP ${probeRes.status}`}).`,
           evidence: { endpoint_supported: true, http_status: probeRes.status, probe_ok: false },
           durationMs: Date.now() - t0
         })
@@ -591,8 +591,8 @@ export async function collectL3Helios (
           status,
           severity: status === 'fail' ? 'critical' : status === 'warn' ? 'warning' : 'info',
           summary: status === 'pass'
-            ? `Sonda activa __diag_ephemeral__ OK (Vulkan+CAS verificados, vram_delta_bytes=${vramDelta}).`
-            : `Anomalía en sonda activa Helios (ok=${probeOk}, cas_ok=${casOk}, vram_delta_bytes=${vramDelta}).`,
+            ? `Active probe __diag_ephemeral__ OK (Vulkan+CAS verified, vram_delta_bytes=${vramDelta}).`
+            : `Helios active probe anomaly (ok=${probeOk}, cas_ok=${casOk}, vram_delta_bytes=${vramDelta}).`,
           evidence: {
             endpoint_supported: true,
             probe_ok: probeOk,
@@ -622,8 +622,8 @@ export async function collectL3Helios (
       status: expectsGpu && isRunning ? 'fail' : 'skip',
       severity: expectsGpu && isRunning ? 'critical' : 'info',
       summary: expectsGpu && isRunning
-        ? 'No se puede inspeccionar el Superblock Helios SHM porque el archivo no existe.'
-        : 'Inspección binaria Helios SHM omitida (VM detenida o sin GPU Helios).',
+        ? 'Cannot inspect Helios SHM Superblock because the backing file does not exist.'
+        : 'Helios SHM binary inspection skipped (VM stopped or Helios GPU not enabled).',
       evidence: { shm_present: Boolean(shmPath), vm_running: isRunning },
       durationMs: 0
     })
@@ -633,7 +633,7 @@ export async function collectL3Helios (
       title: 'Helios HostStatusBlock sync_slots (0x1100) & WSI Stall Detection',
       status: 'skip',
       severity: 'info',
-      summary: 'Inspección de sync_slots omitida (SHM inactivo).',
+      summary: 'sync_slots inspection skipped (SHM inactive).',
       evidence: { shm_present: Boolean(shmPath) },
       durationMs: 0
     })
@@ -657,7 +657,7 @@ export async function collectL3Helios (
       title: 'Helios SHM Superblock, Handshake & Q0..Q7 Ring State',
       status: 'fail',
       severity: 'critical',
-      summary: 'Magic HLOS inválido o cabecera SHM ilegible en /dev/shm/helios.',
+      summary: 'Invalid HLOS magic or unreadable SHM header in /dev/shm/helios.',
       evidence: { magic_ok: false },
       durationMs: Date.now() - tShm0
     })
@@ -688,10 +688,10 @@ export async function collectL3Helios (
     status: shmFail ? 'fail' : shmWarn ? 'warn' : 'pass',
     severity: shmFail ? 'critical' : shmWarn ? 'warning' : 'info',
     summary: shmFail
-      ? `Anomalía SHM Helios: host_state=${snap.hostState}, guest_state=${snap.guestState}, sticky_device_lost=${snap.stickyDeviceLost}, q0_cmd_stuck=${q0Stuck}, async_errors=${snap.asyncErrorCount}.`
+      ? `Helios SHM anomaly: host_state=${snap.hostState}, guest_state=${snap.guestState}, sticky_device_lost=${snap.stickyDeviceLost}, q0_cmd_stuck=${q0Stuck}, async_errors=${snap.asyncErrorCount}.`
       : guestDetached
-        ? `Helios SHM listo (host_state=${snap.hostState}), pero ningún proceso 3D guest está adjunto actualmente (guest_state=0).`
-        : `Helios SHM activo (host_state=2, guest_state=2, epoch=${snap.sessionEpoch}, queues=${snap.queueCount}, last_present_id=${snap.lastPresentCompleteId}).`,
+        ? `Helios SHM ready (host_state=${snap.hostState}), but no 3D guest process is currently attached (guest_state=0).`
+        : `Helios SHM active (host_state=2, guest_state=2, epoch=${snap.sessionEpoch}, queues=${snap.queueCount}, last_present_id=${snap.lastPresentCompleteId}).`,
     evidence: {
       magic_ok: snap.magicOk,
       host_state: snap.hostState,
@@ -713,7 +713,7 @@ export async function collectL3Helios (
       q0_comp_pending_bytes: q0s2?.compPendingBytes ?? 0
     },
     recommendation: shmFail
-      ? 'Inspeccionar el worker de helios-host para esta VM: una cola Q0 con cmd_head != cmd_tail sin avanzar o sticky_device_lost indica bloqueo en el dispatcher Vulkan/DXVK.'
+      ? 'Inspect the helios-host worker for this VM: a stalled Q0 ring with cmd_head != cmd_tail or sticky_device_lost indicates a hang in the Vulkan/DXVK dispatcher.'
       : undefined,
     durationMs: Date.now() - tShm0
   })
@@ -746,10 +746,10 @@ export async function collectL3Helios (
       status: syncStallFail ? 'fail' : syncStallWarn ? 'warn' : 'pass',
       severity: syncStallFail ? 'critical' : syncStallWarn ? 'warning' : 'info',
       summary: syncStallFail
-        ? `Detectados ${stalledOddSlots.length} sync_slots en valor impar sin avanzar (posible deadlock WSI/DXVK encode_done_val).`
+        ? `Detected ${stalledOddSlots.length} WSI sync_slot(s) stuck at an odd value without advancing (possible WSI/DXVK encode_done_val deadlock).`
         : syncStallWarn
-          ? `${stalledOddSlots.length} sync_slot(s) con valor impar sin cambio durante la ventana de 50 ms.`
-          : `sync_slots saludables (${snap.nonZeroSyncSlots.length} activos, ${snap.oddSyncSlotCount} impares).`,
+          ? `${stalledOddSlots.length} WSI sync_slot(s) remained at an odd value across the 50 ms probe window.`
+          : `sync_slots healthy (${snap.nonZeroSyncSlots.length} active, ${snap.oddSyncSlotCount} odd).`,
       evidence: {
         active_sync_slots: snap.nonZeroSyncSlots.length,
         odd_sync_slots_detected: stalledOddSlots.length > 0,
@@ -760,7 +760,7 @@ export async function collectL3Helios (
       },
       recommendation:
         syncStallFail || syncStallWarn
-          ? 'Revisar señalización de `encode_done_val` y polling de `sync_slots` en `helios-host` (`vk_dxvk_sync_wsi.dm` / `session_vk_sync.dm`).'
+          ? 'Inspect `encode_done_val` signaling and `sync_slots` polling in `helios-host` (`vk_dxvk_sync_wsi.dm` / `session_vk_sync.dm`).'
           : undefined,
       durationMs: Date.now() - tSync0
     })
@@ -781,8 +781,8 @@ export async function collectL3Helios (
       severity: status === 'fail' ? 'critical' : status === 'warn' ? 'warning' : 'info',
       summary:
         status === 'pass'
-          ? `VRAM utilizada ${snap.vramUsedMb} MiB / hard ${snap.vramHardLimitMb} MiB (presión=${pressure}).`
-          : `Presión de VRAM elevada (nivel=${pressure}, uso=${snap.vramUsedMb}/${snap.vramHardLimitMb} MiB, ${pct}%).`,
+          ? `VRAM usage ${snap.vramUsedMb} MiB / hard limit ${snap.vramHardLimitMb} MiB (pressure=${pressure}).`
+          : `Elevated VRAM pressure (level=${pressure}, usage=${snap.vramUsedMb}/${snap.vramHardLimitMb} MiB, ${pct}%).`,
       evidence: {
         vram_used_mb: snap.vramUsedMb,
         vram_soft_limit_mb: snap.vramSoftLimitMb,
@@ -792,7 +792,7 @@ export async function collectL3Helios (
       },
       recommendation:
         status !== 'pass'
-          ? 'Ajustar cuota VRAM elástica (`gpuVramMaxMb`) o liberar cargas 3D concurrentes.'
+          ? 'Increase elastic VRAM quota (`gpuVramMaxMb`) or reduce concurrent 3D workloads.'
           : undefined,
       durationMs: Date.now() - tVram0
     })

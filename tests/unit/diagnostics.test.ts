@@ -19,7 +19,7 @@ import { DiagnosticCorrelator } from '@services/diagnostics/DiagnosticCorrelator
 import { DiagnosticSanitizer } from '@services/diagnostics/DiagnosticSanitizer'
 import { SummaryRenderer } from '@services/diagnostics/SummaryRenderer'
 import { collectL1Host } from '@services/diagnostics/collectors/L1HostCollector'
-import { parseHau0Header } from '@services/diagnostics/collectors/L2VmmCollector'
+import { collectL2Vmm, parseHau0Header } from '@services/diagnostics/collectors/L2VmmCollector'
 import { collectL4InfiniGpu } from '@services/diagnostics/collectors/L4InfiniGpuCollector'
 import { collectL5Guest } from '@services/diagnostics/collectors/L5GuestCollector'
 import {
@@ -434,8 +434,8 @@ describe('ArchivePackager (Deterministic In-RAM POSIX ustar .tar.gz)', () => {
   })
 })
 
-describe('SummaryRenderer (Spanish Executive Report)', () => {
-  test('renders Problemas Encontrados at top & bottom with exact layer table counts', () => {
+describe('SummaryRenderer (English Executive Report)', () => {
+  test('renders Issues Found at top & bottom with exact layer table counts', () => {
     const renderer = new SummaryRenderer()
     const layers: LayerReport[] = [
       {
@@ -480,12 +480,12 @@ describe('SummaryRenderer (Spanish Executive Report)', () => {
         {
           id: 'RC-01',
           severity: 'critical',
-          title: 'virtio-vsock atascado en 0x0B',
-          summary: 'HyperBus no inicializa.',
+          title: 'virtio-vsock stuck at 0x0B',
+          summary: 'HyperBus failed to initialize.',
           affectedLayers: ['L2', 'L5'],
           checkIds: ['L2-VSOCK-01'],
           evidence: { vsock_status_hex: '0x0B' },
-          recommendedAction: 'Iniciar VirtioSocketWSP.',
+          recommendedAction: 'Start VirtioSocketWSP.',
           suppressedCascadeIds: ['L5-HB-01']
         }
       ],
@@ -494,13 +494,21 @@ describe('SummaryRenderer (Spanish Executive Report)', () => {
       canaryGate: { passed: true, hitsCount: 0, checkedBytes: 4096, categoriesScanned: 8, categoriesHit: [] }
     })
 
-    const topIdx = md.indexOf('## Problemas Encontrados (Ordenados por Causa Raíz)')
-    const tableIdx = md.indexOf('## Resumen por Capa (L1..L6)')
-    const bottomIdx = md.indexOf('## Resumen Final — Problemas Encontrados')
+    const topIdx = md.indexOf('## Issues Found (Ordered by Root Cause)')
+    const tableIdx = md.indexOf('## Layer Summary (L1..L6)')
+    const bottomIdx = md.indexOf('## Final Summary — Issues Found')
 
     expect(topIdx).toBeGreaterThan(-1)
     expect(tableIdx).toBeGreaterThan(topIdx)
     expect(bottomIdx).toBeGreaterThan(tableIdx)
+    expect(md).toContain('# Infinibay — Zero-PII Diagnostic Report (`vm-01` @ `node-01`)')
+    expect(md).toContain('> **OVERALL STATUS: FAIL — 1 CRITICAL · 0 WARNINGS · 6 OK**')
+    expect(md).toContain('**Technical Profile (Anonymized):**')
+    expect(md).toContain('- **Summary:** HyperBus failed to initialize.')
+    expect(md).toContain('- **Affected layers:** `L2`, `L5` (`L2-VSOCK-01`) *(suppressed cascades: `L5-HB-01`)*')
+    expect(md).toContain('- **Technical evidence (Zero-PII):**')
+    expect(md).toContain('- **Recommended action:** Start VirtioSocketWSP.')
+    expect(md).toContain('| Layer | Domain | Total | OK | Warnings | Critical | Skipped | Status |')
     expect(md).toContain('Canary Gate: `0 hits`')
     expect(md).toContain('| **L1** |')
     expect(md).toContain('| 4 | 4 | 0 | 0 | 0 | `PASS` |')
@@ -780,7 +788,7 @@ describe('Phase 2 & Phase 3 Diagnostics (Netns Orphan, Client Snapshot, Offline 
     }
   })
 
-  test('L2 parseHau0Header parses HAU0 magic, sample rate, channels, and overrun detection from header only', () => {
+  test('L2 parseHau0Header and L2-HDA-01 distinguish real playback overrun from idle no-consumer (pbReadPos === 0)', async () => {
     const hdr = Buffer.alloc(0x160, 0)
     hdr.writeUInt32LE(0x48415530, 0x00) // "HAU0"
     hdr.writeUInt32LE(1, 0x04) // version 1
@@ -800,11 +808,93 @@ describe('Phase 2 & Phase 3 Diagnostics (Netns Orphan, Client Snapshot, Offline 
     expect(parsed.magicOk).toBe(true)
     expect(parsed.pbSampleRate).toBe(48000)
     expect(parsed.pbChannels).toBe(2)
+    expect(parsed.pbIdleNoConsumer).toBe(false)
     expect(parsed.pbOverrun).toBe(true)
     expect(parsed.capSampleRate).toBe(48000)
     expect(parsed.capChannels).toBe(1)
     expect(parsed.capOverrun).toBe(false)
     expect(parsed.shutdownFlag).toBe(false)
+
+    // When no InfiniGPU viewer has ever attached (pbReadPos === 0 && pbWritePos > pbRingSize),
+    // pbOverrun MUST be false, pbIdleNoConsumer MUST be true, and L2-HDA-01 MUST return PASS.
+    const idleHdr = Buffer.from(hdr)
+    idleHdr.writeBigUInt64LE(BigInt(0), 0x80) // pbReadPos = 0
+    const idleParsed = parseHau0Header(idleHdr)
+    expect(idleParsed.magicOk).toBe(true)
+    expect(idleParsed.pbIdleNoConsumer).toBe(true)
+    expect(idleParsed.pbOverrun).toBe(false)
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'infinibay-l2-hau0-'))
+    const prevFbDir = process.env.INFINIBAY_HYPERION_FB_DIR
+    try {
+      fs.writeFileSync(path.join(tmpDir, `hyperion-audio-${SAMPLE_VM.vmId}`), idleHdr)
+      process.env.INFINIBAY_HYPERION_FB_DIR = tmpDir
+      const checks = await collectL2Vmm(SAMPLE_VM)
+      const hdaCheck = checks.find(c => c.id === 'L2-HDA-01')
+      expect(hdaCheck).toBeDefined()
+      expect(hdaCheck?.status).toBe('pass')
+      expect(hdaCheck?.evidence.pb_idle_no_consumer).toBe(true)
+      expect(hdaCheck?.evidence.pb_overrun).toBe(false)
+    } finally {
+      if (prevFbDir === undefined) delete process.env.INFINIBAY_HYPERION_FB_DIR
+      else process.env.INFINIBAY_HYPERION_FB_DIR = prevFbDir
+      fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  test('L4-CLI-01 treats OpenH264 default (hwdec_active=false) as PASS while warning on non-openh264 software fallback', async () => {
+    const baseSnapshot = {
+      client_type: 'gpui',
+      client_os: 'linux',
+      client_version: '0.4.2',
+      protocol_version: 1,
+      decoder_backend: 'openh264',
+      hwdec_active: false,
+      cuvid_pipe_enabled: false,
+      rtt_p50_ms: 4.0,
+      rtt_p95_ms: 12.0,
+      jitter_ms: 1.0,
+      decode_p95_ms: 5.2,
+      trapped_frames: 0,
+      p_frame_drops: 0,
+      pacer_wired: true,
+      audio_underruns: 0,
+      fps: 60,
+      usb_err: 0
+    }
+
+    const openh264Checks = await collectL4InfiniGpu(SAMPLE_VM, {
+      includeHeadlessProbe: false,
+      includeActiveProbes: false,
+      clientSnapshot: {
+        vmId: SAMPLE_VM.vmId,
+        snapshot: baseSnapshot,
+        uploadedAtIso: new Date().toISOString(),
+        expiresAtMs: Date.now() + 600_000,
+        expiresAtIso: new Date(Date.now() + 600_000).toISOString()
+      }
+    })
+    const openh264Cli = openh264Checks.find(c => c.id === 'L4-CLI-01')
+    expect(openh264Cli).toBeDefined()
+    expect(openh264Cli?.status).toBe('pass')
+    expect(openh264Cli?.evidence.decoder_backend).toBe('openh264')
+    expect(openh264Cli?.evidence.hwdec_active).toBe(false)
+
+    // Non-openh264 with hwdec_active=false should still warn
+    const swChecks = await collectL4InfiniGpu(SAMPLE_VM, {
+      includeHeadlessProbe: false,
+      includeActiveProbes: false,
+      clientSnapshot: {
+        vmId: SAMPLE_VM.vmId,
+        snapshot: { ...baseSnapshot, decoder_backend: 'ffmpeg_sw', hwdec_active: false },
+        uploadedAtIso: new Date().toISOString(),
+        expiresAtMs: Date.now() + 600_000,
+        expiresAtIso: new Date(Date.now() + 600_000).toISOString()
+      }
+    })
+    const swCli = swChecks.find(c => c.id === 'L4-CLI-01')
+    expect(swCli).toBeDefined()
+    expect(swCli?.status).toBe('warn')
   })
 
   test('POST /vms/:id/client-snapshot validates allowlist and merges telemetry into L4-CLI-01 on run', async () => {
@@ -1147,6 +1237,224 @@ describe('Phase 2 & Phase 3 Diagnostics (Netns Orphan, Client Snapshot, Offline 
     } finally {
       svc.dispose()
       fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  test('1-click Run & Auto-Upload (HyperBus offline -> console_one_liner -> guest-script -> single-use offline-upload -> status -> replay 410 -> PII 422)', async () => {
+    const svc = new DiagnosticBundleService({
+      minRunIntervalMs: 0,
+      disableDebugStatePersistence: true,
+      collectors: {
+        L1: makePassCollector('L1', 'L1-OS-01'),
+        L2: makePassCollector('L2', 'L2-VMM-01'),
+        L3: makePassCollector('L3', 'L3-HOST-01'),
+        L4: makePassCollector('L4', 'L4-HOST-01'),
+        L5: makePassCollector('L5', 'L5-HB-01'),
+        L6: makePassCollector('L6', 'L6-DB-01')
+      }
+    })
+
+    ;(verifyRequestAuth as jest.Mock).mockResolvedValue({ user: { id: 'admin-1' } })
+    ;(prisma.machine.findFirst as jest.Mock).mockResolvedValue(mockMachineRecord)
+
+    const offlineWatcher = {
+      isVmConnected: jest.fn().mockReturnValue(false),
+      sendMaintenancePowerShellScript: jest.fn(),
+      sendUnsafeCommand: jest.fn()
+    }
+
+    const app = express()
+    app.use(express.json())
+    app.use('/api/diagnostics', createDiagnosticsRouter(() => svc, { watcherProvider: () => offlineWatcher }))
+
+    try {
+      // 1. Status starts absent
+      const statusBefore = await request(app).get(`/api/diagnostics/vms/${SAMPLE_VM.vmId}/offline-guest-diag/status`)
+      expect(statusBefore.status).toBe(200)
+      expect(statusBefore.body).toEqual({
+        present: false,
+        os: null,
+        receivedAt: null,
+        expiresAt: null
+      })
+
+      // 2. POST /vms/:id/run-guest-diag with HyperBus offline returns console_one_liner + single-use token
+      const runGuestRes = await request(app)
+        .post(`/api/diagnostics/vms/${SAMPLE_VM.vmId}/run-guest-diag`)
+        .set('Origin', 'https://infinibay.local:8443')
+        .send({})
+
+      expect(runGuestRes.status).toBe(200)
+      expect(runGuestRes.body.mode).toBe('console_one_liner')
+      expect(runGuestRes.body.reason).toContain('HyperBus')
+      expect(typeof runGuestRes.body.expiresAt).toBe('string')
+      expect(runGuestRes.body.oneLinerWin).toContain('https://infinibay.local:8443/api/diagnostics/guest-script/windows?token=')
+      expect(runGuestRes.body.oneLinerWin).toContain('https://infinibay.local:8443/api/diagnostics/offline-upload/')
+      expect(runGuestRes.body.oneLinerLinux).toContain('https://infinibay.local:8443/api/diagnostics/guest-script/linux?token=')
+      expect(runGuestRes.body.oneLinerLinux).toContain('https://infinibay.local:8443/api/diagnostics/offline-upload/')
+
+      const tokenMatch = String(runGuestRes.body.oneLinerWin).match(/offline-upload\/([a-f0-9]{64})/)
+      expect(tokenMatch).not.toBeNull()
+      const uploadToken = tokenMatch![1]
+
+      // 3. Unauthenticated guest fetches PowerShell & Linux scripts using the single-use ?token=
+      ;(verifyRequestAuth as jest.Mock).mockReset()
+      ;(verifyRequestAuth as jest.Mock).mockResolvedValue({ user: null })
+      const psScriptRes = await request(app).get(`/api/diagnostics/guest-script/windows?token=${uploadToken}`)
+      expect(psScriptRes.status).toBe(200)
+      expect(psScriptRes.headers['content-type']).toContain('text/plain')
+      expect(psScriptRes.headers['cache-control']).toBe('no-store')
+      expect(psScriptRes.text).toContain('infinibay.guest-diag.v1')
+      expect(psScriptRes.text).toContain('Scrub-DiagText')
+
+      const shScriptRes = await request(app).get(`/api/diagnostics/guest-script/linux?token=${uploadToken}`)
+      expect(shScriptRes.status).toBe(200)
+      expect(shScriptRes.text).toContain('#!/usr/bin/env bash')
+      expect(shScriptRes.text).toContain('infinibay.guest-diag.v1')
+      // Tokenized script fetches must NOT require session JWT auth
+      expect(verifyRequestAuth).not.toHaveBeenCalled()
+
+      // Invalid token without auth must be rejected with 401
+      const badScriptRes = await request(app).get('/api/diagnostics/guest-script/windows?token=deadbeef')
+      expect(badScriptRes.status).toBe(401)
+
+      // 4. POST /offline-upload/:token with planted PII is blocked fail-closed with 422 (and does NOT leak secret)
+      const piiUploadRes = await request(app)
+        .post(`/api/diagnostics/offline-upload/${uploadToken}`)
+        .send({
+          schema_version: 'infinibay.guest-diag.v1',
+          os: 'windows',
+          checks: {
+            viosock_pnp_err: 0,
+            wsp_service_state: 'running',
+            leaked_field: 'contact bob.secret@corp.example at C:\\Users\\BobSecret\\Desktop'
+          }
+        })
+      expect(piiUploadRes.status).toBe(422)
+      expect(piiUploadRes.body.code).toBe('DIAGNOSTIC_SANITIZATION_GATE_BLOCKED')
+      expect(piiUploadRes.body.canaryGate.passed).toBe(false)
+      expect(piiUploadRes.body.canaryGate.categoriesHit).toEqual(expect.arrayContaining(['email', 'home_user_path']))
+      expect(JSON.stringify(piiUploadRes.body)).not.toContain('bob.secret@corp.example')
+
+      // 5. POST /offline-upload/:token with clean Zero-PII JSON succeeds and consumes token
+      const cleanUploadRes = await request(app)
+        .post(`/api/diagnostics/offline-upload/${uploadToken}`)
+        .send({
+          schema_version: 'infinibay.guest-diag.v1',
+          os: 'windows',
+          os_version: '10.0.22631',
+          checks: {
+            viosock_pnp_err: 10,
+            wsp_service_state: 'stopped',
+            infiniservice_state: 'stopped',
+            infiniservice_depends_on_wsp: false,
+            helios_shm_driver: 'helios_shm.sys',
+            khronos_reg_ok: true
+          }
+        })
+      expect(cleanUploadRes.status).toBe(200)
+      expect(cleanUploadRes.body.accepted).toBe(true)
+      expect(cleanUploadRes.body.os).toBe('windows')
+      expect(cleanUploadRes.body.checksMergedCount).toBe(6)
+      expect(typeof cleanUploadRes.body.expiresAt).toBe('string')
+
+      // 6. GET /vms/:id/offline-guest-diag/status now returns present: true
+      ;(verifyRequestAuth as jest.Mock).mockResolvedValue({ user: { id: 'admin-1' } })
+      const statusAfter = await request(app).get(`/api/diagnostics/vms/${SAMPLE_VM.vmId}/offline-guest-diag/status`)
+      expect(statusAfter.status).toBe(200)
+      expect(statusAfter.body.present).toBe(true)
+      expect(statusAfter.body.os).toBe('windows')
+      expect(typeof statusAfter.body.receivedAt).toBe('string')
+      expect(typeof statusAfter.body.expiresAt).toBe('string')
+
+      // 7. Replaying the consumed single-use token returns 410 Gone (and unknown token returns 404)
+      const replayRes = await request(app)
+        .post(`/api/diagnostics/offline-upload/${uploadToken}`)
+        .send({ os: 'windows', checks: { viosock_pnp_err: 0 } })
+      expect([404, 410]).toContain(replayRes.status)
+      expect(replayRes.status).toBe(410)
+
+      const unknownRes = await request(app)
+        .post(`/api/diagnostics/offline-upload/${'a'.repeat(64)}`)
+        .send({ os: 'windows', checks: { viosock_pnp_err: 0 } })
+      expect(unknownRes.status).toBe(404)
+    } finally {
+      svc.dispose()
+    }
+  })
+
+  test('1-click Run & Auto-Upload (HyperBus connected -> auto_executed + fail-closed 422 on Canary breach)', async () => {
+    const svc = new DiagnosticBundleService({
+      minRunIntervalMs: 0,
+      disableDebugStatePersistence: true,
+      collectors: {
+        L1: makePassCollector('L1', 'L1-OS-01'),
+        L2: makePassCollector('L2', 'L2-VMM-01'),
+        L3: makePassCollector('L3', 'L3-HOST-01'),
+        L4: makePassCollector('L4', 'L4-HOST-01'),
+        L5: makePassCollector('L5', 'L5-HB-01'),
+        L6: makePassCollector('L6', 'L6-DB-01')
+      }
+    })
+
+    ;(verifyRequestAuth as jest.Mock).mockResolvedValue({ user: { id: 'admin-1' } })
+    ;(prisma.machine.findFirst as jest.Mock).mockResolvedValue(mockMachineRecord)
+
+    const connectedWatcher = {
+      isVmConnected: jest.fn().mockReturnValue(true),
+      sendMaintenancePowerShellScript: jest.fn().mockResolvedValue({
+        success: true,
+        stdout: JSON.stringify({
+          schema_version: 'infinibay.guest-diag.v1',
+          os: 'windows',
+          os_version: '10.0.22631',
+          checks: {
+            viosock_pnp_err: 0,
+            wsp_service_state: 'running',
+            infiniservice_state: 'running',
+            helios_shm_driver: 'helios_shm.sys',
+            khronos_reg_ok: true
+          }
+        })
+      }),
+      sendUnsafeCommand: jest.fn()
+    }
+
+    const app = express()
+    app.use(express.json())
+    app.use('/api/diagnostics', createDiagnosticsRouter(() => svc, { watcherProvider: () => connectedWatcher }))
+
+    try {
+      const autoRes = await request(app)
+        .post(`/api/diagnostics/vms/${SAMPLE_VM.vmId}/run-guest-diag`)
+        .send({})
+
+      expect(autoRes.status).toBe(200)
+      expect(autoRes.body.mode).toBe('auto_executed')
+      expect(autoRes.body.accepted).toBe(true)
+      expect(autoRes.body.os).toBe('windows')
+      expect(autoRes.body.checksMergedCount).toBe(5)
+      expect(autoRes.body.canaryGate.passed).toBe(true)
+      expect(connectedWatcher.sendMaintenancePowerShellScript).toHaveBeenCalledTimes(1)
+
+      // Fail-closed 422 if guest stdout contains leaked PII
+      connectedWatcher.sendMaintenancePowerShellScript.mockResolvedValueOnce({
+        success: true,
+        stdout: JSON.stringify({
+          os: 'windows',
+          checks: {
+            wsp_service_state: 'running',
+            leaked: 'alice.leaked@corp.example'
+          }
+        })
+      })
+      const blockedRes = await request(app)
+        .post(`/api/diagnostics/vms/${SAMPLE_VM.vmId}/run-guest-diag`)
+        .send({})
+      expect(blockedRes.status).toBe(422)
+      expect(blockedRes.body.code).toBe('DIAGNOSTIC_SANITIZATION_GATE_BLOCKED')
+    } finally {
+      svc.dispose()
     }
   })
 })
