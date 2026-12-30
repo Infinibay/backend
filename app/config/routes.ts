@@ -6,6 +6,7 @@ import wallpapersRouter from '../routes/wallpapers'
 import clusterRouter from '../routes/cluster'
 import machinesRouter, { screenshotsRouter } from '../routes/machines'
 import auditExportRouter from '../routes/auditExport'
+import diagnosticsRouter from '../routes/diagnostics'
 
 export const configureRoutes = (app: Express): void => {
   // Add health check endpoint
@@ -43,4 +44,7 @@ export const configureRoutes = (app: Express): void => {
 
   // Mount the audit export API router — streaming CSV/NDJSON exports
   app.use('/api/audit/export', auditExportRouter)
+
+  // Mount the VM Debug Mode & Zero-PII Diagnostic Bundle router
+  app.use('/api/diagnostics', diagnosticsRouter)
 }
