@@ -20,16 +20,26 @@ import { DiagnosticSanitizer } from '@services/diagnostics/DiagnosticSanitizer'
 import {
   analyzeGpuBottlenecks,
   buildGpuBottleneckCheck,
-  GPU_FRAME_BUDGET_MS
+  GPU_FRAME_BUDGET_MS,
+  synthesizeGpuBottleneckFromChecks
 } from '@services/diagnostics/GpuBottleneckProfiler'
+import { EMBEDDED_WINDOWS_GUEST_DIAG_PS1 } from '@services/diagnostics/guestDiagScripts'
 import { SummaryRenderer } from '@services/diagnostics/SummaryRenderer'
 import { collectL1Host } from '@services/diagnostics/collectors/L1HostCollector'
 import { collectL2Vmm, parseHau0Header } from '@services/diagnostics/collectors/L2VmmCollector'
 import { collectL4InfiniGpu } from '@services/diagnostics/collectors/L4InfiniGpuCollector'
 import { collectL5Guest } from '@services/diagnostics/collectors/L5GuestCollector'
 import {
+  collectL3Helios,
   HELIOS_SHM_MAGIC_U32,
+  HPRS_PERSISTENT_DESKTOP_SURFACE_ID,
   HSB_DEFAULT_BASE,
+  HSB_OFF_KMD_ACTIVE_PRESENT_ID,
+  HSB_OFF_KMD_ACTIVE_PRIMARY_SURFACE_ID,
+  HSB_OFF_KMD_FENCE_COMPLETED,
+  HSB_OFF_KMD_FENCE_NODE1_COMPLETED,
+  HSB_OFF_KMD_IRQ_ARMED,
+  HSB_OFF_KMD_VSYNC_SEQ,
   HSB_OFF_STICKY_DEVICE_LOST,
   HSB_OFF_SYNC_SLOTS,
   HSB_OFF_VRAM_HARD_LIMIT_BYTES,
@@ -47,7 +57,8 @@ import {
   SB_OFF_QUEUE_CTRL_STRIDE,
   SB_OFF_QUEUE_TABLE_OFFSET,
   SB_OFF_SESSION_EPOCH,
-  SB_OFF_STATUS_BLOCK_OFFSET
+  SB_OFF_STATUS_BLOCK_OFFSET,
+  SYNC_SLOT_KMD_START
 } from '@services/diagnostics/collectors/L3HeliosCollector'
 import type {
   DiagnosticCheckResult,
@@ -2105,5 +2116,399 @@ describe('GpuBottleneckProfiler (6-stage pipeline analysis, RC-11 & POST /gpu-be
     expect(blockedRes.body.canaryGate.hitsCount).toBeGreaterThan(0)
     expect(JSON.stringify(blockedRes.body)).not.toContain('MintedBenchmarkSecretTicketXYZ987654321')
     leakySvc.dispose()
+  })
+})
+
+describe('RFC-0003 INT-04: WDDM 2.x Diagnostics (L3-WDDM-01, L5 unified KMD, RC-12, Bottleneck Profiler & PS1 lockstep)', () => {
+  function buildTestShmBuf (opts: {
+    wddmActive?: boolean
+    primarySurfaceId?: number
+    activePresentId?: number
+    vsyncSeq?: number
+    fenceCompleted?: number
+    fenceNode1?: number
+    irqArmed?: number
+    stickyLost?: boolean
+  } = {}): Buffer {
+    const buf = Buffer.alloc(16384)
+    buf.writeUInt32LE(HELIOS_SHM_MAGIC_U32, SB_OFF_MAGIC)
+    buf.writeUInt32LE(4, SB_OFF_QUEUE_COUNT)
+    buf.writeUInt32LE(QPC_DEFAULT_STRIDE, SB_OFF_QUEUE_CTRL_STRIDE)
+    buf.writeBigUInt64LE(BigInt(HSB_DEFAULT_BASE), SB_OFF_STATUS_BLOCK_OFFSET)
+    buf.writeBigUInt64LE(BigInt(QPC_DEFAULT_BASE), SB_OFF_QUEUE_TABLE_OFFSET)
+    buf.writeBigUInt64LE(BigInt(7), SB_OFF_SESSION_EPOCH)
+    buf.writeUInt32LE(2, SB_OFF_HOST_STATE)
+    buf.writeUInt32LE(2, SB_OFF_GUEST_STATE)
+    buf.writeBigUInt64LE(BigInt(256 * 1024 * 1024), HSB_DEFAULT_BASE + HSB_OFF_VRAM_USED_BYTES)
+    buf.writeBigUInt64LE(BigInt(4096 * 1024 * 1024), HSB_DEFAULT_BASE + HSB_OFF_VRAM_HARD_LIMIT_BYTES)
+    buf.writeUInt32LE(0, HSB_DEFAULT_BASE + HSB_OFF_VRAM_PRESSURE_LEVEL)
+    buf.writeUInt32LE(opts.stickyLost ? 1 : 0, HSB_DEFAULT_BASE + HSB_OFF_STICKY_DEVICE_LOST)
+
+    if (opts.wddmActive) {
+      buf.writeBigUInt64LE(BigInt(opts.fenceCompleted ?? 420), HSB_DEFAULT_BASE + HSB_OFF_KMD_FENCE_COMPLETED)
+      buf.writeBigUInt64LE(BigInt(opts.fenceNode1 ?? 120), HSB_DEFAULT_BASE + HSB_OFF_KMD_FENCE_NODE1_COMPLETED)
+      buf.writeBigUInt64LE(BigInt(opts.vsyncSeq ?? 3600), HSB_DEFAULT_BASE + HSB_OFF_KMD_VSYNC_SEQ)
+      buf.writeUInt32LE(opts.irqArmed ?? 0, HSB_DEFAULT_BASE + HSB_OFF_KMD_IRQ_ARMED)
+      buf.writeUInt32LE(opts.primarySurfaceId ?? HPRS_PERSISTENT_DESKTOP_SURFACE_ID, HSB_DEFAULT_BASE + HSB_OFF_KMD_ACTIVE_PRIMARY_SURFACE_ID)
+      buf.writeBigUInt64LE(BigInt(opts.activePresentId ?? 900), HSB_DEFAULT_BASE + HSB_OFF_KMD_ACTIVE_PRESENT_ID)
+      // Populate two KMD monitored fence sync slots in [320..383]
+      buf.writeBigUInt64LE(BigInt(12), HSB_DEFAULT_BASE + HSB_OFF_SYNC_SLOTS + SYNC_SLOT_KMD_START * 8)
+      buf.writeBigUInt64LE(BigInt(34), HSB_DEFAULT_BASE + HSB_OFF_SYNC_SLOTS + (SYNC_SLOT_KMD_START + 1) * 8)
+    }
+    return buf
+  }
+
+  test('parseHeliosShmHeader parses CL3 (0x10C0..0x1100) + KMD sync_slots[320..383] and collectL3Helios emits L3-WDDM-01', async () => {
+    const buf = buildTestShmBuf({ wddmActive: true })
+    const snap = parseHeliosShmHeader(buf)
+    expect(snap.magicOk).toBe(true)
+    expect(snap.kmdFenceCompleted).toBe(420)
+    expect(snap.kmdFenceNode1Completed).toBe(120)
+    expect(snap.kmdVsyncSeq).toBe(3600)
+    expect(snap.kmdIrqArmed).toBe(0)
+    expect(snap.kmdActivePrimarySurfaceId).toBe(HPRS_PERSISTENT_DESKTOP_SURFACE_ID)
+    expect(snap.kmdActivePresentId).toBe(900)
+    expect(snap.kmdMonitoredSyncSlotsCount).toBe(2)
+
+    // Test live collector emitting L3-WDDM-01 pass on healthy CL3, fail on lost primary, skip on legacy SHM
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'infinibay-wddm-shm-'))
+    const origUrl = process.env.HELIOS_HOST_HTTP_URL
+    process.env.HELIOS_HOST_HTTP_URL = 'http://127.0.0.1:1' // fast fail HTTP, isolate SHM binary collector
+    try {
+      const healthyPath = path.join(tmpDir, 'healthy.shm')
+      fs.writeFileSync(healthyPath, buf)
+      const passChecks = await collectL3Helios(SAMPLE_VM, {
+        includeActiveProbes: false,
+        sharedState: { heliosShmPath: healthyPath }
+      })
+      const wddmPass = passChecks.find(c => c.id === 'L3-WDDM-01')
+      expect(wddmPass).toBeDefined()
+      expect(wddmPass?.status).toBe('pass')
+      expect(wddmPass?.evidence.wddm_active).toBe(true)
+      expect(wddmPass?.evidence.kmd_persistent_desktop_pinned).toBe(true)
+      expect(wddmPass?.evidence.kmd_active_primary_surface_hex).toBe('0xffff0001')
+      expect(wddmPass?.evidence.kmd_monitored_sync_slots).toBe(2)
+
+      const lostPrimaryPath = path.join(tmpDir, 'lost-primary.shm')
+      fs.writeFileSync(lostPrimaryPath, buildTestShmBuf({ wddmActive: true, primarySurfaceId: 0, activePresentId: 50 }))
+      const failChecks = await collectL3Helios(SAMPLE_VM, {
+        includeActiveProbes: false,
+        sharedState: { heliosShmPath: lostPrimaryPath }
+      })
+      const wddmFail = failChecks.find(c => c.id === 'L3-WDDM-01')
+      expect(wddmFail?.status).toBe('fail')
+
+      const legacyPath = path.join(tmpDir, 'legacy.shm')
+      fs.writeFileSync(legacyPath, buildTestShmBuf({ wddmActive: false }))
+      const skipChecks = await collectL3Helios(SAMPLE_VM, {
+        includeActiveProbes: false,
+        sharedState: { heliosShmPath: legacyPath }
+      })
+      const wddmSkip = skipChecks.find(c => c.id === 'L3-WDDM-01')
+      expect(wddmSkip?.status).toBe('skip')
+      expect(wddmSkip?.evidence.wddm_active).toBe(false)
+    } finally {
+      if (origUrl === undefined) delete process.env.HELIOS_HOST_HTTP_URL
+      else process.env.HELIOS_HOST_HTTP_URL = origUrl
+      fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  test('L5GuestCollector accepts unified helios_kmd.sys without false-fail when legacy helios_shm.sys is absent', async () => {
+    const checksPass = await collectL5Guest(
+      SAMPLE_VM,
+      {
+        offlineGuestDiag: {
+          vmId: SAMPLE_VM.vmId,
+          os: 'windows',
+          osVersion: '10.0.22631',
+          uploadedAtIso: new Date().toISOString(),
+          expiresAtMs: Date.now() + 60_000,
+          expiresAtIso: new Date(Date.now() + 60_000).toISOString(),
+          checksCount: 17,
+          checks: {
+            viosock_pnp_err: 0,
+            wsp_service_state: 'running',
+            infiniservice_state: 'running',
+            infiniservice_depends_on_wsp: true,
+            helios_shm_driver: 'missing',
+            helios_shm_loaded: false,
+            helios_kmd_driver: 'helios_kmd.sys',
+            wddm_version: '2.7',
+            umd11_loaded: true,
+            umd12_loaded: true,
+            ogl_loaded: true,
+            tdr_4101_count: 0,
+            minidump_count: 0,
+            dxdiag_d3d_accel: 'enabled',
+            khronos_reg_ok: true,
+            dxvk_present: false,
+            hvci_enabled: false
+          }
+        }
+      },
+      null
+    )
+    const offPass = checksPass.find(c => c.id === 'L5-OFFLINE-01')
+    expect(offPass?.status).toBe('pass')
+    expect(offPass?.evidence.unified_wddm_active).toBe(true)
+
+    // BasicDisplay fallback + Event 4101 TDR MUST fail cleanly
+    const checksFail = await collectL5Guest(
+      SAMPLE_VM,
+      {
+        offlineGuestDiag: {
+          vmId: SAMPLE_VM.vmId,
+          os: 'windows',
+          osVersion: '10.0.22631',
+          uploadedAtIso: new Date().toISOString(),
+          expiresAtMs: Date.now() + 60_000,
+          expiresAtIso: new Date(Date.now() + 60_000).toISOString(),
+          checksCount: 5,
+          checks: {
+            helios_kmd_driver: 'basicdisplay.sys',
+            wddm_version: '2.0',
+            dxdiag_d3d_accel: 'disabled',
+            tdr_4101_count: 2,
+            minidump_count: 1
+          }
+        }
+      },
+      null
+    )
+    const offFail = checksFail.find(c => c.id === 'L5-OFFLINE-01')
+    expect(offFail?.status).toBe('fail')
+    expect(offFail?.summary).toContain('tdr_4101_count=2')
+    expect(offFail?.summary).toContain('minidump_count=1')
+  })
+
+  test('DiagnosticCorrelator emits RC-12 for BasicDisplay/WARP fallback, Event 4101 TDR, and HPRS persistent desktop demotion', () => {
+    const correlator = new DiagnosticCorrelator()
+
+    // Case A: BasicDisplay fallback + Event 4101 TDR
+    const outTdr = correlator.correlate([
+      {
+        id: 'L5-OFFLINE-01',
+        layer: 'L5',
+        title: 'Offline Guest Diag',
+        status: 'fail',
+        severity: 'critical',
+        summary: 'WDDM fallback + TDR',
+        evidence: {
+          helios_kmd_driver: 'basicdisplay.sys',
+          dxdiag_d3d_accel: 'warp',
+          tdr_4101_count: 3,
+          minidump_count: 1
+        },
+        durationMs: 2
+      }
+    ])
+    const rc12Tdr = outTdr.rootCauses.find(r => r.id === 'RC-12')
+    expect(rc12Tdr).toBeDefined()
+    expect(rc12Tdr?.severity).toBe('critical')
+    expect(rc12Tdr?.title).toContain('BasicDisplay/WARP')
+    expect(rc12Tdr?.title).toContain('Event 4101 TDR')
+
+    // Case B: HPRS persistent desktop demoted to HFB0
+    const outDemote = correlator.correlate([
+      {
+        id: 'L3-WDDM-01',
+        layer: 'L3',
+        title: 'WDDM CL3',
+        status: 'pass',
+        severity: 'info',
+        summary: 'WDDM active',
+        evidence: {
+          wddm_active: true,
+          kmd_active_primary_surface_id: HPRS_PERSISTENT_DESKTOP_SURFACE_ID,
+          kmd_active_present_id: 200
+        },
+        durationMs: 2
+      },
+      {
+        id: 'L4-HPRS-01',
+        layer: 'L4',
+        title: 'HPRS Present',
+        status: 'warn',
+        severity: 'warning',
+        summary: 'Demoted',
+        evidence: {
+          hprs_socket_exists: true,
+          demote_desktop_events: 2
+        },
+        durationMs: 2
+      }
+    ])
+    const rc12Demote = outDemote.rootCauses.find(r => r.id === 'RC-12')
+    expect(rc12Demote).toBeDefined()
+    expect(rc12Demote?.severity).toBe('critical')
+    expect(rc12Demote?.title).toContain('HPRS persistent desktop')
+  })
+
+  test('GpuBottleneckProfiler scores unified WDDM UMD + persistent HPRS desktop cleanly and flags WDDM regressions', () => {
+    // 1. Healthy unified WDDM 2.x + persistent HPRS desktop (0xFFFF_0001) even with 0 HFB0 FPS & legacy helios_shm missing
+    const healthyReport = analyzeGpuBottlenecks({
+      vmRunning: true,
+      gpuMode: 'shared',
+      os: 'Windows 11',
+      heliosHostHealthy: true,
+      heliosShmPresent: true,
+      heliosHostState: 2,
+      heliosGuestState: 2,
+      heliosShmDriver: 'missing',
+      heliosShmLoaded: false,
+      dxvkPresent: false,
+      heliosKmdDriver: 'helios_kmd.sys',
+      wddmVersion: '2.7',
+      umd11Loaded: true,
+      umd12Loaded: true,
+      oglLoaded: true,
+      tdr4101Count: 0,
+      minidumpCount: 0,
+      dxdiagD3dAccel: 'enabled',
+      heliosActiveProbeMs: 2.5,
+      heliosActiveProbeOk: true,
+      hostGpuUtilizationPct: 22,
+      hostGpuTemperatureC: 52,
+      hostGpuVramBurstFreeMb: 8000,
+      guestCaptureFps: 0,
+      hprsSocketExists: true,
+      hprsFramesPresented: 120,
+      hprsFramesZeroCopy: 120,
+      hprsFramesFallbackStaging: 0,
+      hprsDemoteDesktopEvents: 0,
+      wddmActive: true,
+      kmdActivePrimarySurfaceId: HPRS_PERSISTENT_DESKTOP_SURFACE_ID,
+      kmdVsyncSeq: 2400,
+      kmdFenceCompleted: 300,
+      avgEncodeUs: 1800,
+      nvencAvailable: true,
+      softwareFallback: false,
+      pingRttMs: 1.5,
+      measuredStreamFps: 60
+    })
+    expect(healthyReport.overallRating).toBe('optimal')
+    expect(healthyReport.stages.find(s => s.id === 'guest_api_routing')?.status).toBe('healthy')
+    expect(healthyReport.stages.find(s => s.id === 'present_capture')?.status).toBe('healthy')
+    expect(healthyReport.stages.find(s => s.id === 'present_capture')?.metrics.hprs_persistent_desktop_active).toBe(true)
+
+    // 2. Synthesizing from L3-WDDM-01 + L4-HPRS-01 with demote_desktop_events flags present_capture bottleneck
+    const demotedReport = synthesizeGpuBottleneckFromChecks(SAMPLE_VM, [
+      {
+        id: 'L3-HOST-01',
+        layer: 'L3',
+        title: 'Helios Host',
+        status: 'pass',
+        severity: 'info',
+        summary: 'ok',
+        evidence: { helios_reachable: true },
+        durationMs: 1
+      },
+      {
+        id: 'L3-SHM-01',
+        layer: 'L3',
+        title: 'Helios SHM',
+        status: 'pass',
+        severity: 'info',
+        summary: 'ok',
+        evidence: { magic_ok: true, host_state: 2, guest_state: 2, handshake_ok: true },
+        durationMs: 1
+      },
+      {
+        id: 'L3-WDDM-01',
+        layer: 'L3',
+        title: 'WDDM CL3',
+        status: 'pass',
+        severity: 'info',
+        summary: 'ok',
+        evidence: {
+          wddm_active: true,
+          kmd_active_primary_surface_id: HPRS_PERSISTENT_DESKTOP_SURFACE_ID,
+          kmd_vsync_seq: 1800,
+          kmd_fence_completed: 500
+        },
+        durationMs: 1
+      },
+      {
+        id: 'L4-HPRS-01',
+        layer: 'L4',
+        title: 'HPRS',
+        status: 'warn',
+        severity: 'warning',
+        summary: 'demoted',
+        evidence: { hprs_socket_exists: true, demote_desktop_events: 1 },
+        durationMs: 1
+      }
+    ])
+    expect(demotedReport.stages.find(s => s.id === 'present_capture')?.status).toBe('bottleneck')
+  })
+
+  test('DiagnosticBundleService allowlists new Zero-PII WDDM fields and keeps PS1 script in exact lockstep', async () => {
+    const repoPs1Path = path.resolve(__dirname, '../../../scripts/infinibay-guest-diag.ps1')
+    const diskPs1 = fs.readFileSync(repoPs1Path, 'utf8')
+    expect(EMBEDDED_WINDOWS_GUEST_DIAG_PS1).toBe(diskPs1)
+    for (const key of [
+      'helios_kmd_driver',
+      'wddm_version',
+      'umd11_loaded',
+      'umd12_loaded',
+      'ogl_loaded',
+      'tdr_4101_count',
+      'minidump_count',
+      'dxdiag_d3d_accel'
+    ]) {
+      expect(diskPs1).toContain(key)
+    }
+
+    const svc = new DiagnosticBundleService({
+      minRunIntervalMs: 0,
+      disableDebugStatePersistence: true,
+      collectors: {
+        L1: makePassCollector('L1', 'L1-OS-01'),
+        L2: makePassCollector('L2', 'L2-VMM-01'),
+        L3: makePassCollector('L3', 'L3-HOST-01'),
+        L4: makePassCollector('L4', 'L4-HOST-01'),
+        L5: (vm, opts) => collectL5Guest(vm, opts, null),
+        L6: makePassCollector('L6', 'L6-DB-01')
+      }
+    })
+    try {
+      const stored = svc.storeOfflineGuestDiag(SAMPLE_VM, {
+        schema_version: 'infinibay.guest-diag.v1',
+        os: 'windows',
+        os_version: '10.0.22631',
+        generated_utc: '2026-12-30',
+        checks: {
+          helios_kmd_driver: 'helios_kmd.sys',
+          wddm_version: '2.7',
+          umd11_loaded: true,
+          umd12_loaded: true,
+          ogl_loaded: true,
+          tdr_4101_count: 0,
+          minidump_count: 0,
+          dxdiag_d3d_accel: 'enabled',
+          helios_shm_driver: 'helios_kmd.sys',
+          khronos_reg_ok: true
+        }
+      })
+      expect(stored.accepted).toBe(true)
+      expect(stored.canaryGate.passed).toBe(true)
+      expect(stored.canaryGate.hitsCount).toBe(0)
+      expect(stored.checksMergedCount).toBe(10)
+
+      const run = await svc.runDiagnostics(SAMPLE_VM, 'admin-1', { bypassRateLimit: true })
+      expect(run.canaryGate.passed).toBe(true)
+      expect(run.canaryGate.hitsCount).toBe(0)
+      const l5 = run.layers.find(l => l.layer === 'L5')
+      const offCheck = l5?.checks.find(c => c.id === 'L5-OFFLINE-01')
+      expect(offCheck?.status).toBe('pass')
+      expect(offCheck?.evidence.unified_wddm_active).toBe(true)
+      expect(offCheck?.evidence.helios_kmd_driver).toBe('helios_kmd.sys')
+      expect(offCheck?.evidence.wddm_version).toBe('2.7')
+      expect(offCheck?.evidence.umd11_loaded).toBe(true)
+      expect(offCheck?.evidence.tdr_4101_count).toBe(0)
+    } finally {
+      svc.dispose()
+    }
   })
 })

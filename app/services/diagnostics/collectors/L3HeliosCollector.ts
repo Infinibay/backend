@@ -31,8 +31,18 @@ export const HSB_OFF_LAST_PRESENT_COMPLETE_ID = 0x0080
 export const HSB_OFF_ENCODER_QUEUE_DEPTH = 0x0090
 export const HSB_OFF_LAST_ENCODE_US = 0x0098
 export const HSB_OFF_PACING_FLAGS = 0x009c
+// HostStatusBlock CL3 — RFC-0003 WDDM 2.x KMD Telemetry (0x10C0..0x1100 absolute when HSB base = 0x1000)
+export const HSB_OFF_KMD_FENCE_COMPLETED = 0x00c0
+export const HSB_OFF_KMD_FENCE_NODE1_COMPLETED = 0x00c8
+export const HSB_OFF_KMD_VSYNC_SEQ = 0x00d0
+export const HSB_OFF_KMD_IRQ_ARMED = 0x00d8
+export const HSB_OFF_KMD_ACTIVE_PRIMARY_SURFACE_ID = 0x00dc
+export const HSB_OFF_KMD_ACTIVE_PRESENT_ID = 0x00e0
 export const HSB_OFF_SYNC_SLOTS = 0x0100 // 0x1100 absolute when HSB base = 0x1000
 export const SYNC_SLOT_COUNT = 480
+export const SYNC_SLOT_KMD_START = 320
+export const SYNC_SLOT_KMD_END = 384
+export const HPRS_PERSISTENT_DESKTOP_SURFACE_ID = 0xffff0001
 
 // QueuePairControl (default base 0x2000, stride 512)
 export const QPC_DEFAULT_BASE = 0x2000
@@ -83,6 +93,13 @@ export interface ParsedHeliosShmSnapshot {
   encoderQueueDepth: number
   lastEncodeUs: number
   pacingFlags: number
+  kmdFenceCompleted: number
+  kmdFenceNode1Completed: number
+  kmdVsyncSeq: number
+  kmdIrqArmed: number
+  kmdActivePrimarySurfaceId: number
+  kmdActivePresentId: number
+  kmdMonitoredSyncSlotsCount: number
   nonZeroSyncSlots: ParsedHeliosSyncSlot[]
   oddSyncSlotCount: number
   queues: ParsedHeliosQueue[]
@@ -117,6 +134,13 @@ export function parseHeliosShmHeader (buf: Buffer): ParsedHeliosShmSnapshot {
     encoderQueueDepth: 0,
     lastEncodeUs: 0,
     pacingFlags: 0,
+    kmdFenceCompleted: 0,
+    kmdFenceNode1Completed: 0,
+    kmdVsyncSeq: 0,
+    kmdIrqArmed: 0,
+    kmdActivePrimarySurfaceId: 0,
+    kmdActivePresentId: 0,
+    kmdMonitoredSyncSlotsCount: 0,
     nonZeroSyncSlots: [],
     oddSyncSlotCount: 0,
     queues: []
@@ -155,6 +179,13 @@ export function parseHeliosShmHeader (buf: Buffer): ParsedHeliosShmSnapshot {
   let encoderQueueDepth = 0
   let lastEncodeUs = 0
   let pacingFlags = 0
+  let kmdFenceCompleted = 0
+  let kmdFenceNode1Completed = 0
+  let kmdVsyncSeq = 0
+  let kmdIrqArmed = 0
+  let kmdActivePrimarySurfaceId = 0
+  let kmdActivePresentId = 0
+  let kmdMonitoredSyncSlotsCount = 0
   const nonZeroSyncSlots: ParsedHeliosSyncSlot[] = []
   let oddSyncSlotCount = 0
 
@@ -171,6 +202,12 @@ export function parseHeliosShmHeader (buf: Buffer): ParsedHeliosShmSnapshot {
     encoderQueueDepth = buf.readUInt32LE(statusBase + HSB_OFF_ENCODER_QUEUE_DEPTH)
     lastEncodeUs = buf.readUInt32LE(statusBase + HSB_OFF_LAST_ENCODE_US)
     pacingFlags = buf.readUInt32LE(statusBase + HSB_OFF_PACING_FLAGS)
+    kmdFenceCompleted = Number(buf.readBigUInt64LE(statusBase + HSB_OFF_KMD_FENCE_COMPLETED))
+    kmdFenceNode1Completed = Number(buf.readBigUInt64LE(statusBase + HSB_OFF_KMD_FENCE_NODE1_COMPLETED))
+    kmdVsyncSeq = Number(buf.readBigUInt64LE(statusBase + HSB_OFF_KMD_VSYNC_SEQ))
+    kmdIrqArmed = buf.readUInt32LE(statusBase + HSB_OFF_KMD_IRQ_ARMED)
+    kmdActivePrimarySurfaceId = buf.readUInt32LE(statusBase + HSB_OFF_KMD_ACTIVE_PRIMARY_SURFACE_ID)
+    kmdActivePresentId = Number(buf.readBigUInt64LE(statusBase + HSB_OFF_KMD_ACTIVE_PRESENT_ID))
 
     const slotsBase = statusBase + HSB_OFF_SYNC_SLOTS
     for (let slot = 0; slot < SYNC_SLOT_COUNT; slot++) {
@@ -180,6 +217,9 @@ export function parseHeliosShmHeader (buf: Buffer): ParsedHeliosShmSnapshot {
       if (raw !== BigInt(0)) {
         const val = Number(raw)
         nonZeroSyncSlots.push({ slot, value: val })
+        if (slot >= SYNC_SLOT_KMD_START && slot < SYNC_SLOT_KMD_END) {
+          kmdMonitoredSyncSlotsCount++
+        }
         if ((raw & BigInt(1)) === BigInt(1)) {
           oddSyncSlotCount++
         }
@@ -236,6 +276,13 @@ export function parseHeliosShmHeader (buf: Buffer): ParsedHeliosShmSnapshot {
     encoderQueueDepth,
     lastEncodeUs,
     pacingFlags,
+    kmdFenceCompleted,
+    kmdFenceNode1Completed,
+    kmdVsyncSeq,
+    kmdIrqArmed,
+    kmdActivePrimarySurfaceId,
+    kmdActivePresentId,
+    kmdMonitoredSyncSlotsCount,
     nonZeroSyncSlots,
     oddSyncSlotCount,
     queues
@@ -637,6 +684,16 @@ export async function collectL3Helios (
       evidence: { shm_present: Boolean(shmPath) },
       durationMs: 0
     })
+    checks.push({
+      id: 'L3-WDDM-01',
+      layer: 'L3',
+      title: 'Helios WDDM 2.x KMD Scanout, VSync & Fence Telemetry (CL3 0x10C0)',
+      status: 'skip',
+      severity: 'info',
+      summary: 'WDDM 2.x CL3 telemetry skipped (SHM inactive).',
+      evidence: { shm_present: Boolean(shmPath), wddm_active: false },
+      durationMs: 0
+    })
     return checks
   }
 
@@ -795,6 +852,65 @@ export async function collectL3Helios (
           ? 'Increase elastic VRAM quota (`gpuVramMaxMb`) or reduce concurrent 3D workloads.'
           : undefined,
       durationMs: Date.now() - tVram0
+    })
+  }
+
+  // L3-WDDM-01: HostStatusBlock CL3 (0x10C0..0x1100) WDDM 2.x KMD scanout, VSync & fence telemetry
+  {
+    const tWddm0 = Date.now()
+    const wddmActive =
+      snap.kmdVsyncSeq > 0 ||
+      snap.kmdActivePrimarySurfaceId > 0 ||
+      snap.kmdFenceCompleted > 0 ||
+      snap.kmdFenceNode1Completed > 0 ||
+      snap.kmdActivePresentId > 0 ||
+      snap.kmdMonitoredSyncSlotsCount > 0
+
+    const vsyncDelta = snap1 ? Math.max(0, snap.kmdVsyncSeq - snap1.kmdVsyncSeq) : 0
+    const fenceDelta = snap1 ? Math.max(0, snap.kmdFenceCompleted - snap1.kmdFenceCompleted) : 0
+    const presentDelta = snap1 ? Math.max(0, snap.kmdActivePresentId - snap1.kmdActivePresentId) : 0
+    const persistentPrimaryPinned = snap.kmdActivePrimarySurfaceId === HPRS_PERSISTENT_DESKTOP_SURFACE_ID
+    const primaryLost = wddmActive && snap.kmdActivePrimarySurfaceId === 0 && snap.kmdActivePresentId > 0
+    const wddmFail = wddmActive && (snap.stickyDeviceLost || snap.hostState !== 2 || primaryLost)
+    const wddmWarn =
+      wddmActive &&
+      !wddmFail &&
+      (snap.kmdActivePrimarySurfaceId === 0 || (snap.kmdIrqArmed !== 0 && snap.kmdVsyncSeq > 0 && vsyncDelta === 0 && fenceDelta === 0 && snap.guestState === 2))
+
+    checks.push({
+      id: 'L3-WDDM-01',
+      layer: 'L3',
+      title: 'Helios WDDM 2.x KMD Scanout, VSync & Fence Telemetry (CL3 0x10C0)',
+      status: !wddmActive ? 'skip' : wddmFail ? 'fail' : wddmWarn ? 'warn' : 'pass',
+      severity: !wddmActive ? 'info' : wddmFail ? 'critical' : wddmWarn ? 'warning' : 'info',
+      summary: !wddmActive
+        ? 'WDDM 2.x KMD CL3 telemetry inactive (VM is running in legacy helios_shm / non-WDDM mode).'
+        : wddmFail
+          ? `WDDM 2.x KMD fault: primary_surface=0x${snap.kmdActivePrimarySurfaceId.toString(16)}, sticky_device_lost=${snap.stickyDeviceLost}, host_state=${snap.hostState}, kmd_fence=${snap.kmdFenceCompleted}.`
+          : wddmWarn
+            ? `WDDM 2.x KMD warning: primary_surface=0x${snap.kmdActivePrimarySurfaceId.toString(16)}, vsync_delta=${vsyncDelta}, irq_armed=${snap.kmdIrqArmed}.`
+            : `WDDM 2.x KMD healthy (primary=0x${snap.kmdActivePrimarySurfaceId.toString(16)}, fence=${snap.kmdFenceCompleted}, node1=${snap.kmdFenceNode1Completed}, vsync=${snap.kmdVsyncSeq}, present=${snap.kmdActivePresentId}).`,
+      evidence: {
+        wddm_active: wddmActive,
+        kmd_fence_completed: snap.kmdFenceCompleted,
+        kmd_fence_node1_completed: snap.kmdFenceNode1Completed,
+        kmd_vsync_seq: snap.kmdVsyncSeq,
+        kmd_vsync_delta_50ms: vsyncDelta,
+        kmd_fence_delta_50ms: fenceDelta,
+        kmd_irq_armed: snap.kmdIrqArmed,
+        kmd_active_primary_surface_id: snap.kmdActivePrimarySurfaceId,
+        kmd_active_primary_surface_hex: `0x${snap.kmdActivePrimarySurfaceId.toString(16)}`,
+        kmd_persistent_desktop_pinned: persistentPrimaryPinned,
+        kmd_active_present_id: snap.kmdActivePresentId,
+        kmd_present_delta_50ms: presentDelta,
+        kmd_monitored_sync_slots: snap.kmdMonitoredSyncSlotsCount,
+        sticky_device_lost: snap.stickyDeviceLost
+      },
+      recommendation:
+        wddmFail || wddmWarn
+          ? 'Inspect helios_kmd.sys WDDM scanout pinning (0xFFFF_0001), Hyperion 60 Hz VSync timerfd, and /run/hyperion/<vm>.helios-irq.sock fence eventfd delivery.'
+          : undefined,
+      durationMs: Date.now() - tWddm0
     })
   }
 

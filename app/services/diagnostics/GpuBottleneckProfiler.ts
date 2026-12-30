@@ -58,6 +58,14 @@ export interface GpuBottleneckSignals {
   heliosAgentState?: string | null
   heliosShmDriver?: string | null
   heliosShmLoaded?: boolean | null
+  heliosKmdDriver?: string | null
+  wddmVersion?: string | null
+  umd11Loaded?: boolean | null
+  umd12Loaded?: boolean | null
+  oglLoaded?: boolean | null
+  tdr4101Count?: number | null
+  minidumpCount?: number | null
+  dxdiagD3dAccel?: string | null
   khronosRegOk?: boolean | null
   dxvkPresent?: boolean | null
 
@@ -93,6 +101,10 @@ export interface GpuBottleneckSignals {
   hprsFramesFallbackStaging?: number | null
   hprsInFlightPresents?: number | null
   hprsDemoteDesktopEvents?: number | null
+  wddmActive?: boolean | null
+  kmdActivePrimarySurfaceId?: number | null
+  kmdVsyncSeq?: number | null
+  kmdFenceCompleted?: number | null
 
   // Stage 5: InfiniGPU Hardware Video Encoder
   avgEncodeUs?: number | null
@@ -253,8 +265,27 @@ export function analyzeGpuBottlenecks (signals: GpuBottleneckSignals): GpuBottle
     const dxvkPresent = boolOrNull(signals.dxvkPresent)
     const shmDriver = strOrNull(signals.heliosShmDriver)
     const shmLoaded = boolOrNull(signals.heliosShmLoaded)
+    const kmdDriver = strOrNull(signals.heliosKmdDriver)
+    const wddmVersion = strOrNull(signals.wddmVersion)
+    const umd11Loaded = boolOrNull(signals.umd11Loaded)
+    const umd12Loaded = boolOrNull(signals.umd12Loaded)
+    const oglLoaded = boolOrNull(signals.oglLoaded)
+    const tdr4101Count = finiteNum(signals.tdr4101Count)
+    const minidumpCount = finiteNum(signals.minidumpCount)
+    const dxdiagD3dAccel = strOrNull(signals.dxdiagD3dAccel)
+    const wddmActiveSignal = boolOrNull(signals.wddmActive)
     const agentState = strOrNull(signals.heliosAgentState)
     const guestCaptureFps = finiteNum(signals.guestCaptureFps)
+
+    const kmdDriverLower = kmdDriver?.toLowerCase() ?? ''
+    const shmDriverLower = shmDriver?.toLowerCase() ?? ''
+    const dxdiagLower = dxdiagD3dAccel?.toLowerCase() ?? ''
+    const unifiedWddmActive =
+      kmdDriverLower === 'helios_kmd.sys' ||
+      kmdDriverLower === 'helios_kmd' ||
+      shmDriverLower === 'helios_kmd.sys' ||
+      shmDriverLower === 'helios_kmd' ||
+      wddmActiveSignal === true
 
     if (hostState !== null) metrics.host_state = hostState
     if (guestState !== null) metrics.guest_state = guestState
@@ -266,8 +297,45 @@ export function analyzeGpuBottlenecks (signals: GpuBottleneckSignals): GpuBottle
     if (dxvkPresent !== null) metrics.dxvk_present = dxvkPresent
     if (shmDriver !== null) metrics.helios_shm_driver = shmDriver
     if (shmLoaded !== null) metrics.helios_shm_loaded = shmLoaded
+    if (kmdDriver !== null) metrics.helios_kmd_driver = kmdDriver
+    if (wddmVersion !== null) metrics.wddm_version = wddmVersion
+    if (umd11Loaded !== null) metrics.umd11_loaded = umd11Loaded
+    if (umd12Loaded !== null) metrics.umd12_loaded = umd12Loaded
+    if (oglLoaded !== null) metrics.ogl_loaded = oglLoaded
+    if (tdr4101Count !== null) metrics.tdr_4101_count = tdr4101Count
+    if (minidumpCount !== null) metrics.minidump_count = minidumpCount
+    if (dxdiagD3dAccel !== null) metrics.dxdiag_d3d_accel = dxdiagD3dAccel
+    if (unifiedWddmActive) metrics.unified_wddm_active = true
     if (agentState !== null) metrics.helios_agent_state = agentState
     if (guestCaptureFps !== null) metrics.guest_capture_fps = round1(guestCaptureFps)
+
+    const wddmBasicDisplayFallback =
+      kmdDriverLower === 'basicdisplay.sys' ||
+      kmdDriverLower === 'basicdisplay' ||
+      dxdiagLower === 'warp' ||
+      dxdiagLower === 'disabled'
+    const wddmTdrOrCrash = (tdr4101Count ?? 0) > 0 || (minidumpCount ?? 0) > 0
+
+    if (wddmBasicDisplayFallback || wddmTdrOrCrash) {
+      const reasons: string[] = []
+      if (wddmBasicDisplayFallback) reasons.push(`WDDM fallback to BasicDisplay/WARP (kmd=${kmdDriver ?? 'n/a'}, dxdiag=${dxdiagD3dAccel ?? 'n/a'})`)
+      if ((tdr4101Count ?? 0) > 0) reasons.push(`Event 4101 TDR count=${tdr4101Count}`)
+      if ((minidumpCount ?? 0) > 0) reasons.push(`kernel minidumps=${minidumpCount}`)
+      metrics.software_rasterizer_fallback = wddmBasicDisplayFallback
+      return {
+        id: 'guest_api_routing',
+        name: 'Guest 3D API & Driver Routing',
+        component: 'guest_driver',
+        status: 'critical_bottleneck',
+        latencyMs: null,
+        budgetPct: 100,
+        estimatedFpsCeiling: null,
+        metrics,
+        finding: `WDDM 2.x KMD/UMD routing fault detected (${reasons.join('; ')}).`,
+        recommendation:
+          'Verify PCI 4859:0201 helios_kmd.sys PnP status, UMD registrations (helios_umd11/12/ogl), Windows Event 4101 TDR entries, and C:\\Windows\\Minidump.'
+      }
+    }
 
     const agentStopped =
       agentState !== null &&
@@ -277,14 +345,16 @@ export function analyzeGpuBottlenecks (signals: GpuBottleneckSignals): GpuBottle
     const zeroHeliosTraffic =
       (hprsFramesPresented ?? 0) === 0 &&
       (activeClients ?? 0) === 0 &&
-      (hprsActiveSurfaces ?? 0) === 0
+      (hprsActiveSurfaces ?? 0) === 0 &&
+      !unifiedWddmActive
 
     const driverMissing =
-      khronosRegOk === false ||
-      shmDriver?.toLowerCase() === 'missing' ||
-      shmLoaded === false
+      !unifiedWddmActive &&
+      (khronosRegOk === false ||
+        shmDriverLower === 'missing' ||
+        shmLoaded === false)
 
-    const dxvkMissingOnWin = isWindows && dxvkPresent === false
+    const dxvkMissingOnWin = isWindows && !unifiedWddmActive && dxvkPresent === false
     const handshakeExplicitlyFailed = explicitHandshake === false
     const activeFramesBypassingHelios =
       zeroHeliosTraffic &&
@@ -295,7 +365,7 @@ export function analyzeGpuBottlenecks (signals: GpuBottleneckSignals): GpuBottle
       heliosHostHealthy !== false &&
       (handshakeExplicitlyFailed ||
         driverMissing ||
-        (zeroHeliosTraffic && dxvkPresent === false) ||
+        (zeroHeliosTraffic && !unifiedWddmActive && dxvkPresent === false) ||
         activeFramesBypassingHelios)
 
     if (softwareRasterizerFallback) {
@@ -353,7 +423,7 @@ export function analyzeGpuBottlenecks (signals: GpuBottleneckSignals): GpuBottle
       }
     }
 
-    if (shmDriver?.toLowerCase() === 'ivshmem.sys') {
+    if (!unifiedWddmActive && shmDriverLower === 'ivshmem.sys') {
       return {
         id: 'guest_api_routing',
         name: 'Guest 3D API & Driver Routing',
@@ -365,6 +435,39 @@ export function analyzeGpuBottlenecks (signals: GpuBottleneckSignals): GpuBottle
         metrics,
         finding: 'Guest is using legacy Red Hat ivshmem.sys (uncacheable BAR2) instead of helios_shm.sys, which reduces SHM throughput.',
         recommendation: 'Install the custom Infinibay helios_shm.sys driver for write-back cached BAR2 and multi-process SHM access.'
+      }
+    }
+
+    if (unifiedWddmActive && umd11Loaded === false && umd12Loaded === false && oglLoaded === false) {
+      return {
+        id: 'guest_api_routing',
+        name: 'Guest 3D API & Driver Routing',
+        component: 'guest_driver',
+        status: 'watch',
+        latencyMs: null,
+        budgetPct: 40,
+        estimatedFpsCeiling: null,
+        metrics,
+        finding: 'Unified WDDM 2.x KMD (helios_kmd.sys) is active, but native user-mode drivers (D3D11/D3D12/OpenGL) are not loaded (WARP desktop mode).',
+        recommendation: 'Verify helios_umd11/12/ogl DLL staging and UmdAllowList registry entries to enable full hardware UMD acceleration.'
+      }
+    }
+
+    if (unifiedWddmActive) {
+      const umds: string[] = []
+      if (umd11Loaded) umds.push('D3D11')
+      if (umd12Loaded) umds.push('D3D12')
+      if (oglLoaded) umds.push('OpenGL')
+      return {
+        id: 'guest_api_routing',
+        name: 'Guest 3D API & Driver Routing',
+        component: 'guest_driver',
+        status: 'healthy',
+        latencyMs: null,
+        budgetPct: 8,
+        estimatedFpsCeiling: null,
+        metrics,
+        finding: `Unified WDDM ${wddmVersion ?? '2.x'} KMD (helios_kmd.sys) + native UMD routing active (${umds.length > 0 ? umds.join('/') : 'KMD+BAR4'}, host_state=${hostState ?? 'ok'}, surfaces=${hprsActiveSurfaces ?? 0}).`
       }
     }
 
@@ -710,6 +813,10 @@ export function analyzeGpuBottlenecks (signals: GpuBottleneckSignals): GpuBottle
     const framesFallback = finiteNum(signals.hprsFramesFallbackStaging)
     const inFlight = finiteNum(signals.hprsInFlightPresents)
     const demoteEvents = finiteNum(signals.hprsDemoteDesktopEvents)
+    const wddmActive = boolOrNull(signals.wddmActive) === true
+    const kmdPrimarySurf = finiteNum(signals.kmdActivePrimarySurfaceId)
+    const kmdVsyncSeq = finiteNum(signals.kmdVsyncSeq)
+    const kmdFenceCompleted = finiteNum(signals.kmdFenceCompleted)
 
     if (guestCaptureFps !== null) metrics.guest_capture_fps = round1(guestCaptureFps)
     if (bridgeCaptureFps !== null) metrics.bridge_capture_fps = round1(bridgeCaptureFps)
@@ -721,13 +828,18 @@ export function analyzeGpuBottlenecks (signals: GpuBottleneckSignals): GpuBottle
     if (framesFallback !== null) metrics.frames_fallback_staging = framesFallback
     if (inFlight !== null) metrics.in_flight_presents = inFlight
     if (demoteEvents !== null) metrics.demote_desktop_events = demoteEvents
+    if (wddmActive) metrics.wddm_active = true
+    if (kmdPrimarySurf !== null) metrics.kmd_active_primary_surface_id = kmdPrimarySurf
+    if (kmdVsyncSeq !== null) metrics.kmd_vsync_seq = kmdVsyncSeq
+    if (kmdFenceCompleted !== null) metrics.kmd_fence_completed = kmdFenceCompleted
 
     const hasAnyCaptureMetric =
       guestCaptureFps !== null ||
       bridgeCaptureFps !== null ||
       hprsSock !== null ||
       framesPresented !== null ||
-      inFlight !== null
+      inFlight !== null ||
+      wddmActive
 
     if (!hasAnyCaptureMetric) {
       return {
@@ -765,12 +877,18 @@ export function analyzeGpuBottlenecks (signals: GpuBottleneckSignals): GpuBottle
       }
     }
 
-    if (fallbackStagingDominant || highInFlight) {
+    if (fallbackStagingDominant || highInFlight || (wddmActive && ((demoteEvents ?? 0) > 0 || hprsSock === false))) {
       const reasons: string[] = []
       if (fallbackStagingDominant) {
         reasons.push(`HPRS fell back to CPU staging (fallback=${framesFallback}, zero_copy=${framesZeroCopy})`)
       }
       if (highInFlight) reasons.push(`in_flight_presents=${inFlight} (> 2)`)
+      if (wddmActive && (demoteEvents ?? 0) > 0) {
+        reasons.push(`WDDM persistent HPRS desktop demoted to HFB0 (demote_events=${demoteEvents})`)
+      }
+      if (wddmActive && hprsSock === false) {
+        reasons.push('HPRS socket /run/helios/present.sock unavailable for WDDM persistent desktop')
+      }
 
       return {
         id: 'present_capture',
@@ -782,7 +900,29 @@ export function analyzeGpuBottlenecks (signals: GpuBottleneckSignals): GpuBottle
         estimatedFpsCeiling: captureFps !== null && captureFps > 0 ? Math.round(captureFps) : null,
         metrics,
         finding: `Present/capture path degraded (${reasons.join('; ')}).`,
-        recommendation: 'Verify DMA-BUF / OPAQUE_FD zero-copy GPU parity between helios-host and infinigpu-host (`L1-GPU-01` & `/run/helios/present.sock`).'
+        recommendation: 'Verify DMA-BUF / OPAQUE_FD zero-copy GPU parity between helios-host and infinigpu-host (`L1-GPU-01`, `/run/helios/present.sock`, and WDDM persistent desktop 0xFFFF_0001).'
+      }
+    }
+
+    const persistentDesktopHealthy =
+      wddmActive &&
+      (kmdPrimarySurf === 0xffff0001 || (kmdPrimarySurf !== null && kmdPrimarySurf > 0)) &&
+      hprsSock !== false &&
+      (framesFallback ?? 0) === 0 &&
+      (demoteEvents ?? 0) === 0
+
+    if (persistentDesktopHealthy) {
+      metrics.hprs_persistent_desktop_active = true
+      return {
+        id: 'present_capture',
+        name: 'Present & Frame Capture (HPRS vs HFB0)',
+        component: 'present_capture',
+        status: 'healthy',
+        latencyMs: null,
+        budgetPct: 8,
+        estimatedFpsCeiling: captureFps !== null && captureFps > 0 ? Math.round(captureFps) : GPU_TARGET_FPS,
+        metrics,
+        finding: `WDDM 2.x persistent HPRS desktop active (surface=0x${(kmdPrimarySurf ?? 0).toString(16)}, zero_copy=${framesZeroCopy ?? 0}, vsync=${kmdVsyncSeq ?? 0}, demote_events=0).`
       }
     }
 
@@ -1228,6 +1368,7 @@ export function synthesizeGpuBottleneckFromChecks (
   const l3Shm = byId.get('L3-SHM-01')
   const l3Sync = byId.get('L3-SYNC-01')
   const l3Vram = byId.get('L3-VRAM-01')
+  const l3Wddm = byId.get('L3-WDDM-01')
   const l4Enc = byId.get('L4-ENC-01')
   const l4Enc2 = byId.get('L4-ENC-02')
   const l4Hprs = byId.get('L4-HPRS-01')
@@ -1289,6 +1430,30 @@ export function synthesizeGpuBottleneckFromChecks (
     heliosShmLoaded:
       boolOrNull(l5Off?.evidence.helios_shm_loaded) ??
       boolOrNull(offChecks?.helios_shm_loaded),
+    heliosKmdDriver:
+      strOrNull(l5Off?.evidence.helios_kmd_driver) ??
+      strOrNull(offChecks?.helios_kmd_driver),
+    wddmVersion:
+      strOrNull(l5Off?.evidence.wddm_version) ??
+      strOrNull(offChecks?.wddm_version),
+    umd11Loaded:
+      boolOrNull(l5Off?.evidence.umd11_loaded) ??
+      boolOrNull(offChecks?.umd11_loaded),
+    umd12Loaded:
+      boolOrNull(l5Off?.evidence.umd12_loaded) ??
+      boolOrNull(offChecks?.umd12_loaded),
+    oglLoaded:
+      boolOrNull(l5Off?.evidence.ogl_loaded) ??
+      boolOrNull(offChecks?.ogl_loaded),
+    tdr4101Count:
+      finiteNum(l5Off?.evidence.tdr_4101_count) ??
+      finiteNum(offChecks?.tdr_4101_count),
+    minidumpCount:
+      finiteNum(l5Off?.evidence.minidump_count) ??
+      finiteNum(offChecks?.minidump_count),
+    dxdiagD3dAccel:
+      strOrNull(l5Off?.evidence.dxdiag_d3d_accel) ??
+      strOrNull(offChecks?.dxdiag_d3d_accel),
     khronosRegOk:
       boolOrNull(l5Off?.evidence.khronos_reg_ok) ??
       boolOrNull(offChecks?.khronos_reg_ok),
@@ -1325,7 +1490,11 @@ export function synthesizeGpuBottleneckFromChecks (
     hprsFramesZeroCopy: sharedHprs?.framesZeroCopy ?? finiteNum(l4Hprs?.evidence.frames_zero_copy),
     hprsFramesFallbackStaging: sharedHprs?.framesFallbackStaging ?? finiteNum(l4Hprs?.evidence.frames_fallback_staging),
     hprsInFlightPresents: sharedHprs?.inFlightPresents ?? finiteNum(l4Hprs?.evidence.in_flight_presents),
-    hprsDemoteDesktopEvents: sharedHprs?.demoteDesktopEvents ?? null,
+    hprsDemoteDesktopEvents: sharedHprs?.demoteDesktopEvents ?? finiteNum(l4Hprs?.evidence.demote_desktop_events),
+    wddmActive: boolOrNull(l3Wddm?.evidence.wddm_active),
+    kmdActivePrimarySurfaceId: finiteNum(l3Wddm?.evidence.kmd_active_primary_surface_id),
+    kmdVsyncSeq: finiteNum(l3Wddm?.evidence.kmd_vsync_seq),
+    kmdFenceCompleted: finiteNum(l3Wddm?.evidence.kmd_fence_completed),
 
     // Stage 5
     avgEncodeUs,
@@ -1846,6 +2015,14 @@ export async function profileGpuBottlenecks (
     heliosAgentState: agentStateLive,
     heliosShmDriver: strOrNull(offChecks?.helios_shm_driver),
     heliosShmLoaded: boolOrNull(offChecks?.helios_shm_loaded),
+    heliosKmdDriver: strOrNull(offChecks?.helios_kmd_driver),
+    wddmVersion: strOrNull(offChecks?.wddm_version),
+    umd11Loaded: boolOrNull(offChecks?.umd11_loaded),
+    umd12Loaded: boolOrNull(offChecks?.umd12_loaded),
+    oglLoaded: boolOrNull(offChecks?.ogl_loaded),
+    tdr4101Count: finiteNum(offChecks?.tdr_4101_count),
+    minidumpCount: finiteNum(offChecks?.minidump_count),
+    dxdiagD3dAccel: strOrNull(offChecks?.dxdiag_d3d_accel),
     khronosRegOk: boolOrNull(offChecks?.khronos_reg_ok),
     dxvkPresent: boolOrNull(offChecks?.dxvk_present),
 
@@ -1881,6 +2058,12 @@ export async function profileGpuBottlenecks (
     hprsFramesFallbackStaging: finiteNum(hp?.frames_fallback_staging),
     hprsInFlightPresents: finiteNum(hp?.in_flight_presents),
     hprsDemoteDesktopEvents: finiteNum(hp?.demote_desktop_events),
+    wddmActive: shmSnap
+      ? (shmSnap.kmdVsyncSeq > 0 || shmSnap.kmdActivePrimarySurfaceId > 0 || shmSnap.kmdFenceCompleted > 0 || shmSnap.kmdActivePresentId > 0)
+      : null,
+    kmdActivePrimarySurfaceId: shmSnap ? shmSnap.kmdActivePrimarySurfaceId : null,
+    kmdVsyncSeq: shmSnap ? shmSnap.kmdVsyncSeq : null,
+    kmdFenceCompleted: shmSnap ? shmSnap.kmdFenceCompleted : null,
 
     // Stage 5
     avgEncodeUs,

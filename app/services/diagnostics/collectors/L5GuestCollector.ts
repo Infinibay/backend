@@ -8,6 +8,7 @@ const ALLOWLISTED_GUEST_SERVICES = new Set([
   'heliosguestagent',
   'helios-guest-agent',
   'helios_shm',
+  'helios_kmd',
   'helios_vga',
   'viosock'
 ])
@@ -259,25 +260,60 @@ export async function collectL5Guest (
       const infiniState = typeof c.infiniservice_state === 'string' ? c.infiniservice_state.toLowerCase() : ''
       const dependsOnWsp = c.infiniservice_depends_on_wsp
       const shmDriver = typeof c.helios_shm_driver === 'string' ? c.helios_shm_driver.toLowerCase() : ''
+      const kmdDriver = typeof c.helios_kmd_driver === 'string' ? c.helios_kmd_driver.toLowerCase() : ''
+      const wddmVersion = typeof c.wddm_version === 'string' ? c.wddm_version.toLowerCase() : ''
+      const umd11Loaded = c.umd11_loaded
+      const umd12Loaded = c.umd12_loaded
+      const oglLoaded = c.ogl_loaded
+      const tdr4101Count = typeof c.tdr_4101_count === 'number' ? c.tdr_4101_count : 0
+      const minidumpCount = typeof c.minidump_count === 'number' ? c.minidump_count : 0
+      const dxdiagD3dAccel = typeof c.dxdiag_d3d_accel === 'string' ? c.dxdiag_d3d_accel.toLowerCase() : ''
       const vgaHz = typeof c.helios_vga_hz === 'number' ? c.helios_vga_hz : 0
       const khronosOk = c.khronos_reg_ok
       const dxvkPresent = c.dxvk_present
       const hvciEnabled = c.hvci_enabled === true
 
+      // Unified WDDM 2.x KMD (`helios_kmd.sys`) owns BOTH display and BAR4 SHM,
+      // so legacy `helios_shm.sys` absence is expected and MUST NOT false-fail!
+      const unifiedWddmActive =
+        kmdDriver === 'helios_kmd.sys' ||
+        kmdDriver === 'helios_kmd' ||
+        shmDriver === 'helios_kmd.sys' ||
+        shmDriver === 'helios_kmd'
+      const wddmNativeUmdActive = unifiedWddmActive && (umd11Loaded === true || umd12Loaded === true || oglLoaded === true)
+      const wddmFallbackFail =
+        expectsGpu &&
+        offlineIsWin &&
+        (kmdDriver === 'basicdisplay.sys' ||
+          kmdDriver === 'basicdisplay' ||
+          dxdiagD3dAccel === 'disabled' ||
+          dxdiagD3dAccel === 'warp')
+      const wddmTdrFail = tdr4101Count > 0 || minidumpCount > 0
+      const wddmUmdMissingWarn =
+        expectsGpu &&
+        unifiedWddmActive &&
+        umd11Loaded === false &&
+        umd12Loaded === false &&
+        oglLoaded === false
+
       const viosockFail = viosockErr > 0
       const wspFail = offlineIsWin && wspState !== '' && !/run|active|start/i.test(wspState)
       const infiniFail = infiniState !== '' && !/run|active|start/i.test(infiniState)
+      const legacyShmMissingFail =
+        !unifiedWddmActive && (shmDriver === 'missing' || c.helios_shm_loaded === false)
       const gpuCriticalFail =
         expectsGpu &&
-        (khronosOk === false || shmDriver === 'missing' || c.helios_shm_loaded === false)
+        ((khronosOk === false && !unifiedWddmActive) || legacyShmMissingFail || wddmFallbackFail || wddmTdrFail)
 
       const isFail = viosockFail || wspFail || infiniFail || gpuCriticalFail
       const isWarn =
         !isFail &&
         (dependsOnWsp === false ||
-          shmDriver === 'ivshmem.sys' ||
+          (!unifiedWddmActive && shmDriver === 'ivshmem.sys') ||
           hvciEnabled ||
-          (expectsGpu && offlineIsWin && dxvkPresent === false) ||
+          wddmUmdMissingWarn ||
+          (expectsGpu && unifiedWddmActive && khronosOk === false) ||
+          (expectsGpu && offlineIsWin && !unifiedWddmActive && !wddmNativeUmdActive && dxvkPresent === false) ||
           (expectsGpu && vgaHz > 0 && vgaHz < 60))
 
       const status = isFail ? 'fail' : isWarn ? 'warn' : 'pass'
@@ -286,7 +322,11 @@ export async function collectL5Guest (
       if (wspFail) issueTags.push(`wsp=${wspState}`)
       if (infiniFail) issueTags.push(`infiniservice=${infiniState}`)
       if (dependsOnWsp === false) issueTags.push('infiniservice_depends_on_wsp=false')
-      if (shmDriver === 'ivshmem.sys' || shmDriver === 'missing') issueTags.push(`helios_shm_driver=${shmDriver}`)
+      if (!unifiedWddmActive && (shmDriver === 'ivshmem.sys' || shmDriver === 'missing')) issueTags.push(`helios_shm_driver=${shmDriver}`)
+      if (wddmFallbackFail) issueTags.push(`helios_kmd_driver=${kmdDriver || 'fallback'}`, `dxdiag_d3d_accel=${dxdiagD3dAccel || 'unknown'}`)
+      if (tdr4101Count > 0) issueTags.push(`tdr_4101_count=${tdr4101Count}`)
+      if (minidumpCount > 0) issueTags.push(`minidump_count=${minidumpCount}`)
+      if (wddmUmdMissingWarn) issueTags.push('wddm_umds_loaded=none')
       if (khronosOk === false) issueTags.push('khronos_reg_ok=false')
       if (hvciEnabled) issueTags.push('hvci_enabled=true')
 
@@ -297,17 +337,20 @@ export async function collectL5Guest (
         status,
         severity: status === 'fail' ? 'critical' : status === 'warn' ? 'warning' : 'info',
         summary: status === 'pass'
-          ? `Tier 3 offline report (${offline.os}) merged with no anomalies (${offline.checksCount} fields verified).`
+          ? `Tier 3 offline report (${offline.os}${unifiedWddmActive ? `, WDDM ${wddmVersion || '2.x'} helios_kmd.sys` : ''}) merged with no anomalies (${offline.checksCount} fields verified).`
           : `Tier 3 offline report (${offline.os}) detected guest anomalies: ${issueTags.join(', ') || 'check evidence'}.`,
         evidence: {
           offline_diag_present: true,
           offline_os: offline.os,
           offline_os_version: offline.osVersion,
           offline_checks_count: offline.checksCount,
+          unified_wddm_active: unifiedWddmActive,
           ...c
         },
         recommendation: status !== 'pass'
-          ? 'Fix the guest drivers/services flagged by the offline script (VirtioSocketWSP, Infiniservice dependency, helios_shm.sys, Khronos Vulkan registry).'
+          ? unifiedWddmActive || wddmFallbackFail || wddmTdrFail
+            ? 'Inspect helios_kmd.sys WDDM 2.x driver state, UMD registrations (helios_umd11/12/ogl), Event ID 4101 TDR logs, and C:\\Windows\\Minidump inside the guest.'
+            : 'Fix the guest drivers/services flagged by the offline script (VirtioSocketWSP, Infiniservice dependency, helios_shm.sys, Khronos Vulkan registry).'
           : undefined,
         durationMs: Date.now() - t0
       })

@@ -43,7 +43,7 @@ function uniqueLayers (checks: Array<DiagnosticCheckResult | undefined>, fallbac
 }
 
 /**
- * Deterministic cross-layer Root-Cause Correlation Engine (`RC-01..RC-11`).
+ * Deterministic cross-layer Root-Cause Correlation Engine (`RC-01..RC-12`).
  *
  * Synthesizes actionable root causes from L1..L6 check results and suppresses
  * predictable downstream cascade noise while ensuring NO standalone failure
@@ -62,9 +62,11 @@ export class DiagnosticCorrelator {
     const l3Shm = getById(checks, 'L3-SHM-01')
     const l3Sync = getById(checks, 'L3-SYNC-01')
     const l3Vram = getById(checks, 'L3-VRAM-01')
+    const l3Wddm = getById(checks, 'L3-WDDM-01')
     const l4Health = getById(checks, 'L4-HOST-01')
     const l4Enc = getById(checks, 'L4-ENC-01')
     const l4EncProbe = getById(checks, 'L4-ENC-02')
+    const l4Hprs = getById(checks, 'L4-HPRS-01')
     const l4Ver = getById(checks, 'L4-VER-01')
     const l4Probe = getById(checks, 'L4-PROBE-01')
     const l4Usb = getById(checks, 'L4-USB-01')
@@ -455,6 +457,71 @@ export class DiagnosticCorrelator {
         recommendedAction:
           l4Bnk.recommendation ||
           'Open the GPU Pipeline Bottleneck Profiler in the Diagnostics tab to inspect per-stage latency against the 16.67 ms (60 FPS) budget and resolve the highlighted component.',
+        suppressedCascadeIds: []
+      })
+    }
+
+    // ------------------------------------------------------------------------
+    // RC-12: WDDM 2.x KMD/UMD Fallback (BasicDisplay/WARP), Event 4101 TDR, or
+    //        HPRS Persistent Desktop (0xFFFF_0001) Demoted to HFB0
+    // ------------------------------------------------------------------------
+    const wddmKmdDrv = String(l5Offline?.evidence.helios_kmd_driver ?? '').toLowerCase()
+    const wddmDxdiag = String(l5Offline?.evidence.dxdiag_d3d_accel ?? '').toLowerCase()
+    const wddmTdrCount = typeof l5Offline?.evidence.tdr_4101_count === 'number' ? l5Offline.evidence.tdr_4101_count : 0
+    const wddmMinidumpCount = typeof l5Offline?.evidence.minidump_count === 'number' ? l5Offline.evidence.minidump_count : 0
+    const wddmUmdsAllUnloaded =
+      l5Offline?.evidence.unified_wddm_active === true &&
+      l5Offline.evidence.umd11_loaded === false &&
+      l5Offline.evidence.umd12_loaded === false &&
+      l5Offline.evidence.ogl_loaded === false
+    const wddmBasicDisplayFallback =
+      wddmKmdDrv === 'basicdisplay.sys' ||
+      wddmKmdDrv === 'basicdisplay' ||
+      wddmDxdiag === 'disabled' ||
+      wddmDxdiag === 'warp'
+    const wddmTdrOrCrash = wddmTdrCount > 0 || wddmMinidumpCount > 0
+    const wddmActiveAny = l3Wddm?.evidence.wddm_active === true || l5Offline?.evidence.unified_wddm_active === true
+    const wddmHprsDemoted =
+      wddmActiveAny &&
+      ((typeof l4Hprs?.evidence.demote_desktop_events === 'number' && l4Hprs.evidence.demote_desktop_events > 0) ||
+        (l3Wddm?.evidence.kmd_active_primary_surface_id === 0 &&
+          typeof l3Wddm?.evidence.kmd_active_present_id === 'number' &&
+          l3Wddm.evidence.kmd_active_present_id > 0))
+    const l3WddmBad = Boolean(l3Wddm && (l3Wddm.status === 'fail' || l3Wddm.status === 'warn'))
+
+    if (l3WddmBad || wddmBasicDisplayFallback || wddmTdrOrCrash || wddmUmdsAllUnloaded || wddmHprsDemoted) {
+      const related = [l3Wddm, l5Offline, wddmHprsDemoted ? l4Hprs : undefined].filter(
+        (c): c is DiagnosticCheckResult => Boolean(c && (c.status === 'fail' || c.status === 'warn'))
+      )
+      if (l3Wddm && (l3Wddm.status === 'fail' || l3Wddm.status === 'warn')) coveredIds.add(l3Wddm.id)
+      if (l5Offline && (wddmBasicDisplayFallback || wddmTdrOrCrash || wddmUmdsAllUnloaded)) coveredIds.add(l5Offline.id)
+      if (l4Hprs && wddmHprsDemoted && (l4Hprs.status === 'fail' || l4Hprs.status === 'warn')) coveredIds.add(l4Hprs.id)
+
+      const reasons: string[] = []
+      if (wddmBasicDisplayFallback) reasons.push(`BasicDisplay/WARP fallback (kmd=${wddmKmdDrv || 'n/a'}, dxdiag=${wddmDxdiag || 'n/a'})`)
+      if (wddmTdrCount > 0) reasons.push(`Event 4101 TDR count=${wddmTdrCount}`)
+      if (wddmMinidumpCount > 0) reasons.push(`kernel minidumps=${wddmMinidumpCount}`)
+      if (wddmUmdsAllUnloaded) reasons.push('no WDDM UMD loaded (D3D11/D3D12/OpenGL)')
+      if (wddmHprsDemoted) reasons.push('HPRS persistent desktop (0xFFFF_0001) demoted to HFB0')
+      if (l3WddmBad && reasons.length === 0) reasons.push('HostStatusBlock CL3 KMD scanout/VSync anomaly')
+
+      const isCritical =
+        wddmBasicDisplayFallback ||
+        wddmTdrOrCrash ||
+        l3Wddm?.status === 'fail' ||
+        wddmHprsDemoted
+
+      rootCauses.push({
+        id: 'RC-12',
+        severity: isCritical ? 'critical' : 'warning',
+        title: `WDDM 2.x KMD/UMD Degradation (${reasons.join('; ')})`,
+        summary:
+          'Helios WDDM 2.x graphics pipeline reported a driver fallback to BasicDisplay/WARP, a Windows Display TDR (Event ID 4101) or kernel minidump, unloaded user-mode drivers, or HPRS persistent desktop scanout demotion to HFB0.',
+        affectedLayers: uniqueLayers(related, ['L3', 'L4', 'L5']),
+        checkIds: related.length > 0 ? related.map(c => c.id) : ['L3-WDDM-01'],
+        evidence: pickEvidence([l3Wddm, l5Offline, l4Hprs]),
+        recommendedAction:
+          'Inspect PCI 4859:0201 `helios_kmd.sys` PnP status, `UmdAllowList` registry entries (`helios_umd11`/`12`/`ogl`), Windows Event Log Display Event ID 4101, `C:\\Windows\\Minidump`, and `/run/hyperion/<vm>.helios-irq.sock` + HPRS `0xFFFF_0001` persistent scanout.',
         suppressedCascadeIds: []
       })
     }
