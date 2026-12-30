@@ -10,6 +10,7 @@ import { deriveVmSecret } from './socket-watcher/AgentMessageSigner'
 
 import { UnattendedManagerBase } from './unattendedManagerBase'
 import { type OsProfile } from './install/osProfiles'
+import { assertValidAutoinstallUsername } from './install/usernameValidation'
 import { parseInstallSources, selectInstallSource, type NormalizedInstallSource } from './install/installSources'
 import { buildInstallLogUrl } from './installLogs/InstallLogService'
 
@@ -71,7 +72,7 @@ export class CloudInitInstaller extends UnattendedManagerBase {
     }
     const family = opts.osProfile?.family ?? 'ubuntu'
     this.isoPath = path.join(path.join(process.env.INFINIBAY_BASE_DIR ?? '/opt/infinibay', 'iso'), `${family}.iso`)
-    this.username = username
+    this.username = assertValidAutoinstallUsername(username, opts.osProfile?.id ?? family)
     this.password = password
     this.applications = applications
     this.vmId = vmId || ''

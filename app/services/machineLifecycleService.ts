@@ -12,6 +12,7 @@ import { CreateMachineServiceV2 } from './CreateMachineServiceV2'
 import { DEFAULT_VM_VRAM_MIN_MB, DEFAULT_VM_VRAM_MAX_MB } from './gpu/GpuPoolManager'
 import { NodePlacementService } from './node/NodePlacementService'
 import { allocateMachineDnsHostname } from './network/dnsHostname'
+import { validateAutoinstallUsername } from './install/usernameValidation'
 import { CreateMachineInputType, UpdateMachineHardwareInput, UpdateMachineNameInput, UpdateMachineUserInput, SuccessType, FirstBootScriptInputType } from '../graphql/resolvers/machine/type'
 import {
   DELETING_STATUS,
@@ -201,6 +202,21 @@ export class MachineLifecycleService {
     // blueprint carries no golden image — without this the VM falls through to
     // a full unattended ISO install and the golden image gives no speedup.
     const effectiveGoldenImageId = input.goldenImageId ?? template?.goldenImageId ?? null
+
+    // Validate the unattended-install username synchronously before inserting a
+    // Machine row, so OS-reserved accounts (e.g. Administrator/Guest/CON on
+    // Windows, root/admin/www-data on Ubuntu, root/gdm/x11 on Fedora) and
+    // invalid formats fail immediately with an actionable UserInputError rather
+    // than failing minutes into background provisioning.
+    if (!effectiveGoldenImageId) {
+      const effectiveOs = template?.osType ?? input.os
+      const usernameCheck = validateAutoinstallUsername(input.username, effectiveOs)
+      if (!usernameCheck.valid) {
+        throw new UserInputError(
+          usernameCheck.reason ?? `Invalid username "${input.username}" for ${usernameCheck.osLabel}`
+        )
+      }
+    }
 
     // Detect locale settings from host or input
     const localeSettings = this.detectLocaleFromHost(input)

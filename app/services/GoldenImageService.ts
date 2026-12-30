@@ -249,7 +249,7 @@ export class GoldenImageService {
       const createService = new CreateMachineServiceV2(this.prisma)
       await createService.create(
         tempMachine,
-        'administrator', // default username for build VM
+        'infinibay',     // safe non-reserved username for build VM across Windows/Ubuntu/Fedora
         uuidv4(),        // random password — the image gets sealed anyway
         undefined,       // no product key
         null,            // no GPU passthrough for build VM

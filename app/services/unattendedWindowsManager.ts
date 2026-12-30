@@ -11,6 +11,7 @@ import * as path from 'path'
 
 import { UnattendedManagerBase } from './unattendedManagerBase'
 import { escapeForCmd, escapeForPowerShellArg } from './shellEscape'
+import { assertValidAutoinstallUsername } from './install/usernameValidation'
 import { deriveVmSecret } from './socket-watcher/AgentMessageSigner'
 import { ianaToWindowsTimeZone } from '@utils/ianaToWindowsTimeZone'
 import { buildInstallLogUrl } from './installLogs/InstallLogService'
@@ -296,7 +297,7 @@ export class UnattendedWindowsManager extends UnattendedManagerBase {
     super()
     this.configFileName = 'autounattend.xml'
     this.version = version
-    this.username = username
+    this.username = assertValidAutoinstallUsername(username, version === 11 ? 'windows11' : 'windows10')
     this.password = password
     this.productKey = productKey
     this.applications = applications

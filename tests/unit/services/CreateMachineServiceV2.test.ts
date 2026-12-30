@@ -270,7 +270,7 @@ describe('CreateMachineServiceV2', () => {
       mockInfinization.createVM.mockResolvedValue(makeCreateResult())
 
       const result = await service.create(
-        machine, 'admin', 'password123', undefined, null,
+        machine, 'testuser', 'password123', undefined, null,
         'en_US.UTF-8', 'us', 'America/New_York',
       )
 
@@ -314,7 +314,7 @@ describe('CreateMachineServiceV2', () => {
       mockInfinization.createVM.mockResolvedValue(makeCreateResult())
 
       const result = await service.create(
-        machine, 'admin', 'password123', undefined, null,
+        machine, 'testuser', 'password123', undefined, null,
         'en_US.UTF-8', 'us', 'America/New_York',
       )
 
@@ -452,7 +452,7 @@ describe('CreateMachineServiceV2', () => {
       mockInfinization.createVM.mockResolvedValue(makeCreateResult())
 
       await service.create(
-        machine, 'admin', 'password123', undefined, null,
+        machine, 'testuser', 'password123', undefined, null,
         'en_US.UTF-8', 'us', 'America/New_York',
       )
 

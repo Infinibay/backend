@@ -131,7 +131,7 @@ describe('MachineLifecycleService', () => {
         customStorage: 100,
         os: OsEnum.UBUNTU,
         applications: [],
-        username: 'admin',
+        username: 'testuser',
         password: 'password123',
         departmentId: 'dept-123',
         pciBus: null,
@@ -189,7 +189,7 @@ describe('MachineLifecycleService', () => {
         customStorage: 100,
         os: OsEnum.UBUNTU,
         applications: [],
-        username: 'admin',
+        username: 'testuser',
         password: 'password123',
         departmentId: 'dept-123',
         pciBus: null,
@@ -341,7 +341,7 @@ describe('MachineLifecycleService', () => {
         templateId: 'non-existent',
         os: OsEnum.UBUNTU,
         applications: [],
-        username: 'admin',
+        username: 'testuser',
         password: 'password123',
         departmentId: 'dept-123',
         pciBus: null,
@@ -360,7 +360,7 @@ describe('MachineLifecycleService', () => {
         templateId: 'custom',
         os: OsEnum.UBUNTU,
         applications: [],
-        username: 'admin',
+        username: 'testuser',
         password: 'password123',
         departmentId: 'dept-123',
         pciBus: null,
@@ -380,7 +380,7 @@ describe('MachineLifecycleService', () => {
         os: OsEnum.UBUNTU,
         departmentId: 'non-existent',
         applications: [],
-        username: 'admin',
+        username: 'testuser',
         password: 'password123',
         pciBus: null,
         firstBootScripts: []
@@ -417,7 +417,7 @@ describe('MachineLifecycleService', () => {
           { applicationId: 'app-1', parameters: { key: 'value1' }, machineId: '' },
           { applicationId: 'app-2', parameters: { key: 'value2' }, machineId: '' }
         ],
-        username: 'admin',
+        username: 'testuser',
         password: 'password123',
         departmentId: 'dept-123',
         pciBus: null,
@@ -484,6 +484,35 @@ describe('MachineLifecycleService', () => {
           parameters: { key: 'value2' }
         }
       })
+    })
+
+    it.each([
+      { os: OsEnum.UBUNTU, username: 'root' },
+      { os: OsEnum.UBUNTU, username: 'admin' },
+      { os: OsEnum.UBUNTU, username: 'x11' },
+      { os: OsEnum.WINDOWS11, username: 'Administrator' },
+      { os: OsEnum.WINDOWS10, username: 'Guest' },
+      { os: OsEnum.WINDOWS11, username: 'CON' },
+      { os: OsEnum.FEDORA, username: 'gdm' },
+      { os: OsEnum.FEDORA, username: 'X11' }
+    ])('should reject OS-reserved username "$username" for $os before touching the database', async ({ os, username }) => {
+      const input: CreateMachineInputType = {
+        name: 'Reserved User VM',
+        customCores: 4,
+        customRam: 8,
+        customStorage: 60,
+        os,
+        applications: [],
+        username,
+        password: 'password123',
+        departmentId: 'dept-123',
+        pciBus: null,
+        firstBootScripts: []
+      }
+
+      await expect(service.createMachine(input)).rejects.toThrow(UserInputError)
+      await expect(service.createMachine(input)).rejects.toThrow(/reserved by/i)
+      expect(mockPrisma.$transaction).not.toHaveBeenCalled()
     })
   })
 

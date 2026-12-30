@@ -44,7 +44,7 @@ import logger from '@main/logger'
 import { getCoreSocketDir, isCoreSandboxDisabled } from '@main/config/env'
 import { getInfinizationConfig } from '@services/InfinizationService'
 import { NodeDispatcher } from '@services/node/NodeDispatcher'
-import { validateUsernameStrict } from '@services/shellEscape'
+import { assertValidAutoinstallUsername } from '@services/install/usernameValidation'
 import { DepartmentNetworkService } from '@services/network/DepartmentNetworkService'
 import { UnattendedManagerBase } from '@services/unattendedManagerBase'
 import { KickstartInstaller } from '@services/kickstartInstaller'
@@ -853,12 +853,12 @@ export class CreateMachineServiceV2 {
     timezone: string,
     effectiveOs: string
   ): Promise<UnattendedManagerBase | null> {
-    // Validate the username once, here, before constructing any manager. It
-    // becomes a guest OS account AND is interpolated into install command lines,
-    // so a bad value must fail the create cleanly rather than produce a broken or
-    // injected autounattend. machine.id is a system-generated UUID (low risk) and
-    // is additionally escaped at its injection site.
-    const safeUsername = validateUsernameStrict(username)
+    // Validate the username once, here, against BOTH syntax safety and OS-specific
+    // reserved accounts (Windows SAM/OOBE/DOS devices, Ubuntu Subiquity/base-passwd,
+    // Fedora Anaconda/setup) before constructing any manager. A reserved or bad
+    // value must fail the create cleanly rather than produce a broken or injected
+    // unattended install.
+    const safeUsername = assertValidAutoinstallUsername(username, effectiveOs)
 
     // Select by install MECHANISM via the OS catalog, not a hardcoded distro name.
     // This resolves versioned strings ('ubuntu-22.04') and RHEL rebuilds, and keeps

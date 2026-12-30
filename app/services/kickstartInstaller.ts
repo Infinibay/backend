@@ -5,6 +5,7 @@ import { Eta } from 'eta'
 
 import { UnattendedManagerBase } from './unattendedManagerBase'
 import { type OsProfile } from './install/osProfiles'
+import { assertValidAutoinstallUsername } from './install/usernameValidation'
 import { deriveVmSecret } from './socket-watcher/AgentMessageSigner'
 import { buildInstallLogUrl } from './installLogs/InstallLogService'
 
@@ -62,7 +63,7 @@ export class KickstartInstaller extends UnattendedManagerBase {
     // RHEL-family ISO (fedora / rhel / rocky / alma / centos): name by family.
     const family = opts.osProfile?.family === 'rhel' ? 'rhel' : 'fedora'
     this.isoPath = path.join(path.join(process.env.INFINIBAY_BASE_DIR ?? '/opt/infinibay', 'iso'), `${family}.iso`)
-    this.username = username
+    this.username = assertValidAutoinstallUsername(username, opts.osProfile?.id ?? family)
     // Reject passwords that could break out of the double-quoted `--password="..."`
     // argument or inject extra directives into the line-oriented Kickstart file.
     this.password = this.validatePasswordStrict(password)
