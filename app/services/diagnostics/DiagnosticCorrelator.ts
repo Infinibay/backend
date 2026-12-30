@@ -86,10 +86,12 @@ export class DiagnosticCorrelator {
         (typeof l5Offline.evidence.wsp_service_state === 'string' &&
           l5Offline.evidence.wsp_service_state !== '' &&
           !/run|active|start/i.test(l5Offline.evidence.wsp_service_state)))
+    const hyperbusActuallyOnline = l5Hyperbus?.status === 'pass'
     const vsockStuck =
-      (l2Vsock?.status === 'fail' &&
+      !hyperbusActuallyOnline &&
+      ((l2Vsock?.status === 'fail' &&
         (l2Vsock.evidence.vsock_driver_ok === false || (vsockStatusHex !== '' && vsockStatusHex !== '0X0F'))) ||
-      offlineVsockBroken
+        offlineVsockBroken)
 
     if (vsockStuck && (l2Vsock || l5Offline)) {
       const cascades: string[] = []
