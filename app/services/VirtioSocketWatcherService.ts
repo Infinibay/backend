@@ -156,6 +156,8 @@ export class VirtioSocketWatcherService extends EventEmitter {
   private connections: Map<string, VmConnection> = new Map()
   private socketDir: string
   private hyperbusBridgeProc: ChildProcess | null = null
+  private hyperbusBridgeStopping = false
+  private hyperbusBridgeRestartTimer: NodeJS.Timeout | null = null
   private debug: Logger
 
   // Sub-modules
@@ -320,6 +322,11 @@ export class VirtioSocketWatcherService extends EventEmitter {
    * Unix sockets in `this.socketDir`) when the binary is staged and enabled.
    */
   private startHyperBusBridge(): void {
+    this.hyperbusBridgeStopping = false
+    if (this.hyperbusBridgeRestartTimer) {
+      clearTimeout(this.hyperbusBridgeRestartTimer)
+      this.hyperbusBridgeRestartTimer = null
+    }
     if (this.hyperbusBridgeProc || process.env.INFINIBAY_HYPERBUS_BRIDGE_ENABLED === 'false') {
       return
     }
@@ -359,6 +366,18 @@ export class VirtioSocketWatcherService extends EventEmitter {
         if (this.hyperbusBridgeProc === child) {
           this.hyperbusBridgeProc = null
         }
+        if (!this.hyperbusBridgeStopping && !this.hyperbusBridgeRestartTimer) {
+          this.hyperbusBridgeRestartTimer = setTimeout(() => {
+            this.hyperbusBridgeRestartTimer = null
+            if (!this.hyperbusBridgeStopping) {
+              this.debug.info('🔁 Restarting hyperbus-bridge after unexpected exit')
+              this.startHyperBusBridge()
+            }
+          }, 3000)
+          if (typeof this.hyperbusBridgeRestartTimer.unref === 'function') {
+            this.hyperbusBridgeRestartTimer.unref()
+          }
+        }
       })
       child.on('error', (err) => {
         this.debug.warn(`Failed to spawn hyperbus-bridge (${binPath}): ${err.message}`)
@@ -374,6 +393,11 @@ export class VirtioSocketWatcherService extends EventEmitter {
   }
 
   private stopHyperBusBridge(): void {
+    this.hyperbusBridgeStopping = true
+    if (this.hyperbusBridgeRestartTimer) {
+      clearTimeout(this.hyperbusBridgeRestartTimer)
+      this.hyperbusBridgeRestartTimer = null
+    }
     if (!this.hyperbusBridgeProc) return
     try {
       this.hyperbusBridgeProc.kill('SIGTERM')

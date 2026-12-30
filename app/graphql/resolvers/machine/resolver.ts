@@ -1093,8 +1093,22 @@ export class MachineMutations {
       }
 
       // 2. Fallback: execute via QEMU Guest Agent when Infinibay Agent is not connected.
+      // QGA `guest-exec` takes an executable path + argv (not a raw shell pipeline),
+      // so wrap the user's command in the selected shell binary.
       const vmOpsService = new VMOperationsService(prisma)
-      const result = await vmOpsService.executeGuestCommand(id, command)
+      const [qgaPath, qgaArgs]: [string, string[]] = (() => {
+        if (normalizedShell === 'powershell') {
+          return ['powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', command]]
+        }
+        if (normalizedShell === 'cmd') {
+          return ['cmd.exe', ['/c', command]]
+        }
+        if (normalizedShell === 'sh') {
+          return ['/bin/sh', ['-c', command]]
+        }
+        return ['/bin/bash', ['-c', command]]
+      })()
+      const result = await vmOpsService.executeGuestCommand(id, qgaPath, qgaArgs)
 
       // The guest command actually ran iff we got an exitCode back. In that case
       // stdout/stderr are the user's OWN command output and are safe to return.
