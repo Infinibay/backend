@@ -1618,4 +1618,117 @@ echo '{"status":"ok","exit_code":0,"protocol_version_client":1,"protocol_version
       fs.rmSync(tmpDir, { recursive: true, force: true })
     }
   })
+
+  test('L4-AUD-01 verifies --audio-probe --audio-window-ms 800, passes on 440 Hz & idle desktop, fails + correlates RC-10 on SPMC discontinuities, and skips when stopped', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'infinibay-l4-aud-'))
+    const origDiagBin = process.env.INFINIGPU_DIAG_BIN
+    const origHostUrl = process.env.INFINIGPU_HOST_HTTP_URL
+    const origFetch = global.fetch
+
+    try {
+      global.fetch = jest.fn().mockResolvedValue({
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({ status: 'ok', gpus: 1, nvenc_available: true, proto_ver: 1, version: '0.1.0-dm' })
+      }) as unknown as typeof fetch
+      process.env.INFINIGPU_HOST_HTTP_URL = 'http://127.0.0.1:19444'
+
+      // Case 1: Healthy live 440 Hz audio stream -> L4-AUD-01 PASS & verifies --audio-probe --audio-window-ms 800 args
+      const okAudScript = path.join(tmpDir, 'mock-aud-ok.sh')
+      fs.writeFileSync(
+        okAudScript,
+        `#!/bin/sh
+if ! echo "$*" | grep -q -- "--audio-probe"; then echo '{"error":"missing_audio_probe_flag"}'; exit 2; fi
+if ! echo "$*" | grep -q -- "--audio-window-ms 800"; then echo '{"error":"missing_audio_window_ms_800"}'; exit 2; fi
+echo '{"status":"ok","exit_code":0,"protocol_version_client":1,"protocol_version_server":1,"auth_ok":true,"codec":"H264","width":1280,"height":720,"frames_received":8,"idr_frames":1,"has_sps_pps":true,"ping_rtt_ms":0.4,"avg_encode_us":500,"measured_fps":60,"input_probe_sent":true,"audio_probe_enabled":true,"audio_packets":80,"audio_bytes_total":153600,"audio_samples_total":76800,"audio_codec":"pcm_s16le","audio_sample_rate":48000,"audio_channels":2,"audio_decode_errors":0,"audio_alignment_errors":0,"audio_format_changes":0,"audio_ts_regressions":0,"audio_gap_events":0,"audio_max_gap_ms":11,"audio_discontinuity_events":0,"audio_boundary_max_step":921,"audio_intra_max_step":922,"audio_clipped_samples":0,"audio_rms_dbfs":-9.24,"audio_silence_only":false,"audio_est_freq_hz":440.0,"audio_playout_underruns":0,"audio_playout_overruns":0,"audio_health_status":"ok"}'
+`,
+        { mode: 0o755 }
+      )
+      process.env.INFINIGPU_DIAG_BIN = okAudScript
+
+      const okChecks = await collectL4InfiniGpu(SAMPLE_VM, {
+        includeHeadlessProbe: true,
+        includeActiveProbes: false
+      })
+      const audOk = okChecks.find(c => c.id === 'L4-AUD-01')
+      expect(audOk).toBeDefined()
+      expect(audOk?.status).toBe('pass')
+      expect(audOk?.severity).toBe('info')
+      expect(audOk?.evidence.audio_health_status).toBe('ok')
+      expect(audOk?.evidence.audio_packets).toBe(80)
+      expect(audOk?.evidence.audio_est_freq_hz).toBe(440)
+      expect(audOk?.evidence.audio_discontinuity_events).toBe(0)
+      expect(audOk?.evidence.audio_playout_underruns).toBe(0)
+      const okCorr = new DiagnosticCorrelator().correlate(okChecks)
+      expect(okCorr.rootCauses.find(r => r.id === 'RC-10')).toBeUndefined()
+
+      // Case 2: SPMC slice-drop discontinuity ('corrupt', 12 discontinuities) -> L4-AUD-01 FAIL + RC-10 critical (L4-PROBE-01 stays PASS!)
+      const corruptAudScript = path.join(tmpDir, 'mock-aud-corrupt.sh')
+      fs.writeFileSync(
+        corruptAudScript,
+        `#!/bin/sh
+echo '{"status":"ok","exit_code":0,"protocol_version_client":1,"protocol_version_server":1,"auth_ok":true,"codec":"H264","width":1280,"height":720,"frames_received":8,"idr_frames":1,"has_sps_pps":true,"ping_rtt_ms":0.4,"avg_encode_us":500,"measured_fps":60,"input_probe_sent":true,"audio_probe_enabled":true,"audio_packets":40,"audio_bytes_total":30720,"audio_samples_total":15360,"audio_codec":"pcm_s16le","audio_sample_rate":48000,"audio_channels":2,"audio_decode_errors":0,"audio_alignment_errors":0,"audio_format_changes":0,"audio_ts_regressions":0,"audio_gap_events":0,"audio_max_gap_ms":9,"audio_discontinuity_events":12,"audio_boundary_max_step":21900,"audio_intra_max_step":922,"audio_clipped_samples":0,"audio_rms_dbfs":-9.24,"audio_silence_only":false,"audio_est_freq_hz":440.0,"audio_playout_underruns":0,"audio_playout_overruns":0,"audio_health_status":"corrupt"}'
+`,
+        { mode: 0o755 }
+      )
+      process.env.INFINIGPU_DIAG_BIN = corruptAudScript
+
+      const corruptChecks = await collectL4InfiniGpu(SAMPLE_VM, {
+        includeHeadlessProbe: true,
+        includeActiveProbes: false
+      })
+      const probePass = corruptChecks.find(c => c.id === 'L4-PROBE-01')
+      expect(probePass?.status).toBe('pass')
+
+      const audFail = corruptChecks.find(c => c.id === 'L4-AUD-01')
+      expect(audFail).toBeDefined()
+      expect(audFail?.status).toBe('fail')
+      expect(audFail?.severity).toBe('critical')
+      expect(audFail?.evidence.audio_health_status).toBe('corrupt')
+      expect(audFail?.evidence.audio_discontinuity_events).toBe(12)
+
+      const corruptCorr = new DiagnosticCorrelator().correlate(corruptChecks)
+      const rc10 = corruptCorr.rootCauses.find(r => r.id === 'RC-10')
+      expect(rc10).toBeDefined()
+      expect(rc10?.severity).toBe('critical')
+      expect(rc10?.checkIds).toEqual(['L4-AUD-01'])
+      expect(rc10?.recommendedAction).toContain('HAU0')
+      expect(rc10?.recommendedAction).toContain('AudioPlayoutController')
+
+      // Case 3: Idle desktop (0 audio packets, 'idle_silence') -> L4-AUD-01 PASS & no RC-10
+      const idleAudScript = path.join(tmpDir, 'mock-aud-idle.sh')
+      fs.writeFileSync(
+        idleAudScript,
+        `#!/bin/sh
+echo '{"status":"ok","exit_code":0,"protocol_version_client":1,"protocol_version_server":1,"auth_ok":true,"codec":"H264","width":1280,"height":720,"frames_received":8,"idr_frames":1,"has_sps_pps":true,"ping_rtt_ms":0.4,"avg_encode_us":500,"measured_fps":60,"input_probe_sent":true,"audio_probe_enabled":true,"audio_packets":0,"audio_bytes_total":0,"audio_samples_total":0,"audio_codec":"none","audio_sample_rate":0,"audio_channels":0,"audio_decode_errors":0,"audio_alignment_errors":0,"audio_format_changes":0,"audio_ts_regressions":0,"audio_gap_events":0,"audio_max_gap_ms":0,"audio_discontinuity_events":0,"audio_boundary_max_step":0,"audio_intra_max_step":0,"audio_clipped_samples":0,"audio_rms_dbfs":-120.0,"audio_silence_only":true,"audio_est_freq_hz":0.0,"audio_playout_underruns":0,"audio_playout_overruns":0,"audio_health_status":"idle_silence"}'
+`,
+        { mode: 0o755 }
+      )
+      process.env.INFINIGPU_DIAG_BIN = idleAudScript
+
+      const idleChecks = await collectL4InfiniGpu(SAMPLE_VM, {
+        includeHeadlessProbe: true,
+        includeActiveProbes: false
+      })
+      const audIdle = idleChecks.find(c => c.id === 'L4-AUD-01')
+      expect(audIdle).toBeDefined()
+      expect(audIdle?.status).toBe('pass')
+      expect(audIdle?.evidence.audio_health_status).toBe('idle_silence')
+      expect(audIdle?.evidence.audio_packets).toBe(0)
+      expect(new DiagnosticCorrelator().correlate(idleChecks).rootCauses.find(r => r.id === 'RC-10')).toBeUndefined()
+
+      // Case 4: Stopped VM -> L4-AUD-01 SKIP
+      const stoppedChecks = await collectL4InfiniGpu({ ...SAMPLE_VM, status: 'stopped' }, { includeActiveProbes: false })
+      const audSkip = stoppedChecks.find(c => c.id === 'L4-AUD-01')
+      expect(audSkip).toBeDefined()
+      expect(audSkip?.status).toBe('skip')
+    } finally {
+      global.fetch = origFetch
+      if (origDiagBin === undefined) delete process.env.INFINIGPU_DIAG_BIN
+      else process.env.INFINIGPU_DIAG_BIN = origDiagBin
+      if (origHostUrl === undefined) delete process.env.INFINIGPU_HOST_HTTP_URL
+      else process.env.INFINIGPU_HOST_HTTP_URL = origHostUrl
+      fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
 })

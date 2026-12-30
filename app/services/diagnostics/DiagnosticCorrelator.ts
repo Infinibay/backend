@@ -43,7 +43,7 @@ function uniqueLayers (checks: Array<DiagnosticCheckResult | undefined>, fallbac
 }
 
 /**
- * Deterministic cross-layer Root-Cause Correlation Engine (`RC-01..RC-09`).
+ * Deterministic cross-layer Root-Cause Correlation Engine (`RC-01..RC-10`).
  *
  * Synthesizes actionable root causes from L1..L6 check results and suppresses
  * predictable downstream cascade noise while ensuring NO standalone failure
@@ -57,6 +57,7 @@ export class DiagnosticCorrelator {
 
     const l1Net = getById(checks, 'L1-NET-01')
     const l2Vsock = getById(checks, 'L2-VSOCK-01')
+    const l2Hda = getById(checks, 'L2-HDA-01')
     const l3Health = getById(checks, 'L3-HOST-01')
     const l3Shm = getById(checks, 'L3-SHM-01')
     const l3Sync = getById(checks, 'L3-SYNC-01')
@@ -67,6 +68,7 @@ export class DiagnosticCorrelator {
     const l4Ver = getById(checks, 'L4-VER-01')
     const l4Probe = getById(checks, 'L4-PROBE-01')
     const l4Usb = getById(checks, 'L4-USB-01')
+    const l4Aud = getById(checks, 'L4-AUD-01')
     const l4Cli = getById(checks, 'L4-CLI-01')
     const l5Hyperbus = getById(checks, 'L5-HB-01')
     const l5Agent = getById(checks, 'L5-AGT-01')
@@ -381,6 +383,39 @@ export class DiagnosticCorrelator {
         evidence: pickEvidence([l4Usb]),
         recommendedAction:
           'Confirm the desktop was launched with xHCI and usb-redir chardev sockets (`/run/infinigpu-dbus/<vm>-usb{0..3}.sock`), verify `/run/infinigpu-dbus` is shared between VMM and `infinigpu-host`, and inspect guest xHCI driver status.',
+        suppressedCascadeIds: []
+      })
+    }
+
+    // ------------------------------------------------------------------------
+    // RC-10: Audio Stream Distortion, Continuity Drop, or Playout Degradation
+    // ------------------------------------------------------------------------
+    const l4AudBad = Boolean(l4Aud && (l4Aud.status === 'fail' || l4Aud.status === 'warn'))
+    const l2HdaBad = Boolean(l2Hda && (l2Hda.status === 'fail' || l2Hda.status === 'warn'))
+    const cliAudioUnderruns = typeof l4Cli?.evidence.audio_underruns === 'number' ? l4Cli.evidence.audio_underruns : 0
+    const l4CliAudioBad = Boolean(l4Cli && (l4Cli.status === 'fail' || l4Cli.status === 'warn') && cliAudioUnderruns > 5)
+    const audioCorruptedOrDegraded =
+      !infiniHostFail &&
+      !netnsOrphan &&
+      (l4AudBad || (l2HdaBad && Boolean(l4Aud)) || (l4CliAudioBad && (l4AudBad || l2HdaBad)))
+
+    if (audioCorruptedOrDegraded) {
+      const related = [l4Aud, l2Hda, l4CliAudioBad ? l4Cli : undefined].filter(
+        (c): c is DiagnosticCheckResult => Boolean(c && (c.status === 'fail' || c.status === 'warn'))
+      )
+      for (const c of related) coveredIds.add(c.id)
+
+      rootCauses.push({
+        id: 'RC-10',
+        severity: related.some(c => c.status === 'fail') ? 'critical' : 'warning',
+        title: 'Audio Stream Distortion, Continuity Drop, or Playout Degradation',
+        summary:
+          'Streaming audio analysis detected packet-boundary waveform discontinuities, PCM frame misalignment, timestamp regressions, HAU0 ring overrun, or playout buffer underruns that cause audible clicks, distortion, or dropouts.',
+        affectedLayers: uniqueLayers(related, ['L4']),
+        checkIds: related.map(c => c.id),
+        evidence: pickEvidence([l4Aud, l2Hda, l4CliAudioBad ? l4Cli : undefined]),
+        recommendedAction:
+          'Verify infinigpu-host SPMC HAU0 per-session read cursors (preventing multi-viewer slice stealing), PCM S16LE channel alignment, HAU0 ring headroom, and client AudioPlayoutController underrun pacing.',
         suppressedCascadeIds: []
       })
     }

@@ -489,7 +489,9 @@ export async function collectL4InfiniGpu (
             '--timeout-ms', '5000',
             '--probe-input',
             '--usb-probe',
-            '--usb-slot', '3'
+            '--usb-slot', '3',
+            '--audio-probe',
+            '--audio-window-ms', '800'
           ],
           { timeout: 8000, maxBuffer: 256 * 1024 }
         )
@@ -710,6 +712,142 @@ export async function collectL4InfiniGpu (
           durationMs: Date.now() - t0
         })
       }
+    }
+  }
+
+  // 4c. L4-AUD-01: InfiniGPU Audio Stream Integrity, Continuity & Playout Probe
+  {
+    const t0 = Date.now()
+    const audioEnabled = vm.configuration?.enableAudio !== false
+    if (!isRunning || !audioEnabled) {
+      checks.push({
+        id: 'L4-AUD-01',
+        layer: 'L4',
+        title: 'InfiniGPU Audio Stream Integrity, Continuity & Playout Probe',
+        status: 'skip',
+        severity: 'info',
+        summary: !isRunning
+          ? 'Desktop is stopped; headless audio stream probe skipped.'
+          : 'Virtual audio is disabled in VM configuration; audio stream probe skipped.',
+        evidence: {
+          vm_running: isRunning,
+          audio_enabled: audioEnabled,
+          audio_probe_enabled: false,
+          audio_health_status: 'skipped'
+        },
+        durationMs: Date.now() - t0
+      })
+    } else if (!headlessProbeData) {
+      checks.push({
+        id: 'L4-AUD-01',
+        layer: 'L4',
+        title: 'InfiniGPU Audio Stream Integrity, Continuity & Playout Probe',
+        status: 'skip',
+        severity: 'info',
+        summary: 'Headless probe did not produce audio stream telemetry; audio integrity check skipped.',
+        evidence: {
+          vm_running: true,
+          audio_enabled: true,
+          audio_probe_enabled: false,
+          audio_health_status: 'skipped'
+        },
+        durationMs: Date.now() - t0
+      })
+    } else {
+      const audioProbeEnabled = Boolean(headlessProbeData.audio_probe_enabled ?? true)
+      const audioPackets = Number(headlessProbeData.audio_packets ?? 0) || 0
+      const audioBytesTotal = Number(headlessProbeData.audio_bytes_total ?? 0) || 0
+      const audioSamplesTotal = Number(headlessProbeData.audio_samples_total ?? 0) || 0
+      const audioCodec = String(headlessProbeData.audio_codec ?? 'none')
+      const audioSampleRate = Number(headlessProbeData.audio_sample_rate ?? 0) || 0
+      const audioChannels = Number(headlessProbeData.audio_channels ?? 0) || 0
+      const audioDecodeErrors = Number(headlessProbeData.audio_decode_errors ?? 0) || 0
+      const audioAlignmentErrors = Number(headlessProbeData.audio_alignment_errors ?? 0) || 0
+      const audioFormatChanges = Number(headlessProbeData.audio_format_changes ?? 0) || 0
+      const audioTsRegressions = Number(headlessProbeData.audio_ts_regressions ?? 0) || 0
+      const audioGapEvents = Number(headlessProbeData.audio_gap_events ?? 0) || 0
+      const audioMaxGapMs = Number(headlessProbeData.audio_max_gap_ms ?? 0) || 0
+      const audioDiscontinuityEvents = Number(headlessProbeData.audio_discontinuity_events ?? 0) || 0
+      const audioBoundaryMaxStep = Number(headlessProbeData.audio_boundary_max_step ?? 0) || 0
+      const audioIntraMaxStep = Number(headlessProbeData.audio_intra_max_step ?? 0) || 0
+      const audioClippedSamples = Number(headlessProbeData.audio_clipped_samples ?? 0) || 0
+      const rawRms = headlessProbeData.audio_rms_dbfs
+      const audioRmsDbfs = typeof rawRms === 'number' && Number.isFinite(rawRms) ? rawRms : -120
+      const audioSilenceOnly = Boolean(headlessProbeData.audio_silence_only ?? (audioPackets === 0))
+      const rawFreq = headlessProbeData.audio_est_freq_hz
+      const audioEstFreqHz = typeof rawFreq === 'number' && Number.isFinite(rawFreq) ? rawFreq : 0
+      const audioPlayoutUnderruns = Number(headlessProbeData.audio_playout_underruns ?? 0) || 0
+      const audioPlayoutOverruns = Number(headlessProbeData.audio_playout_overruns ?? 0) || 0
+      const rawHealth = typeof headlessProbeData.audio_health_status === 'string'
+        ? headlessProbeData.audio_health_status
+        : (audioPackets === 0 ? 'idle_silence' : 'ok')
+
+      const isCorrupt =
+        rawHealth === 'corrupt' ||
+        audioDecodeErrors > 0 ||
+        audioAlignmentErrors > 0 ||
+        audioTsRegressions > 0 ||
+        audioDiscontinuityEvents >= 3
+      const isDegraded =
+        !isCorrupt &&
+        (rawHealth === 'degraded' ||
+          audioGapEvents > 0 ||
+          audioDiscontinuityEvents > 0 ||
+          audioPlayoutUnderruns > 0 ||
+          audioPlayoutOverruns > 2)
+      const audioHealthStatus = isCorrupt
+        ? 'corrupt'
+        : isDegraded
+          ? 'degraded'
+          : (rawHealth === 'idle_silence' || audioPackets === 0 ? 'idle_silence' : 'ok')
+      const status = isCorrupt ? 'fail' : isDegraded ? 'warn' : 'pass'
+      const severity = isCorrupt ? 'critical' : isDegraded ? 'warning' : 'info'
+
+      const summary = isCorrupt
+        ? `Audio stream corruption detected (status=${audioHealthStatus}, decode_err=${audioDecodeErrors}, align_err=${audioAlignmentErrors}, ts_reg=${audioTsRegressions}, discontinuities=${audioDiscontinuityEvents}, boundary_step=${audioBoundaryMaxStep}, intra_step=${audioIntraMaxStep}).`
+        : isDegraded
+          ? `Audio stream degraded (status=${audioHealthStatus}, gaps=${audioGapEvents}, discontinuities=${audioDiscontinuityEvents}, underruns=${audioPlayoutUnderruns}, overruns=${audioPlayoutOverruns}).`
+          : audioHealthStatus === 'idle_silence'
+            ? 'Audio stream idle/quiet desktop (0 active audio packets, 0 decode or alignment errors).'
+            : `Audio stream verified (${audioPackets} packets, ${audioCodec} ${audioSampleRate}Hz/${audioChannels}ch, rms=${audioRmsDbfs.toFixed(1)} dBFS, est_freq=${audioEstFreqHz.toFixed(1)} Hz, 0 discontinuities, 0 underruns).`
+
+      checks.push({
+        id: 'L4-AUD-01',
+        layer: 'L4',
+        title: 'InfiniGPU Audio Stream Integrity, Continuity & Playout Probe',
+        status,
+        severity,
+        summary,
+        evidence: {
+          audio_probe_enabled: audioProbeEnabled,
+          audio_health_status: audioHealthStatus,
+          audio_packets: audioPackets,
+          audio_bytes_total: audioBytesTotal,
+          audio_samples_total: audioSamplesTotal,
+          audio_codec: audioCodec,
+          audio_sample_rate: audioSampleRate,
+          audio_channels: audioChannels,
+          audio_decode_errors: audioDecodeErrors,
+          audio_alignment_errors: audioAlignmentErrors,
+          audio_format_changes: audioFormatChanges,
+          audio_ts_regressions: audioTsRegressions,
+          audio_gap_events: audioGapEvents,
+          audio_max_gap_ms: audioMaxGapMs,
+          audio_discontinuity_events: audioDiscontinuityEvents,
+          audio_boundary_max_step: audioBoundaryMaxStep,
+          audio_intra_max_step: audioIntraMaxStep,
+          audio_clipped_samples: audioClippedSamples,
+          audio_rms_dbfs: audioRmsDbfs,
+          audio_silence_only: audioSilenceOnly,
+          audio_est_freq_hz: audioEstFreqHz,
+          audio_playout_underruns: audioPlayoutUnderruns,
+          audio_playout_overruns: audioPlayoutOverruns
+        },
+        recommendation: status !== 'pass'
+          ? 'Verify infinigpu-host SPMC HAU0 per-session read cursors, PCM S16LE channel alignment, and client AudioPlayoutController buffer pacing.'
+          : undefined,
+        durationMs: Date.now() - t0
+      })
     }
   }
 

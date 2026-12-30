@@ -19,6 +19,7 @@ export type RootCauseId =
   | 'RC-07'
   | 'RC-08'
   | 'RC-09'
+  | 'RC-10'
 
 export type EvidenceValue = string | number | boolean
 
