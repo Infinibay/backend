@@ -525,6 +525,8 @@ chmod +x "$INSTALLER"
 
 if "$INSTALLER" --user '${safeUser}' --global-zink >>"$LOG_FILE" 2>&1; then
     log_message "[OK] Helios Linux guest stack installed"
+    modprobe helios_shm 2>/dev/null || true
+    log_message "[CHECK] helios-guest-agent=$(systemctl is-active helios-guest-agent.service 2>/dev/null || echo inactive) shm_dev=$(test -e /dev/helios-shm0 && echo present || echo missing) zink=$(find /usr/lib64 /usr/lib -name 'zink_dri.so' 2>/dev/null | head -n 1 || echo missing)"
     report_install_log "gpu" "Helios Linux GPU guest stack installed successfully" "info"
 else
     log_message "[FAIL] install-helios-guest.sh failed"
@@ -544,6 +546,7 @@ cat > /etc/systemd/system/helios-guest-install.service << 'HELIOS_UNIT_EOF'
 Description=Install Infinibay Helios Linux GPU guest stack (first boot)
 After=network-online.target
 Wants=network-online.target
+Before=display-manager.service graphical.target
 ConditionPathExists=/usr/local/bin/infinibay-install-helios.sh
 
 [Service]

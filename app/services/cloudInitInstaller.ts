@@ -326,6 +326,9 @@ NETWORK_HELPER_EOF`,
       'curtin in-target -- apt-get update || true',
       'curtin in-target -- apt-get install -y curl wget spice-vdagent || true',
       'curtin in-target -- systemctl enable spice-vdagent || true',
+      // Pre-stage Vulkan loader + Mesa Zink runtime packages so first-boot Helios GPU acceleration
+      // comes up immediately without waiting on apt downloads (non-fatal on offline / minimal installs).
+      'curtin in-target -- apt-get install -y --no-install-recommends libvulkan1 libgl1-mesa-dri libglx-mesa0 libegl-mesa0 mesa-vulkan-drivers vulkan-tools mesa-utils || true',
 
       // Create directory for per-instance scripts
       'mkdir -p /target/var/lib/cloud/scripts/per-instance',
@@ -568,6 +571,8 @@ chmod +x "\$INSTALLER"
 
 if "\$INSTALLER" --user '${safeUser}' --global-zink >>"\$LOG_FILE" 2>&1; then
     log_message "[OK] Helios Linux guest stack installed"
+    modprobe helios_shm 2>/dev/null || true
+    log_message "[CHECK] helios-guest-agent=\$(systemctl is-active helios-guest-agent.service 2>/dev/null || echo inactive) shm_dev=\$(test -e /dev/helios-shm0 && echo present || echo missing) zink=\$(find /usr/lib /usr/lib64 -name 'zink_dri.so' 2>/dev/null | head -n 1 || echo missing)"
 else
     log_message "[FAIL] install-helios-guest.sh failed"
     exit 1
@@ -584,6 +589,7 @@ EOF`,
 Description=Install Infinibay Helios Linux GPU guest stack (first boot)
 After=network-online.target
 Wants=network-online.target
+Before=display-manager.service graphical.target
 ConditionPathExists=/var/lib/cloud/scripts/per-instance/install_helios_guest.sh
 
 [Service]
