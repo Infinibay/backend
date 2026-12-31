@@ -1,6 +1,7 @@
 import * as fs from 'fs'
 import * as os from 'os'
 import * as path from 'path'
+import * as zlib from 'zlib'
 import { execFileSync } from 'child_process'
 import express from 'express'
 import request from 'supertest'
@@ -29,6 +30,7 @@ import { collectL1Host } from '@services/diagnostics/collectors/L1HostCollector'
 import { collectL2Vmm, parseHau0Header } from '@services/diagnostics/collectors/L2VmmCollector'
 import { collectL4InfiniGpu } from '@services/diagnostics/collectors/L4InfiniGpuCollector'
 import { collectL5Guest } from '@services/diagnostics/collectors/L5GuestCollector'
+import { analyzePngFrameLumaZeroPii, collectL6ControlPlane } from '@services/diagnostics/collectors/L6ControlPlaneCollector'
 import {
   collectL3Helios,
   HELIOS_SHM_MAGIC_U32,
@@ -2832,6 +2834,279 @@ describe('RFC-0003 INT-04: WDDM 2.x Diagnostics (L3-WDDM-01, L5 unified KMD, RC-
         expect(run.summaryMarkdown).toContain('`helios-zink`')
       } finally {
         svc.dispose()
+      }
+    })
+  })
+
+  describe('WDDM / Helios Quarantine & Zero-PII Black-Frame Self-Diagnostics (L3-SHM-01, L3-WDDM-01, L6-IGPU-03, RC-14, RC-15)', () => {
+    function buildMinimalPng (width: number, height: number, colorType: 2 | 6, fill: (x: number, y: number) => [number, number, number, number], filterType: 0 | 1 = 0): Buffer {
+      const bpp = colorType === 6 ? 4 : 3
+      const stride = width * bpp
+      const raw = Buffer.alloc((stride + 1) * height)
+      for (let y = 0; y < height; y++) {
+        const rowOff = y * (stride + 1)
+        raw[rowOff] = filterType
+        const plain = Buffer.alloc(stride)
+        for (let x = 0; x < width; x++) {
+          const [r, g, b, a] = fill(x, y)
+          plain[x * bpp] = r
+          plain[x * bpp + 1] = g
+          plain[x * bpp + 2] = b
+          if (bpp === 4) plain[x * bpp + 3] = a
+        }
+        for (let i = 0; i < stride; i++) {
+          if (filterType === 1) {
+            const left = i >= bpp ? plain[i - bpp] : 0
+            raw[rowOff + 1 + i] = (plain[i] - left) & 0xff
+          } else {
+            raw[rowOff + 1 + i] = plain[i]
+          }
+        }
+      }
+      const idat = zlib.deflateSync(raw)
+      const makeChunk = (type: string, data: Buffer): Buffer => {
+        const len = Buffer.alloc(4)
+        len.writeUInt32BE(data.length, 0)
+        const ty = Buffer.from(type, 'ascii')
+        const crc = Buffer.alloc(4) // analyzer validates chunk structure + zlib Adler32
+        return Buffer.concat([len, ty, data, crc])
+      }
+      const ihdr = Buffer.alloc(13)
+      ihdr.writeUInt32BE(width, 0)
+      ihdr.writeUInt32BE(height, 4)
+      ihdr[8] = 8 // 8-bit depth
+      ihdr[9] = colorType
+      ihdr[10] = 0
+      ihdr[11] = 0
+      ihdr[12] = 0
+      const sig = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+      return Buffer.concat([sig, makeChunk('IHDR', ihdr), makeChunk('IDAT', idat), makeChunk('IEND', Buffer.alloc(0))])
+    }
+
+    test('analyzePngFrameLumaZeroPii flags solid-black PNGs and passes rendered desktop PNGs (both None & Sub filters)', () => {
+      const blackPng = buildMinimalPng(16, 16, 6, () => [0, 0, 0, 255], 0)
+      const blackStats = analyzePngFrameLumaZeroPii(blackPng)
+      expect(blackStats).not.toBeNull()
+      expect(blackStats?.width).toBe(16)
+      expect(blackStats?.height).toBe(16)
+      expect(blackStats?.meanLuma).toBe(0)
+      expect(blackStats?.nonBlackPct).toBe(0)
+      expect(blackStats?.allBlackFrame).toBe(true)
+
+      const brightPng = buildMinimalPng(16, 16, 2, (x, y) => [(x * 16) & 0xff, 120, (y * 16) & 0xff, 255], 1)
+      const brightStats = analyzePngFrameLumaZeroPii(brightPng)
+      expect(brightStats).not.toBeNull()
+      expect(brightStats?.allBlackFrame).toBe(false)
+      expect((brightStats?.meanLuma ?? 0) > 50).toBe(true)
+      expect(brightStats?.nonBlackPct).toBe(100)
+
+      expect(analyzePngFrameLumaZeroPii(Buffer.from('not a png'))).toBeNull()
+    })
+
+    test('parseHeliosShmHeader parses Q0..Q15 (including Q14) without truncating at Q7', () => {
+      const buf = Buffer.alloc(16384)
+      buf.writeUInt32LE(HELIOS_SHM_MAGIC_U32, SB_OFF_MAGIC)
+      buf.writeUInt32LE(1, 0x0004)
+      buf.writeBigUInt64LE(BigInt(64 * 1024 * 1024), 0x0008)
+      buf.writeUInt32LE(16, SB_OFF_QUEUE_COUNT) // queue_count = 16
+      buf.writeUInt32LE(512, 0x001c) // queue_ctrl_stride = 512
+      buf.writeBigUInt64LE(BigInt(HSB_DEFAULT_BASE), 0x0020)
+      buf.writeBigUInt64LE(BigInt(0x2000), 0x0030)
+      buf.writeUInt32LE(2, SB_OFF_HOST_STATE) // host_state = ACTIVE
+      buf.writeUInt32LE(2, SB_OFF_GUEST_STATE) // guest_state = ACTIVE
+      // Populate Q14 with pending cmd bytes (0x2000 + 14 * 512 = 0x3C00)
+      const q14Base = 0x2000 + 14 * 512
+      buf.writeBigUInt64LE(BigInt(4096), q14Base + QPC_OFF_CMD_HEAD) // cmd_head
+      buf.writeBigUInt64LE(BigInt(1024), q14Base + QPC_OFF_CMD_TAIL) // cmd_tail
+
+      const snap = parseHeliosShmHeader(buf)
+      expect(snap.magicOk).toBe(true)
+      expect(snap.queues.length).toBe(16)
+      expect(snap.queues[14].queueId).toBe(14)
+      expect(snap.queues[14].cmdPendingBytes).toBe(3072)
+    })
+
+    test('DiagnosticCorrelator emits RC-14 for quarantined/stalled SHM queues and RC-15 for all-black / zero-draw WDDM frames', () => {
+      const correlator = new DiagnosticCorrelator()
+
+      const l3ShmQuarantined: DiagnosticCheckResult = {
+        id: 'L3-SHM-01',
+        layer: 'L3',
+        title: 'Helios SHM Superblock, Handshake & Q0..Q15 Ring State',
+        status: 'fail',
+        severity: 'critical',
+        summary: 'Helios SHM anomaly: quarantined_queues=[2,14], stuck_queues=[14].',
+        evidence: {
+          host_state: 2,
+          guest_state: 2,
+          faulted_queues_mask: 16388,
+          quarantined_queue_count: 2,
+          quarantined_queues: '2,14',
+          stuck_queue_count: 1,
+          stuck_queues: '14',
+          q0_cmd_stuck: false
+        },
+        durationMs: 52
+      }
+      const l3WddmZeroDraw: DiagnosticCheckResult = {
+        id: 'L3-WDDM-01',
+        layer: 'L3',
+        title: 'Helios WDDM 2.x KMD Scanout, VSync & Fence Telemetry (CL3 0x10C0)',
+        status: 'warn',
+        severity: 'warning',
+        summary: 'WDDM 2.x KMD presenting (presents=42) with 0 host GPU draws executed.',
+        evidence: {
+          wddm_active: true,
+          kmd_active_primary_surface_id: HPRS_PERSISTENT_DESKTOP_SURFACE_ID,
+          wddm_presents_executed: 42,
+          draws_executed: 0,
+          shaders_created: 0,
+          zero_draw_wddm_present: true
+        },
+        durationMs: 1
+      }
+      const l6BlackThumb: DiagnosticCheckResult = {
+        id: 'L6-IGPU-03',
+        layer: 'L6',
+        title: 'InfiniGPU Thumbnail Endpoint Probe (Zeroized In-RAM)',
+        status: 'warn',
+        severity: 'warning',
+        summary: '/thumbnail returned a solid-black frame (1280x720, mean_luma=0, non_black=0%, buffer zeroized in RAM).',
+        evidence: {
+          http_status: 200,
+          magic_format: 'png',
+          frame_width: 1280,
+          frame_height: 720,
+          frame_mean_luma: 0,
+          frame_non_black_pct: 0,
+          all_black_frame: true,
+          buffer_zeroized: true
+        },
+        durationMs: 15
+      }
+
+      const corr = correlator.correlate([l3ShmQuarantined, l3WddmZeroDraw, l6BlackThumb])
+      const rc14 = corr.rootCauses.find(r => r.id === 'RC-14')
+      const rc15 = corr.rootCauses.find(r => r.id === 'RC-15')
+      expect(rc14).toBeDefined()
+      expect(rc14?.severity).toBe('critical')
+      expect(rc14?.title).toContain('2,14')
+      expect(rc15).toBeDefined()
+      expect(rc15?.severity).toBe('critical')
+      expect(rc15?.title).toContain('all-black')
+      expect(rc15?.title).toContain('draws=0')
+
+      // Standalone black frame without WDDM/SHM fault is a warning
+      const corrStandalone = correlator.correlate([l6BlackThumb])
+      expect(corrStandalone.rootCauses.find(r => r.id === 'RC-15')?.severity).toBe('warning')
+    })
+
+    test('collectL3Helios & collectL6ControlPlane surface quarantined queues, zero-draw WDDM, and all-black PNG end-to-end with 0 canary hits', async () => {
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'infinibay-diag-l3l6-'))
+      const shmFile = path.join(tmpDir, 'vm-quarantine-1.shm')
+      const buf = Buffer.alloc(16384)
+      buf.writeUInt32LE(HELIOS_SHM_MAGIC_U32, SB_OFF_MAGIC)
+      buf.writeUInt32LE(1, 0x0004)
+      buf.writeBigUInt64LE(BigInt(64 * 1024 * 1024), 0x0008)
+      buf.writeUInt32LE(16, SB_OFF_QUEUE_COUNT)
+      buf.writeUInt32LE(512, 0x001c)
+      buf.writeBigUInt64LE(BigInt(HSB_DEFAULT_BASE), 0x0020)
+      buf.writeBigUInt64LE(BigInt(0x2000), 0x0030)
+      buf.writeUInt32LE(2, SB_OFF_HOST_STATE)
+      buf.writeUInt32LE(2, SB_OFF_GUEST_STATE)
+      buf.writeBigUInt64LE(BigInt(12), HSB_DEFAULT_BASE + HSB_OFF_KMD_FENCE_COMPLETED)
+      buf.writeBigUInt64LE(BigInt(100), HSB_DEFAULT_BASE + HSB_OFF_KMD_VSYNC_SEQ)
+      buf.writeUInt32LE(HPRS_PERSISTENT_DESKTOP_SURFACE_ID, HSB_DEFAULT_BASE + HSB_OFF_KMD_ACTIVE_PRIMARY_SURFACE_ID)
+      buf.writeBigUInt64LE(BigInt(15), HSB_DEFAULT_BASE + HSB_OFF_KMD_ACTIVE_PRESENT_ID)
+      fs.writeFileSync(shmFile, buf)
+
+      const blackPng = buildMinimalPng(16, 16, 6, () => [0, 0, 0, 255], 0)
+      const origFetch = global.fetch
+      const origHeliosUrl = process.env.HELIOS_HOST_HTTP_URL
+      const origInfiniUrl = process.env.INFINIGPU_HOST_HTTP_URL
+      process.env.HELIOS_HOST_HTTP_URL = 'http://127.0.0.1:19454'
+      process.env.INFINIGPU_HOST_HTTP_URL = 'http://127.0.0.1:19444'
+
+      global.fetch = (async (input: string | URL | Request) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+        if (url.endsWith('/v1/health')) {
+          return new Response(JSON.stringify({ status: 'ok', gpu_count: 1 }), { status: 200, headers: { 'content-type': 'application/json' } })
+        }
+        if (url.endsWith('/v1/gpus')) {
+          return new Response(JSON.stringify([{ gpu_index: 0, device_name: 'RTX A5000' }]), { status: 200, headers: { 'content-type': 'application/json' } })
+        }
+        if (url.endsWith('/v1/vms')) {
+          return new Response(JSON.stringify([{
+            vm_id: 'vm-quarantine-1',
+            faulted_queues_mask: 16388,
+            draws_executed: 0,
+            shaders_created: 0,
+            wddm_presents_executed: 25
+          }]), { status: 200, headers: { 'content-type': 'application/json' } })
+        }
+        if (url.includes('/thumbnail')) {
+          return new Response(new Uint8Array(blackPng), { status: 200, headers: { 'content-type': 'image/png' } })
+        }
+        return new Response(JSON.stringify({}), { status: 404 })
+      }) as typeof fetch
+
+      try {
+        const testVm: DiagnosticVmContext = {
+          vmId: 'vm-quarantine-1',
+          internalName: 'vm-quarantine-1',
+          vmName: 'Win11 Test',
+          status: 'running',
+          os: 'windows11',
+          cpuCores: 8,
+          ramGB: 16,
+          diskSizeGB: 120,
+          userId: null,
+          ownerEmail: null,
+          ownerName: null,
+          nodeId: 'node-1',
+          nodeName: 'node-1',
+          departmentId: null,
+          departmentName: null,
+          configuration: {
+            graphicProtocol: 'infinigpu',
+            graphicPort: 9443,
+            gpuMode: 'shared',
+            gpuRenderNode: null,
+            gpuVramMinMb: 2048,
+            gpuVramMaxMb: 10240,
+            qmpSocketPath: null,
+            qemuPid: null,
+            setupComplete: true,
+            secureboot: false,
+            uefiFirmware: 'ovmf',
+            enableAudio: true,
+            enableUsbTablet: true
+          }
+        }
+        const l3Checks = await collectL3Helios(testVm, {
+          includeActiveProbes: false,
+          sharedState: { heliosShmPath: shmFile }
+        })
+        const l3Shm = l3Checks.find(c => c.id === 'L3-SHM-01')
+        const l3Wddm = l3Checks.find(c => c.id === 'L3-WDDM-01')
+        expect(l3Shm?.status).toBe('fail')
+        expect(l3Shm?.evidence.faulted_queues_mask).toBe(16388)
+        expect(l3Shm?.evidence.quarantined_queues).toBe('2,14')
+        expect(l3Wddm?.status).toBe('warn')
+        expect(l3Wddm?.evidence.zero_draw_wddm_present).toBe(true)
+
+        const l6Checks = await collectL6ControlPlane(testVm, {})
+        const l6Thumb = l6Checks.find(c => c.id === 'L6-IGPU-03')
+        expect(l6Thumb?.status).toBe('warn')
+        expect(l6Thumb?.evidence.all_black_frame).toBe(true)
+        expect(l6Thumb?.evidence.buffer_zeroized).toBe(true)
+      } finally {
+        global.fetch = origFetch
+        if (origHeliosUrl === undefined) delete process.env.HELIOS_HOST_HTTP_URL
+        else process.env.HELIOS_HOST_HTTP_URL = origHeliosUrl
+        if (origInfiniUrl === undefined) delete process.env.INFINIGPU_HOST_HTTP_URL
+        else process.env.INFINIGPU_HOST_HTTP_URL = origInfiniUrl
+        fs.rmSync(tmpDir, { recursive: true, force: true })
       }
     })
   })

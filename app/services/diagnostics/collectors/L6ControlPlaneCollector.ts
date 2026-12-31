@@ -1,5 +1,6 @@
 import * as fs from 'fs'
 import * as path from 'path'
+import * as zlib from 'zlib'
 import prisma from '@utils/database'
 import { getVirtioSocketWatcherServiceOrNull } from '@services/VirtioSocketWatcherService'
 import type { DiagnosticCheckResult, DiagnosticRunOptions, DiagnosticVmContext } from '../types'
@@ -77,6 +78,131 @@ function detectImageMagicFormat (buf: Buffer): 'jpeg' | 'png' | 'webp' | 'unknow
     return 'webp'
   }
   return 'unknown'
+}
+
+export interface PngFrameLumaStats {
+  width: number
+  height: number
+  meanLuma: number
+  nonBlackPct: number
+  allBlackFrame: boolean
+}
+
+function paethPredictor (a: number, b: number, c: number): number {
+  const p = a + b - c
+  const pa = Math.abs(p - a)
+  const pb = Math.abs(p - b)
+  const pc = Math.abs(p - c)
+  if (pa <= pb && pa <= pc) return a
+  if (pb <= pc) return b
+  return c
+}
+
+/**
+ * Pure-Node, Zero-PII in-RAM PNG luma analyzer.
+ * Decodes only IHDR + IDAT scanlines in memory to compute scalar luminance stats
+ * (`meanLuma`, `nonBlackPct`, `allBlackFrame`) and immediately zeroizes every
+ * intermediate pixel buffer in `finally`. Never writes to disk or retains pixels.
+ */
+export function analyzePngFrameLumaZeroPii (buf: Buffer): PngFrameLumaStats | null {
+  if (buf.length < 33) return null
+  if (
+    buf[0] !== 0x89 || buf[1] !== 0x50 || buf[2] !== 0x4e || buf[3] !== 0x47 ||
+    buf[4] !== 0x0d || buf[5] !== 0x0a || buf[6] !== 0x1a || buf[7] !== 0x0a
+  ) {
+    return null
+  }
+
+  let width = 0
+  let height = 0
+  let bitDepth = 0
+  let colorType = -1
+  let interlace = 0
+  const idatSlices: Buffer[] = []
+  let off = 8
+  while (off + 12 <= buf.length) {
+    const chunkLen = buf.readUInt32BE(off)
+    const chunkType = buf.subarray(off + 4, off + 8).toString('ascii')
+    const dataStart = off + 8
+    const dataEnd = dataStart + chunkLen
+    if (dataEnd + 4 > buf.length) break
+    if (chunkType === 'IHDR' && chunkLen >= 13) {
+      width = buf.readUInt32BE(dataStart)
+      height = buf.readUInt32BE(dataStart + 4)
+      bitDepth = buf[dataStart + 8]
+      colorType = buf[dataStart + 9]
+      interlace = buf[dataStart + 12]
+    } else if (chunkType === 'IDAT' && chunkLen > 0) {
+      idatSlices.push(buf.subarray(dataStart, dataEnd))
+    } else if (chunkType === 'IEND') {
+      break
+    }
+    off = dataEnd + 4
+  }
+
+  if (width <= 0 || height <= 0 || width > 7680 || height > 4320 || bitDepth !== 8 || interlace !== 0 || idatSlices.length === 0) {
+    return null
+  }
+  const bpp = colorType === 6 ? 4 : colorType === 2 ? 3 : colorType === 4 ? 2 : colorType === 0 ? 1 : 0
+  if (bpp === 0) return null
+
+  const stride = width * bpp
+  const expectedBytes = (stride + 1) * height
+  // Cap inflated scanline buffer at 16 MiB to prevent decompression bombs.
+  if (expectedBytes <= 0 || expectedBytes > 16 * 1024 * 1024) return null
+
+  let idatJoined: Buffer | null = null
+  let inflated: Buffer | null = null
+  let prevRow = new Uint8Array(stride)
+  let curRow = new Uint8Array(stride)
+  try {
+    idatJoined = Buffer.concat(idatSlices)
+    inflated = zlib.inflateSync(idatJoined, { maxOutputLength: expectedBytes + 64 })
+    if (inflated.length < expectedBytes) return null
+
+    let sumLuma = 0
+    let nonBlackPixels = 0
+    const totalPixels = width * height
+
+    for (let y = 0; y < height; y++) {
+      const rowOff = y * (stride + 1)
+      const filterType = inflated[rowOff]
+      for (let x = 0; x < stride; x++) {
+        const raw = inflated[rowOff + 1 + x]
+        const left = x >= bpp ? curRow[x - bpp] : 0
+        const up = prevRow[x]
+        const upLeft = x >= bpp ? prevRow[x - bpp] : 0
+        let val = raw
+        if (filterType === 1) val = (raw + left) & 0xff
+        else if (filterType === 2) val = (raw + up) & 0xff
+        else if (filterType === 3) val = (raw + ((left + up) >> 1)) & 0xff
+        else if (filterType === 4) val = (raw + paethPredictor(left, up, upLeft)) & 0xff
+        curRow[x] = val
+      }
+      for (let px = 0; px < width; px++) {
+        const idx = px * bpp
+        const r = curRow[idx]
+        const g = bpp >= 3 ? curRow[idx + 1] : r
+        const b = bpp >= 3 ? curRow[idx + 2] : r
+        const luma = 0.2126 * r + 0.7152 * g + 0.0722 * b
+        sumLuma += luma
+        if (r > 4 || g > 4 || b > 4) nonBlackPixels++
+      }
+      prevRow.set(curRow)
+    }
+
+    const meanLuma = Math.round((sumLuma / totalPixels) * 100) / 100
+    const nonBlackPct = Math.round(((nonBlackPixels / totalPixels) * 100) * 100) / 100
+    const allBlackFrame = meanLuma < 1.0 && nonBlackPct < 0.1
+    return { width, height, meanLuma, nonBlackPct, allBlackFrame }
+  } catch {
+    return null
+  } finally {
+    if (idatJoined) idatJoined.fill(0)
+    if (inflated) inflated.fill(0)
+    prevRow.fill(0)
+    curRow.fill(0)
+  }
 }
 
 export async function collectL6ControlPlane (
@@ -325,6 +451,8 @@ export async function collectL6ControlPlane (
           (magicFormat === 'jpeg' && (contentType === 'image/jpeg' || contentType === 'image/jpg')) ||
           (magicFormat === 'png' && contentType === 'image/png') ||
           (magicFormat === 'webp' && contentType === 'image/webp')
+        const pngStats = magicFormat === 'png' ? analyzePngFrameLumaZeroPii(rawBuf) : null
+        const allBlackFrame = Boolean(pngStats?.allBlackFrame)
 
         // Immediately zeroize and discard the image buffer before creating check result!
         rawBuf.fill(0)
@@ -332,7 +460,7 @@ export async function collectL6ControlPlane (
 
         const status = !res.ok
           ? (res.status === 404 || res.status === 503 ? 'warn' : 'fail')
-          : (magicFormat === 'unknown' ? 'fail' : (!contentTypeMatches ? 'warn' : 'pass'))
+          : (magicFormat === 'unknown' ? 'fail' : (!contentTypeMatches || allBlackFrame ? 'warn' : 'pass'))
 
         checks.push({
           id: 'L6-IGPU-03',
@@ -340,20 +468,33 @@ export async function collectL6ControlPlane (
           title: 'InfiniGPU Thumbnail Endpoint Probe (Zeroized In-RAM)',
           status,
           severity: status === 'fail' ? 'critical' : status === 'warn' ? 'warning' : 'info',
-          summary: status === 'pass'
-            ? `/thumbnail endpoint OK (${magicFormat.toUpperCase()}, ${payloadSizeKb} KiB, buffer zeroized in RAM).`
-            : `/thumbnail endpoint anomaly (HTTP ${res.status}, content_type=${contentType || 'none'}, magic=${magicFormat}, ${payloadSizeKb} KiB).`,
+          summary: allBlackFrame
+            ? `/thumbnail returned a solid-black frame (${pngStats?.width ?? 0}x${pngStats?.height ?? 0}, mean_luma=${pngStats?.meanLuma ?? 0}, non_black=${pngStats?.nonBlackPct ?? 0}%, buffer zeroized in RAM).`
+            : status === 'pass'
+              ? `/thumbnail endpoint OK (${magicFormat.toUpperCase()}, ${payloadSizeKb} KiB${pngStats ? `, ${pngStats.width}x${pngStats.height}, non_black=${pngStats.nonBlackPct}%` : ''}, buffer zeroized in RAM).`
+              : `/thumbnail endpoint anomaly (HTTP ${res.status}, content_type=${contentType || 'none'}, magic=${magicFormat}, ${payloadSizeKb} KiB).`,
           evidence: {
             http_status: res.status,
             content_type: contentType || 'none',
             magic_format: magicFormat,
             content_type_matches_magic: contentTypeMatches,
             payload_size_kb: payloadSizeKb,
+            ...(pngStats
+              ? {
+                  frame_width: pngStats.width,
+                  frame_height: pngStats.height,
+                  frame_mean_luma: pngStats.meanLuma,
+                  frame_non_black_pct: pngStats.nonBlackPct,
+                  all_black_frame: pngStats.allBlackFrame
+                }
+              : {}),
             buffer_zeroized: true
           },
-          recommendation: status !== 'pass'
-            ? 'Check HFB0/HPRS capture in infinigpu-host and the Content-Type header on /vm/:id/thumbnail.'
-            : undefined,
+          recommendation: allBlackFrame
+            ? 'Live captured frame is 100% black. Check Helios WDDM/UMD11 draw execution (L3-WDDM-01), SHM queue quarantine (L3-SHM-01), and HPRS DMA-BUF readback in infinigpu-host.'
+            : status !== 'pass'
+              ? 'Check HFB0/HPRS capture in infinigpu-host and the Content-Type header on /vm/:id/thumbnail.'
+              : undefined,
           durationMs: Date.now() - t0
         })
       } catch (err) {

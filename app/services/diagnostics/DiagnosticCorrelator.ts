@@ -79,6 +79,7 @@ export class DiagnosticCorrelator {
     const l5Offline = getById(checks, 'L5-OFFLINE-01')
     const l5Gpu = getById(checks, 'L5-GPU-01')
     const l6Preview = getById(checks, 'L6-PRV-01')
+    const l6Thumb = getById(checks, 'L6-IGPU-03')
     const l6Ops = getById(checks, 'L6-OPS-01')
 
     // ------------------------------------------------------------------------
@@ -556,6 +557,67 @@ export class DiagnosticCorrelator {
         checkIds: [l5Gpu.id],
         evidence: pickEvidence([l5Gpu]),
         recommendedAction,
+        suppressedCascadeIds: []
+      })
+    }
+
+    // ------------------------------------------------------------------------
+    // RC-14: Helios SHM Queue Quarantined or Multi-Queue Ring Stall (Q0..Q15)
+    // ------------------------------------------------------------------------
+    const faultedMask = typeof l3Shm?.evidence.faulted_queues_mask === 'number' ? l3Shm.evidence.faulted_queues_mask : 0
+    const quarantinedQueues = String(l3Shm?.evidence.quarantined_queues ?? '')
+    const stuckQueues = String(l3Shm?.evidence.stuck_queues ?? '')
+    const stuckQueueCount = typeof l3Shm?.evidence.stuck_queue_count === 'number' ? l3Shm.evidence.stuck_queue_count : 0
+    const nonQ0Stuck = stuckQueueCount > 0 && !(stuckQueueCount === 1 && stuckQueues === '0')
+    if (l3Shm && (faultedMask !== 0 || nonQ0Stuck)) {
+      coveredIds.add(l3Shm.id)
+      const parts: string[] = []
+      if (faultedMask !== 0) parts.push(`quarantined queues=[${quarantinedQueues || `mask=${faultedMask}`}]`)
+      if (stuckQueueCount > 0) parts.push(`stalled queues=[${stuckQueues}]`)
+      rootCauses.push({
+        id: 'RC-14',
+        severity: 'critical',
+        title: `Helios SHM Queue Quarantined or Stalled (${parts.join('; ')})`,
+        summary:
+          'One or more Helios SHM queues (Q0..Q15) were quarantined by helios-host (for example after a BulkArena H2G/G2H spill overflow or framing error) or stalled with unconsumed command bytes, freezing DWM/guest 3D submissions on those queues.',
+        affectedLayers: ['L3'],
+        checkIds: [l3Shm.id],
+        evidence: pickEvidence([l3Shm]),
+        recommendedAction:
+          'Inspect `docker logs infinibay-helios-host` for `quarantining q=` / `BulkArena` errors, verify guest UMD bulk I/O chunking fits within H2G arena headroom (<= 256 KiB), and ensure helios-host clears `faulted_queues_mask` on guest renegotiation.',
+        suppressedCascadeIds: []
+      })
+    }
+
+    // ------------------------------------------------------------------------
+    // RC-15: All-Black Live Desktop Frame / Zero-Draw WDDM Pipeline
+    // ------------------------------------------------------------------------
+    const allBlackFrame = l6Thumb?.evidence.all_black_frame === true
+    const zeroDrawWddm = l3Wddm?.evidence.zero_draw_wddm_present === true
+    if (allBlackFrame || zeroDrawWddm) {
+      const related = [l6Thumb, l3Wddm, l3Shm].filter(
+        (c): c is DiagnosticCheckResult => Boolean(c && (c.status === 'fail' || c.status === 'warn'))
+      )
+      for (const c of related) coveredIds.add(c.id)
+      const isCritical = (allBlackFrame && (zeroDrawWddm || faultedMask !== 0 || nonQ0Stuck)) || (allBlackFrame && l3Wddm?.status === 'fail')
+      const reasons: string[] = []
+      if (allBlackFrame) {
+        reasons.push(`all-black live frame (mean_luma=${String(l6Thumb?.evidence.frame_mean_luma ?? 0)}, non_black=${String(l6Thumb?.evidence.frame_non_black_pct ?? 0)}%)`)
+      }
+      if (zeroDrawWddm) {
+        reasons.push(`WDDM presents=${String(l3Wddm?.evidence.wddm_presents_executed ?? 0)} with draws=0`)
+      }
+      rootCauses.push({
+        id: 'RC-15',
+        severity: isCritical ? 'critical' : 'warning',
+        title: `Black-Screen / Zero-Draw Live Desktop Pipeline (${reasons.join('; ')})`,
+        summary:
+          'The live desktop capture returned an all-black frame or WDDM is presenting frames with zero host GPU draws executed, indicating a silent UMD11 draw/shader/swizzle failure, quarantined SHM queue, or blank HPRS scanout surface.',
+        affectedLayers: uniqueLayers(related, ['L3', 'L6']),
+        checkIds: related.length > 0 ? related.map(c => c.id) : [allBlackFrame ? 'L6-IGPU-03' : 'L3-WDDM-01'],
+        evidence: pickEvidence([l6Thumb, l3Wddm, l3Shm]),
+        recommendedAction:
+          'Check `L3-SHM-01` for quarantined queues, `L3-WDDM-01` for `draws_executed`/`shaders_created` counts, and verify `helios_umd11.dll` + `infinigpu-host` CUDA HPRS readback.',
         suppressedCascadeIds: []
       })
     }

@@ -228,7 +228,7 @@ export function parseHeliosShmHeader (buf: Buffer): ParsedHeliosShmSnapshot {
   }
 
   const queues: ParsedHeliosQueue[] = []
-  const maxQ = Math.min(8, Math.max(0, queueCount))
+  const maxQ = Math.min(16, Math.max(0, queueCount))
   if (queueStride >= 512) {
     for (let q = 0; q < maxQ; q++) {
       const qOff = queueBase + q * queueStride
@@ -355,6 +355,27 @@ function sleep (ms: number): Promise<void> {
   return new Promise(resolve => setTimeout(resolve, ms))
 }
 
+function decodeFaultedQueueMask (mask: number): number[] {
+  if (!Number.isFinite(mask) || mask <= 0) return []
+  const out: number[] = []
+  let bits = BigInt(Math.trunc(mask))
+  for (let q = 0; q < 64 && bits > BigInt(0); q++) {
+    if ((bits & BigInt(1)) !== BigInt(0)) out.push(q)
+    bits >>= BigInt(1)
+  }
+  return out
+}
+
+interface HeliosVmEntry {
+  vm_id?: string
+  faulted_queues_mask?: number
+  draws_executed?: number
+  shaders_created?: number
+  pipelines_created?: number
+  wddm_presents_executed?: number
+  queue_submits?: number
+}
+
 export async function collectL3Helios (
   vm: DiagnosticVmContext,
   options: DiagnosticRunOptions = {}
@@ -366,6 +387,7 @@ export async function collectL3Helios (
 
   // 1. L3-HOST-01: helios-host HTTP control plane (/v1/health, /v1/gpus, /v1/vms)
   let heliosReachable = false
+  let matchedVmEntry: HeliosVmEntry | undefined
   {
     const t0 = Date.now()
     const [health, gpus, vms] = await Promise.all([
@@ -375,8 +397,9 @@ export async function collectL3Helios (
     ])
 
     const gpuList = Array.isArray(gpus.data) ? gpus.data : []
-    const vmList = Array.isArray(vms.data) ? (vms.data as Array<{ vm_id?: string }>) : []
-    const vmRegistered = vmList.some(entry => entry.vm_id === vm.vmId || entry.vm_id === vm.internalName)
+    const vmList = Array.isArray(vms.data) ? (vms.data as HeliosVmEntry[]) : []
+    matchedVmEntry = vmList.find(entry => entry.vm_id === vm.vmId || entry.vm_id === vm.internalName)
+    const vmRegistered = Boolean(matchedVmEntry)
 
     if (!health.ok) {
       checks.push({
@@ -724,28 +747,42 @@ export async function collectL3Helios (
   const q0s1 = snap1?.queues[0]
   const q0s2 = snap.queues[0]
   const q0Pending = q0s2?.cmdPendingBytes ?? 0
-  const q0Stuck = Boolean(
-    q0s1 &&
-    q0s2 &&
-    q0s1.cmdPendingBytes > 0 &&
-    q0s2.cmdPendingBytes > 0 &&
-    q0s1.cmdTail === q0s2.cmdTail &&
-    q0s1.consumedCmdSeq === q0s2.consumedCmdSeq
-  )
+  const stuckQueueIds: number[] = []
+  for (let qi = 0; qi < snap.queues.length; qi++) {
+    const qs1 = snap1?.queues[qi]
+    const qs2 = snap.queues[qi]
+    if (
+      qs1 &&
+      qs2 &&
+      qs1.cmdPendingBytes > 0 &&
+      qs2.cmdPendingBytes > 0 &&
+      qs1.cmdTail === qs2.cmdTail &&
+      qs1.consumedCmdSeq === qs2.consumedCmdSeq
+    ) {
+      stuckQueueIds.push(qs2.queueId)
+    }
+  }
+  const q0Stuck = stuckQueueIds.includes(0)
+  const anyQueueStuck = stuckQueueIds.length > 0
+  const faultedQueuesMask = typeof matchedVmEntry?.faulted_queues_mask === 'number' && Number.isFinite(matchedVmEntry.faulted_queues_mask)
+    ? matchedVmEntry.faulted_queues_mask
+    : 0
+  const quarantinedQueueIds = decodeFaultedQueueMask(faultedQueuesMask)
+  const hasQuarantinedQueues = quarantinedQueueIds.length > 0
 
   const handshakeOk = snap.hostState === 2 && (snap.guestState === 2 || snap.guestState === 0)
   const guestDetached = snap.guestState === 0
-  const shmFail = snap.stickyDeviceLost || snap.hostState !== 2 || q0Stuck || snap.asyncErrorCount > 0
+  const shmFail = snap.stickyDeviceLost || snap.hostState !== 2 || anyQueueStuck || hasQuarantinedQueues || snap.asyncErrorCount > 0
   const shmWarn = !shmFail && (guestDetached || q0Pending > 0)
 
   checks.push({
     id: 'L3-SHM-01',
     layer: 'L3',
-    title: 'Helios SHM Superblock, Handshake & Q0..Q7 Ring State',
+    title: 'Helios SHM Superblock, Handshake & Q0..Q15 Ring State',
     status: shmFail ? 'fail' : shmWarn ? 'warn' : 'pass',
     severity: shmFail ? 'critical' : shmWarn ? 'warning' : 'info',
     summary: shmFail
-      ? `Helios SHM anomaly: host_state=${snap.hostState}, guest_state=${snap.guestState}, sticky_device_lost=${snap.stickyDeviceLost}, q0_cmd_stuck=${q0Stuck}, async_errors=${snap.asyncErrorCount}.`
+      ? `Helios SHM anomaly: host_state=${snap.hostState}, guest_state=${snap.guestState}, sticky_device_lost=${snap.stickyDeviceLost}, quarantined_queues=[${quarantinedQueueIds.join(',')}], stuck_queues=[${stuckQueueIds.join(',')}], async_errors=${snap.asyncErrorCount}.`
       : guestDetached
         ? `Helios SHM ready (host_state=${snap.hostState}), but no 3D guest process is currently attached (guest_state=0).`
         : `Helios SHM active (host_state=2, guest_state=2, epoch=${snap.sessionEpoch}, queues=${snap.queueCount}, last_present_id=${snap.lastPresentCompleteId}).`,
@@ -763,6 +800,11 @@ export async function collectL3Helios (
       last_present_complete_id: snap.lastPresentCompleteId,
       encoder_queue_depth: snap.encoderQueueDepth,
       last_encode_us: snap.lastEncodeUs,
+      faulted_queues_mask: faultedQueuesMask,
+      quarantined_queue_count: quarantinedQueueIds.length,
+      quarantined_queues: quarantinedQueueIds.join(','),
+      stuck_queue_count: stuckQueueIds.length,
+      stuck_queues: stuckQueueIds.join(','),
       q0_cmd_head: q0s2?.cmdHead ?? 0,
       q0_cmd_tail: q0s2?.cmdTail ?? 0,
       q0_cmd_pending_bytes: q0Pending,
@@ -770,7 +812,9 @@ export async function collectL3Helios (
       q0_comp_pending_bytes: q0s2?.compPendingBytes ?? 0
     },
     recommendation: shmFail
-      ? 'Inspect the helios-host worker for this VM: a stalled Q0 ring with cmd_head != cmd_tail or sticky_device_lost indicates a hang in the Vulkan/DXVK dispatcher.'
+      ? hasQuarantinedQueues
+        ? `Queue(s) [${quarantinedQueueIds.join(',')}] were quarantined by helios-host (e.g. BulkArena spill/framing fault). Inspect helios-host stderr logs and confirm guest UMD bulk chunk size fits H2G BulkArena headroom.`
+        : 'Inspect the helios-host worker for this VM: a stalled command ring (Q0..Q15) with cmd_head != cmd_tail or sticky_device_lost indicates a hang or quarantine in the Vulkan/DXVK dispatcher.'
       : undefined,
     durationMs: Date.now() - tShm0
   })
@@ -871,11 +915,22 @@ export async function collectL3Helios (
     const presentDelta = snap1 ? Math.max(0, snap.kmdActivePresentId - snap1.kmdActivePresentId) : 0
     const persistentPrimaryPinned = snap.kmdActivePrimarySurfaceId === HPRS_PERSISTENT_DESKTOP_SURFACE_ID
     const primaryLost = wddmActive && snap.kmdActivePrimarySurfaceId === 0 && snap.kmdActivePresentId > 0
+    const drawsExecuted = typeof matchedVmEntry?.draws_executed === 'number' ? matchedVmEntry.draws_executed : -1
+    const shadersCreated = typeof matchedVmEntry?.shaders_created === 'number' ? matchedVmEntry.shaders_created : -1
+    const wddmPresentsExecuted = typeof matchedVmEntry?.wddm_presents_executed === 'number' ? matchedVmEntry.wddm_presents_executed : -1
+    const zeroDrawWddmPresent = Boolean(
+      wddmActive &&
+      snap.guestState === 2 &&
+      wddmPresentsExecuted > 0 &&
+      drawsExecuted === 0
+    )
     const wddmFail = wddmActive && (snap.stickyDeviceLost || snap.hostState !== 2 || primaryLost)
     const wddmWarn =
       wddmActive &&
       !wddmFail &&
-      (snap.kmdActivePrimarySurfaceId === 0 || (snap.kmdIrqArmed !== 0 && snap.kmdVsyncSeq > 0 && vsyncDelta === 0 && fenceDelta === 0 && snap.guestState === 2))
+      (snap.kmdActivePrimarySurfaceId === 0 ||
+        zeroDrawWddmPresent ||
+        (snap.kmdIrqArmed !== 0 && snap.kmdVsyncSeq > 0 && vsyncDelta === 0 && fenceDelta === 0 && snap.guestState === 2))
 
     checks.push({
       id: 'L3-WDDM-01',
@@ -887,9 +942,11 @@ export async function collectL3Helios (
         ? 'WDDM 2.x KMD CL3 telemetry inactive (VM is running in legacy helios_shm / non-WDDM mode).'
         : wddmFail
           ? `WDDM 2.x KMD fault: primary_surface=0x${snap.kmdActivePrimarySurfaceId.toString(16)}, sticky_device_lost=${snap.stickyDeviceLost}, host_state=${snap.hostState}, kmd_fence=${snap.kmdFenceCompleted}.`
-          : wddmWarn
-            ? `WDDM 2.x KMD warning: primary_surface=0x${snap.kmdActivePrimarySurfaceId.toString(16)}, vsync_delta=${vsyncDelta}, irq_armed=${snap.kmdIrqArmed}.`
-            : `WDDM 2.x KMD healthy (primary=0x${snap.kmdActivePrimarySurfaceId.toString(16)}, fence=${snap.kmdFenceCompleted}, node1=${snap.kmdFenceNode1Completed}, vsync=${snap.kmdVsyncSeq}, present=${snap.kmdActivePresentId}).`,
+          : zeroDrawWddmPresent
+            ? `WDDM 2.x KMD presenting (presents=${wddmPresentsExecuted}) with 0 host GPU draws executed (shaders=${shadersCreated}) — UMD11 draws may be dropped or failing shader/pipeline creation.`
+            : wddmWarn
+              ? `WDDM 2.x KMD warning: primary_surface=0x${snap.kmdActivePrimarySurfaceId.toString(16)}, vsync_delta=${vsyncDelta}, irq_armed=${snap.kmdIrqArmed}.`
+              : `WDDM 2.x KMD healthy (primary=0x${snap.kmdActivePrimarySurfaceId.toString(16)}, fence=${snap.kmdFenceCompleted}, node1=${snap.kmdFenceNode1Completed}, vsync=${snap.kmdVsyncSeq}, present=${snap.kmdActivePresentId}).`,
       evidence: {
         wddm_active: wddmActive,
         kmd_fence_completed: snap.kmdFenceCompleted,
@@ -904,11 +961,17 @@ export async function collectL3Helios (
         kmd_active_present_id: snap.kmdActivePresentId,
         kmd_present_delta_50ms: presentDelta,
         kmd_monitored_sync_slots: snap.kmdMonitoredSyncSlotsCount,
+        draws_executed: drawsExecuted,
+        shaders_created: shadersCreated,
+        wddm_presents_executed: wddmPresentsExecuted,
+        zero_draw_wddm_present: zeroDrawWddmPresent,
         sticky_device_lost: snap.stickyDeviceLost
       },
       recommendation:
         wddmFail || wddmWarn
-          ? 'Inspect helios_kmd.sys WDDM scanout pinning (0xFFFF_0001), Hyperion 60 Hz VSync timerfd, and /run/hyperion/<vm>.helios-irq.sock fence eventfd delivery.'
+          ? zeroDrawWddmPresent
+            ? 'Inspect helios_umd11.dll shader compilation, pipeline creation, and D3D11_1 SetShaderWithIfaces bindings: WDDM presents are reaching host without GPU draws.'
+            : 'Inspect helios_kmd.sys WDDM scanout pinning (0xFFFF_0001), Hyperion 60 Hz VSync timerfd, and /run/hyperion/<vm>.helios-irq.sock fence eventfd delivery.'
           : undefined,
       durationMs: Date.now() - tWddm0
     })
