@@ -1,4 +1,5 @@
 import * as fs from 'fs'
+import * as os from 'os'
 import * as path from 'path'
 import * as yaml from 'js-yaml'
 import * as unixcrypt from 'unixcrypt'
@@ -13,6 +14,7 @@ import { type OsProfile } from './install/osProfiles'
 import { assertValidAutoinstallUsername } from './install/usernameValidation'
 import { parseInstallSources, selectInstallSource, type NormalizedInstallSource } from './install/installSources'
 import { buildInstallLogUrl } from './installLogs/InstallLogService'
+import { buildFat16EfiImage } from './install/efiFatBuilder'
 
 export interface CloudInitInstallerOptions {
   /** The resolved OS profile (distro/family/version), drives ISO + source choices. */
@@ -162,6 +164,8 @@ export class CloudInitInstaller extends UnattendedManagerBase {
       version: 1,
       // Let subiquity pick the mirror; geoip degrades gracefully without internet.
       apt: { geoip: true },
+      // Note: Subiquity schema only permits `updates: security | all` (never `none`);
+      // leave unset so Subiquity uses its schema-valid default cleanly.
       // Reboot into the installed system when finished.
       shutdown: 'reboot',
       identity: {
@@ -1064,6 +1068,133 @@ menuentry "Automatic Install Ubuntu" {
       this.debug.error(`[XORRISO] Failed to extract parameters from ISO: ${error}`)
       // Return empty array, caller will use default parameters
       return []
+    }
+  }
+
+  /**
+   * Builds a tiny (~12 MB, <0.4s) UEFI-bootable secondary NoCloud seed ISO labeled
+   * `CIDATA` (`cdrom0`) containing Ubuntu's extracted `grubx64.efi`, a 6-line GRUB
+   * chainloader (`search --file /casper/vmlinuz` -> `autoinstall ds=nocloud`), and
+   * `/user-data` + `/meta-data` — leaving the multi-GB `ubuntu.iso` untouched and
+   * mounted read-only as `cdrom1`. Falls back to full ISO repack if `grubx64.efi`
+   * cannot be extracted or secondary seed mode is disabled.
+   */
+  public override async generateNewImage (): Promise<string> {
+    if (!this.isoPath) {
+      throw new Error('No ISO path specified')
+    }
+    if (process.env.INFINIBAY_DISABLE_SECONDARY_SEED_ISO === '1') {
+      this.secondarySeedMode = false
+      return super.generateNewImage()
+    }
+
+    const cacheDir = this.resolveBootCacheDir(this.isoPath)
+    const grubEfiPath = path.join(cacheDir, 'grubx64.efi')
+    const extractedGrub =
+      await this.extractIsoSingleFile(this.isoPath, '/EFI/boot/grubx64.efi', grubEfiPath) ||
+      await this.extractIsoSingleFile(this.isoPath, '/EFI/BOOT/grubx64.efi', grubEfiPath)
+
+    if (!extractedGrub) {
+      this.debug.warn('[UBUNTU-SEED] Could not extract grubx64.efi from base ISO; falling back to legacy full repack')
+      this.secondarySeedMode = false
+      return super.generateNewImage()
+    }
+
+    // Extract ONLY casper/install-sources.yaml (~2 KB) for 24.04/26.04 source selection
+    const sourcesYamlPath = path.join(cacheDir, 'casper', 'install-sources.yaml')
+    await this.extractIsoSingleFile(this.isoPath, '/casper/install-sources.yaml', sourcesYamlPath)
+    this.detectedSource = this.detectInstallSource(cacheDir)
+
+    // Detect kernel & initrd paths via fast xorriso listing (zero extraction)
+    let vmlinuzPath = '/casper/vmlinuz'
+    let initrdPath = '/casper/initrd'
+    try {
+      const lsOut = await this.executeCommand(['xorriso', '-indev', this.isoPath, '-ls', '/casper']) as string
+      if (lsOut.includes("'vmlinuz.efi'") && !lsOut.includes("'vmlinuz'")) vmlinuzPath = '/casper/vmlinuz.efi'
+      if (lsOut.includes("'initrd.lz'") && !lsOut.includes("'initrd'")) initrdPath = '/casper/initrd.lz'
+    } catch {
+      // keep standard /casper/vmlinuz & /casper/initrd
+    }
+
+    this.secondarySeedMode = true
+    let stageDir: string | null = null
+    try {
+      const configContent = await this.generateConfig()
+      const validation = await this.validateConfig(configContent)
+      if (!validation.valid) {
+        throw new Error(`Configuration validation failed: ${validation.errors.join('; ')}`)
+      }
+
+      const baseDir = process.env.INFINIBAY_BASE_DIR ?? '/opt/infinibay'
+      const tempIsoDir = process.env.INFINIBAY_ISO_TEMP_DIR ?? path.join(baseDir, 'iso', 'temp')
+      const outputDir = this.validatePath(tempIsoDir, '/opt/infinibay/iso/temp')
+      const newIsoPath = path.join(outputDir, this.generateRandomFileName())
+
+      stageDir = await fsPromises.mkdtemp(path.join(os.tmpdir(), 'infinibay_ubuntu_seed_'))
+
+      // 1. NoCloud seed files at root & /nocloud/ (volume label = CIDATA -> auto-discovered by ds=nocloud)
+      await fsPromises.writeFile(path.join(stageDir, 'user-data'), configContent, 'utf8')
+      await fsPromises.writeFile(path.join(stageDir, 'meta-data'), `instance-id: ${this.vmId || 'infinibay'}\n`, 'utf8')
+      await fsPromises.writeFile(path.join(stageDir, 'vendor-data'), '', 'utf8')
+      const noCloudDir = path.join(stageDir, 'nocloud')
+      await fsPromises.mkdir(noCloudDir, { recursive: true })
+      await fsPromises.writeFile(path.join(noCloudDir, 'user-data'), configContent, 'utf8')
+      await fsPromises.writeFile(path.join(noCloudDir, 'meta-data'), `instance-id: ${this.vmId || 'infinibay'}\n`, 'utf8')
+      await fsPromises.writeFile(path.join(noCloudDir, 'vendor-data'), '', 'utf8')
+
+      // 2. /.disk/info marker so Ubuntu's grubx64.efi finds our boot/grub/grub.cfg on cdrom0 first
+      await fsPromises.mkdir(path.join(stageDir, '.disk'), { recursive: true })
+      await fsPromises.writeFile(path.join(stageDir, '.disk', 'info'), 'Infinibay Ubuntu Autoinstall Seed\n', 'utf8')
+
+      // 3. Minimal GRUB config that locates untouched ubuntu.iso (cdrom1) by kernel file
+      const grubCfg = [
+        '# Infinibay secondary seed GRUB chainloader (zero base-ISO repack)',
+        'set timeout=0',
+        'set default=0',
+        'menuentry "Automatic Install Ubuntu" {',
+        `  search --no-floppy --file --set=iso_root ${vmlinuzPath}`,
+        '  set gfxpayload=keep',
+        `  linux ($iso_root)${vmlinuzPath} autoinstall ds=nocloud ---`,
+        `  initrd ($iso_root)${initrdPath}`,
+        '}',
+        ''
+      ].join('\n')
+
+      await fsPromises.mkdir(path.join(stageDir, 'boot', 'grub'), { recursive: true })
+      await fsPromises.mkdir(path.join(stageDir, 'EFI', 'BOOT'), { recursive: true })
+      await fsPromises.writeFile(path.join(stageDir, 'boot', 'grub', 'grub.cfg'), grubCfg, 'utf8')
+      await fsPromises.writeFile(path.join(stageDir, 'EFI', 'BOOT', 'grub.cfg'), grubCfg, 'utf8')
+
+      // 4. Build FAT16 UEFI System Partition carrying Ubuntu's grubx64.efi + grub.cfg
+      const grubEfiBuf = await fsPromises.readFile(grubEfiPath)
+      const grubCfgBuf = Buffer.from(grubCfg, 'utf8')
+      const efiImg = buildFat16EfiImage(
+        [
+          { path: 'EFI/BOOT/BOOTX64.EFI', data: grubEfiBuf },
+          { path: 'EFI/BOOT/grub.cfg', data: grubCfgBuf },
+          { path: 'boot/grub/grub.cfg', data: grubCfgBuf }
+        ],
+        'CIDATA'
+      )
+      await fsPromises.writeFile(path.join(stageDir, 'efiboot.img'), efiImg)
+
+      // 5. Build tiny UEFI-bootable CIDATA seed ISO in <0.4s
+      await this.executeCommand([
+        'xorriso', '-as', 'mkisofs',
+        '-J', '-R', '-l',
+        '-V', 'CIDATA',
+        '-e', 'efiboot.img',
+        '-no-emul-boot',
+        '-o', newIsoPath,
+        stageDir
+      ])
+
+      await this.cleanup(stageDir)
+      this.debug.info(`[UBUNTU-SEED] Generated secondary CIDATA seed ISO: ${newIsoPath} (zero base-ISO repack)`)
+      return newIsoPath
+    } catch (err) {
+      if (stageDir) await this.cleanup(stageDir)
+      throw err
     }
   }
 

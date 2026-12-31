@@ -616,6 +616,17 @@ export class UnattendedWindowsManager extends UnattendedManagerBase {
   private getFirstLogonCommands (): SynchronousCommandEntry[] {
     const isHeliosWddm = this.gpuDriverMode === 'helios-wddm'
     let commands: SynchronousCommandEntry[] = [
+      ...(this.secondarySeedMode
+        ? [
+            {
+              $: { 'wcm:action': 'add' as const },
+              Order: 1,
+              Description: 'Stage Infinibay seed scripts, Helios drivers, and InfiniService from secondary ISO',
+              RequiresUserInput: false,
+              CommandLine: 'cmd /c for %d in (D E F G H I) do if exist %d:\\INFINIBAY_SEED.tag (xcopy /E /I /Y %d:\\Setup C:\\Windows\\Setup)'
+            }
+          ]
+        : []),
       {
         $: { 'wcm:action': 'add' },
         Description: 'Control Panel View',
@@ -644,7 +655,7 @@ export class UnattendedWindowsManager extends UnattendedManagerBase {
         RequiresUserInput: false,
         CommandLine: this.registerOemScript('install-virtio-drivers.ps1', [
           '$ErrorActionPreference = "Continue"',
-          'foreach ($d in @("D","E","F","G")) {',
+          'foreach ($d in @("D","E","F","G","H")) {',
           '  if (Test-Path "$d`:\\vioinput") {',
           '    # Install all VirtIO drivers deterministically via pnputil (including viogpudo WDDM 2D GPU).',
           '    # Trust the Red Hat VirtIO Authenticode signing cert so pnputil /install succeeds unattended',
@@ -837,16 +848,25 @@ export class UnattendedWindowsManager extends UnattendedManagerBase {
     // installers, which resolve the gateway the same way. See downloadViaGateway().
     const fallbackHost = process.env.APP_HOST || 'localhost'
 
-    // PowerShell OEM script that waits for the default gateway (department bridge IP,
-    // where the backend binds :PORT), falls back to fallbackHost if still absent, and
-    // downloads `path` to `outFile` with up to 5 retry attempts + backoff.
+    // PowerShell OEM script that first checks local staged InfiniService files on
+    // C:\Windows\Setup\InfiniService\ (from the secondary seed ISO — zero HTTP stall),
+    // then falls back to downloading from the default gateway (department bridge IP)
+    // using $ProgressPreference='SilentlyContinue' + native curl.exe / WebClient
+    // (avoiding the PowerShell 5.1 Invoke-WebRequest console progress-bar deadlock).
     const downloadViaGateway = (urlPath: string, outFile: string): string => {
       const safeKey = urlPath.replace(/[^a-z0-9_-]/gi, '_')
       const safeOut = outFile.replace(/'/g, "''")
       const safeFallback = fallbackHost.replace(/'/g, "''")
+      const localFileName = urlPath === 'binary' ? 'infinibay-agent.exe' : 'install-windows.ps1'
       const scriptLines = [
         '$ErrorActionPreference = "Stop"',
+        '$ProgressPreference = "SilentlyContinue"',
         `$outFile = '${safeOut}'`,
+        `$localStaged = 'C:\\Windows\\Setup\\InfiniService\\${localFileName}'`,
+        'if ((Test-Path $localStaged) -and ((Get-Item $localStaged).Length -gt 0)) {',
+        '  Copy-Item -Path $localStaged -Destination $outFile -Force',
+        '  exit 0',
+        '}',
         `$fallbackHost = '${safeFallback}'`,
         '$gw = $null',
         'for ($w = 1; $w -le 15; $w++) {',
@@ -860,7 +880,13 @@ export class UnattendedWindowsManager extends UnattendedManagerBase {
         '$delaySec = 3',
         'for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {',
         '  try {',
-        '    Invoke-WebRequest -UseBasicParsing -Uri $uri -OutFile $outFile -TimeoutSec 120',
+        '    $curlExe = "$env:SystemRoot\\System32\\curl.exe"',
+        '    if (Test-Path $curlExe) {',
+        '      & $curlExe -fsSL --connect-timeout 15 --max-time 90 -o $outFile $uri',
+        '    } else {',
+        '      $wc = New-Object System.Net.WebClient',
+        '      $wc.DownloadFile($uri, $outFile)',
+        '    }',
         '    if ((Test-Path $outFile) -and ((Get-Item $outFile).Length -gt 0)) { exit 0 }',
         '  } catch {',
         '    if ($attempt -lt $maxAttempts) {',
@@ -1228,12 +1254,19 @@ export class UnattendedWindowsManager extends UnattendedManagerBase {
               //   when forcefully loaded during WinPE wpeinit.exe (WinPE uses BasicDisplay/GOP).
               // - ivshmem.sys maps the 2 GiB Helios BAR2 as MmNonCached, exhausting WinPE PTEs.
               // Full Windows installs viogpudo, vioinput, ivshmem, etc. cleanly on FirstLogon.
-            ].map((driverDir, idx) => ({
+            ].flatMap((driverDir) =>
+              // Scan D:, E:, F: so virtio-win.iso is always found whether mounted as cdrom1
+              // (legacy repack) or cdrom2 (secondary seed ISO + untouched windows11.iso).
+              ['D', 'E', 'F'].map((driveLetter) => ({
+                driverDir,
+                driveLetter
+              }))
+            ).map(({ driverDir, driveLetter }, idx) => ({
               $: {
                 'wcm:action': 'add',
                 'wcm:keyValue': String(idx + 1)
               },
-              Path: `E:\\${driverDir}\\${this.version >= 11 ? 'w11' : 'w10'}\\amd64`,
+              Path: `${driveLetter}:\\${driverDir}\\${this.version >= 11 ? 'w11' : 'w10'}\\amd64`,
               Credentials: {
                 Domain: '',
                 Username: '',
@@ -1350,25 +1383,34 @@ export class UnattendedWindowsManager extends UnattendedManagerBase {
           // offline OOBE and report specialize progress to Infinibay Install Logs.
           RunSynchronous: {
             RunSynchronousCommand: [
+              ...(this.secondarySeedMode
+                ? [
+                    {
+                      $: { 'wcm:action': 'add' },
+                      Order: 1,
+                      Path: 'cmd /c for %d in (D E F G H I) do if exist %d:\\INFINIBAY_SEED.tag (xcopy /E /I /Y %d:\\Setup C:\\Windows\\Setup)'
+                    }
+                  ]
+                : []),
               {
                 $: {
                   'wcm:action': 'add'
                 },
-                Order: 1,
+                Order: this.secondarySeedMode ? 2 : 1,
                 Path: 'reg add "HKLM\\SYSTEM\\CurrentControlSet\\Control\\TimeZoneInformation" /v RealTimeIsUniversal /t REG_DWORD /d 1 /f'
               },
               {
                 $: {
                   'wcm:action': 'add'
                 },
-                Order: 2,
+                Order: this.secondarySeedMode ? 3 : 2,
                 Path: 'reg add "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\OOBE" /v BypassNRO /t REG_DWORD /d 1 /f'
               },
               {
                 $: {
                   'wcm:action': 'add'
                 },
-                Order: 3,
+                Order: this.secondarySeedMode ? 4 : 3,
                 // Enable Windows test-signing during specialize (before the reboot into FirstLogon)
                 // so custom Write-Back helios_shm.sys loads immediately at FirstLogon without an
                 // extra reboot. Fails harmlessly if Secure Boot is enabled.
@@ -1378,9 +1420,9 @@ export class UnattendedWindowsManager extends UnattendedManagerBase {
                 ? [
                     {
                       $: { 'wcm:action': 'add' },
-                      Order: 4,
+                      Order: this.secondarySeedMode ? 5 : 4,
                       Path: this.createInstallLogCommand(
-                        4,
+                        this.secondarySeedMode ? 5 : 4,
                         'Report specialize phase',
                         'specialize',
                         'Windows specialize phase running (drivers, UTC clock, and OOBE prep)',
@@ -1503,14 +1545,115 @@ export class UnattendedWindowsManager extends UnattendedManagerBase {
     return response
   }
 
+  private resolveWindowsAgentFiles (): { binary: string; script: string } | null {
+    const baseDir = process.env.INFINIBAY_BASE_DIR ?? '/opt/infinibay'
+    const dirs = [
+      path.join(baseDir, 'agent'),
+      '/usr/local/share/infinibay/agent',
+      path.join(baseDir, 'infiniservice')
+    ]
+    for (const dir of dirs) {
+      const script = path.join(dir, 'install', 'install-windows.ps1')
+      const binCandidates = [
+        path.join(dir, 'binaries', 'windows', 'infinibay-agent.exe'),
+        path.join(dir, 'binaries', 'windows', 'infiniservice.exe')
+      ]
+      const binary = binCandidates.find(b => fs.existsSync(b) && fs.statSync(b).size > 0)
+      if (binary && fs.existsSync(script) && fs.statSync(script).size > 0) {
+        return { binary, script }
+      }
+    }
+    return null
+  }
+
   /**
-   * Creates a new ISO image from the specified extracted directory.
+   * Builds a tiny (~35–95 MB, <0.3s) secondary unattended data seed ISO (`cdrom1`)
+   * containing `INFINIBAY_SEED.tag`, `autounattend.xml`, OEM scripts, Helios WDDM 2.x
+   * guest bundle, and InfiniService — leaving the multi-GB `windows11.iso` completely
+   * untouched and mounted read-only as `cdrom0` (`baseIsoFirst = true`).
    *
-   * @param {string} newIsoPath - The path where the new ISO image should be saved.
-   * @param {string} extractDir - The path of the directory from which to create the new ISO image.
-   * @throws {Error} If the extraction directory does not exist.
-   * @returns {Promise<void>} A Promise that resolves when the ISO image is created and the extracted directory is removed.
+   * Mounting untouched `windows11.iso` on `cdrom0` avoids Microsoft `cdboot.efi`
+   * `EFI_NO_MAPPING` conflicts caused by a second El Torito `CDROM(0x0)` partition,
+   * preserves Secure Boot compatibility, and lets Windows Setup auto-discover
+   * `\autounattend.xml` on `cdrom1` natively.
    */
+  public override async generateNewImage (): Promise<string> {
+    if (!this.isoPath) {
+      throw new Error('No ISO path specified')
+    }
+    if (process.env.INFINIBAY_DISABLE_SECONDARY_SEED_ISO === '1') {
+      this.secondarySeedMode = false
+      this.baseIsoFirst = false
+      return super.generateNewImage()
+    }
+
+    this.secondarySeedMode = true
+    this.baseIsoFirst = true
+    let stageDir: string | null = null
+    try {
+      const configContent = await this.generateConfig()
+      const validation = await this.validateConfig(configContent)
+      if (!validation.valid) {
+        throw new Error(`Configuration validation failed: ${validation.errors.join('; ')}`)
+      }
+
+      const baseDir = process.env.INFINIBAY_BASE_DIR ?? '/opt/infinibay'
+      const tempIsoDir = process.env.INFINIBAY_ISO_TEMP_DIR ?? path.join(baseDir, 'iso', 'temp')
+      const outputDir = this.validatePath(tempIsoDir, '/opt/infinibay/iso/temp')
+      const newIsoPath = path.join(outputDir, this.generateRandomFileName())
+
+      stageDir = await fs.promises.mkdtemp(path.join(require('os').tmpdir(), 'infinibay_win_seed_'))
+
+      // 1. Seed marker + autounattend.xml at root (auto-discovered by Windows Setup across all CD-ROMs)
+      await fs.promises.writeFile(path.join(stageDir, 'INFINIBAY_SEED.tag'), `vm=${this.vmId}\n`, 'utf8')
+      await fs.promises.writeFile(path.join(stageDir, 'autounattend.xml'), configContent, 'utf8')
+
+      // 2. Stage OEM scripts into /Setup/Scripts/
+      if (this.oemScripts.size > 0) {
+        const scriptsDir = path.join(stageDir, 'Setup', 'Scripts')
+        await fs.promises.mkdir(scriptsDir, { recursive: true })
+        for (const [scriptName, scriptBody] of this.oemScripts.entries()) {
+          await fs.promises.writeFile(path.join(scriptsDir, scriptName), scriptBody, 'utf8')
+        }
+      }
+
+      // 3. Stage Helios Windows guest bundle into /Setup/Helios/
+      const heliosBundleSrc = path.join(baseDir, 'helios-guest-win')
+      if (fs.existsSync(path.join(heliosBundleSrc, 'install-helios-guest.ps1'))) {
+        const heliosDst = path.join(stageDir, 'Setup', 'Helios')
+        await fs.promises.mkdir(heliosDst, { recursive: true })
+        await fs.promises.cp(heliosBundleSrc, heliosDst, { recursive: true, force: true })
+      }
+
+      // 4. Stage InfiniService locally into /Setup/InfiniService/ (zero HTTP download stall)
+      const agentFiles = this.resolveWindowsAgentFiles()
+      if (agentFiles) {
+        const agentDst = path.join(stageDir, 'Setup', 'InfiniService')
+        await fs.promises.mkdir(agentDst, { recursive: true })
+        await fs.promises.copyFile(agentFiles.binary, path.join(agentDst, 'infinibay-agent.exe'))
+        await fs.promises.copyFile(agentFiles.script, path.join(agentDst, 'install-windows.ps1'))
+      }
+
+      // 5. Build plain ISO9660+Joliet data seed ISO (intentionally NO El Torito boot image
+      //    so untouched windows11.iso on cdrom0 is the sole Boot0001 El Torito volume).
+      await this.executeCommand([
+        'xorriso', '-as', 'mkisofs',
+        '-iso-level', '4',
+        '-J', '-R', '-l',
+        '-V', 'INFINIBAY',
+        '-o', newIsoPath,
+        stageDir
+      ])
+
+      await this.cleanup(stageDir)
+      this.debug.info(`[WIN-SEED] Generated secondary Windows data seed ISO: ${newIsoPath} (untouched base ISO on cdrom0)`)
+      return newIsoPath
+    } catch (err) {
+      if (stageDir) await this.cleanup(stageDir)
+      throw err
+    }
+  }
+
   protected override async addAutonistallConfigFile (
     content: string,
     extractDir: string,

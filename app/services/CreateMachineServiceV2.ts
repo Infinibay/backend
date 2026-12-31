@@ -57,8 +57,108 @@ import {
   DEFAULT_VM_VRAM_MIN_MB,
   DEFAULT_VM_VRAM_MAX_MB
 } from '@services/gpu/GpuPoolManager'
+import * as net from 'net'
 import { notifyHostDaemonAttach } from '@services/console/InfiniGpuSessionManager'
 import { appendInstallLog } from '@services/installLogs/InstallLogService'
+
+/**
+ * Resolves CD-ROM mount order for unattended OS installs:
+ * - Windows secondary seed (`baseIsoFirst = true`): untouched signed base ISO on `cdrom0`
+ *   (so Microsoft `cdboot.efi` never hits `EFI_NO_MAPPING`), plain data seed ISO on `cdrom1`,
+ *   and schedules HyperionCtl PS/2 Enter boot-prompt acknowledgement.
+ * - Ubuntu / Fedora secondary seed (`baseIsoFirst = false`): tiny UEFI GRUB seed ISO on `cdrom0`,
+ *   untouched base OS ISO on `cdrom1`.
+ * - Legacy repacked ISO (`secondarySeedMode = false`): repacked ISO on `cdrom0`, no extra CD-ROM.
+ */
+export function resolveUnattendedCdromLayout (
+  baseIsoPath: string,
+  generatedIso: string,
+  secondarySeedMode: boolean,
+  baseIsoFirst: boolean
+): { isoPath: string; extraCdroms: string[]; windowsBootPromptAckNeeded: boolean } {
+  if (secondarySeedMode && baseIsoPath && generatedIso !== baseIsoPath) {
+    if (baseIsoFirst) {
+      return {
+        isoPath: baseIsoPath,
+        extraCdroms: [generatedIso],
+        windowsBootPromptAckNeeded: true
+      }
+    }
+    return {
+      isoPath: generatedIso,
+      extraCdroms: [baseIsoPath],
+      windowsBootPromptAckNeeded: false
+    }
+  }
+  return {
+    isoPath: generatedIso,
+    extraCdroms: [],
+    windowsBootPromptAckNeeded: false
+  }
+}
+
+/**
+ * Builds the HyperionCtl NDJSON RPC frames to press and release PS/2 Enter
+ * (XT scancode 0x1C = 28) in order to acknowledge Microsoft's "Press any key
+ * to boot from CD or DVD..." UEFI prompt on an untouched Windows ISO (`cdrom0`).
+ */
+export function buildWindowsBootAckRpcFrames (seq: number): [string, string] {
+  const press = JSON.stringify({
+    id: `win-boot-ack-${seq}-down`,
+    op: 'vm.inject_input',
+    kind: 'key',
+    scancode: 28,
+    pressed: true
+  }) + '\n'
+  const release = JSON.stringify({
+    id: `win-boot-ack-${seq}-up`,
+    op: 'vm.inject_input',
+    kind: 'key',
+    scancode: 28,
+    pressed: false
+  }) + '\n'
+  return [press, release]
+}
+
+/**
+ * Non-blocking pulse of PS/2 Enter over HyperionCtl during the initial ~7s UEFI
+ * CD-ROM boot window so untouched Microsoft Windows ISOs pass the "Press any key
+ * to boot from CD or DVD..." prompt automatically with zero ISO repacking.
+ */
+function scheduleWindowsBootPromptAck (ctlSocketPath: string, machineId: string, log: Logger): void {
+  const pulseDelaysMs = [1200, 2000, 2800, 3600, 4400, 5200, 6200]
+  const sendOnePulse = (seq: number): void => {
+    try {
+      if (!fs.existsSync(ctlSocketPath)) return
+      const [pressFrame, releaseFrame] = buildWindowsBootAckRpcFrames(seq)
+      const sock = net.createConnection(ctlSocketPath)
+      sock.setTimeout(1000)
+      sock.on('error', () => { sock.destroy() })
+      sock.on('timeout', () => { sock.destroy() })
+      sock.on('connect', () => {
+        sock.write(pressFrame)
+        const relTimer = setTimeout(() => {
+          try {
+            if (!sock.destroyed) {
+              sock.write(releaseFrame)
+              sock.end()
+            }
+          } catch {
+            sock.destroy()
+          }
+        }, 45)
+        relTimer.unref()
+      })
+    } catch (err: any) {
+      log.debug(`[win-boot-ack] pulse ${seq} skipped for ${machineId}: ${err?.message ?? err}`)
+    }
+  }
+
+  for (let i = 0; i < pulseDelaysMs.length; i++) {
+    const timer = setTimeout(() => sendOnePulse(i + 1), pulseDelaysMs[i])
+    timer.unref()
+  }
+}
 
 const ALLOWED_GPU_VENDORS = [
   'NVIDIA Corporation',
@@ -89,6 +189,9 @@ export class CreateMachineServiceV2 {
   // buildVMConfig so rollback can delete it by exact path on failure — the random
   // generated filenames have no vmId prefix to scan for.
   private generatedIsoPath?: string
+  // True when Windows is booting an untouched base ISO on cdrom0 with a plain
+  // secondary seed ISO on cdrom1 (requires Hyperion PS/2 Enter ack during UEFI boot).
+  private windowsBootPromptAckNeeded: boolean = false
 
   private dispatcher: NodeDispatcher
 
@@ -313,6 +416,11 @@ export class CreateMachineServiceV2 {
           vmConfig.gpuRenderNode ?? null,
           result.qmpSocketPath
         )
+      }
+
+      if (this.windowsBootPromptAckNeeded && result.qmpSocketPath && hypervisor === 'hyperion') {
+        this.debug.info(`[win-boot-ack] Scheduling PS/2 Enter ack on ${result.qmpSocketPath} for untouched Windows ISO on cdrom0`)
+        scheduleWindowsBootPromptAck(result.qmpSocketPath, machine.id, this.debug)
       }
 
       currentPhase = 'ready'
@@ -613,6 +721,7 @@ export class CreateMachineServiceV2 {
     // ISO + unattended pipeline — skipped when linked-clone fast path is
     // active (the OS is already inside the base disk).
     let isoPath: string | undefined
+    const extraCdroms: string[] = []
     let virtioDriversIso: string | undefined
 
     if (useLinkedClone) {
@@ -670,19 +779,30 @@ export class CreateMachineServiceV2 {
         })
         unattendedManager.isoPath = baseIsoPath
         try {
-          isoPath = await unattendedManager.generateNewImage()
-          this.debug.debug(`Generated unattended ISO: ${isoPath}`)
+          const generatedIso = await unattendedManager.generateNewImage()
+          const cdromLayout = resolveUnattendedCdromLayout(
+            baseIsoPath,
+            generatedIso,
+            unattendedManager.secondarySeedMode,
+            unattendedManager.baseIsoFirst
+          )
+          isoPath = cdromLayout.isoPath
+          extraCdroms.push(...cdromLayout.extraCdroms)
+          this.windowsBootPromptAckNeeded = cdromLayout.windowsBootPromptAckNeeded
+          this.debug.debug(`Generated unattended ISO: ${generatedIso} (secondarySeedMode=${unattendedManager.secondarySeedMode}, baseIsoFirst=${unattendedManager.baseIsoFirst})`)
           await appendInstallLog({
             machineId: machine.id,
             phase: 'iso_generation',
             level: 'info',
             source: 'host',
-            message: `Unattended ISO generated: ${path.basename(isoPath)}`
+            message: unattendedManager.secondarySeedMode
+              ? `Unattended seed ISO generated: ${path.basename(generatedIso)} (base ISO ${path.basename(baseIsoPath)} mounted read-only)`
+              : `Unattended ISO generated: ${path.basename(generatedIso)}`
           })
           // Only a freshly-generated temp ISO (distinct from the base) should be
           // deleted on rollback; the base ISO is shared and must be preserved.
-          if (isoPath && isoPath !== baseIsoPath) {
-            this.generatedIsoPath = isoPath
+          if (generatedIso && generatedIso !== baseIsoPath) {
+            this.generatedIsoPath = generatedIso
           }
         } catch (error: any) {
           const reason = error?.message ?? String(error)
@@ -785,8 +905,11 @@ export class CreateMachineServiceV2 {
       // UEFI for modern OS
       uefiFirmware: this.getUefiFirmwarePath(effectiveOs),
 
-      // ISO for installation (either base ISO or generated unattended ISO)
+      // ISO for installation (either base ISO or generated unattended ISO / secondary seed ISO)
       isoPath,
+
+      // Additional read-only CD-ROMs (e.g. untouched base OS ISO when isoPath is a secondary seed ISO)
+      ...(extraCdroms.length > 0 ? { extraCdroms } : {}),
 
       // VirtIO drivers for Windows
       virtioDriversIso: virtioDriversIso && fs.existsSync(virtioDriversIso)

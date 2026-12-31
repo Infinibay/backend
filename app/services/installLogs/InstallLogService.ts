@@ -227,6 +227,52 @@ function redactLogSecrets (text: string): string {
     .replace(/(Authorization:\s*Bearer\s+)[^\s'"`]+/gi, '$1[REDACTED]')
 }
 
+/**
+ * Determines whether an incoming installation log event represents a genuine
+ * post-install completion inside the installed OS (safe to mark
+ * `setupComplete = true` and eject installation CD-ROMs).
+ *
+ * IMPORTANT: Never treat Ubuntu Subiquity / Curtin live-installer shutdown
+ * events (`subiquity/Shutdown/shutdown`, `source === 'curtin'`, etc.) as
+ * terminal completion! Those webhooks fire BEFORE `systemd` executes
+ * `/lib/systemd/systemd-shutdown` from the Live CD SquashFS; ejecting the
+ * CD-ROM immediately causes SquashFS `-EIO` ("Failed to execute shutdown
+ * binary") and hard-freezes the VM before reboot. For Linux OSes (Ubuntu,
+ * Fedora), `setupComplete = true` + `ejectAllCdroms()` are triggered cleanly
+ * by `MetricsHandler` once the newly installed OS boots and InfiniService
+ * handshakes over HyperBus.
+ */
+export function shouldMarkSetupCompleteFromInstallLog (
+  phase: string,
+  level: InstallLogLevel,
+  source: string,
+  message: string
+): boolean {
+  if (level === 'error') return false
+
+  const normalizedPhase = phase.trim().toLowerCase()
+  const normalizedSource = source.trim().toLowerCase()
+
+  if (
+    normalizedPhase === 'post_install_complete' ||
+    normalizedPhase.startsWith('subiquity/') ||
+    normalizedPhase.startsWith('curtin/') ||
+    normalizedSource === 'curtin'
+  ) {
+    return false
+  }
+
+  return (
+    normalizedPhase === 'install_complete' ||
+    normalizedPhase === 'complete' ||
+    ((normalizedSource === 'guest' ||
+      normalizedSource === 'windows' ||
+      normalizedSource === 'ubuntu' ||
+      normalizedSource === 'fedora') &&
+      /\b(?:install(?:ation)?|setup)\s+complete(?:d)?\b/i.test(message))
+  )
+}
+
 export async function appendInstallLog (input: AppendInstallLogInput): Promise<void> {
   if (!input.machineId) return
 
@@ -250,24 +296,10 @@ export async function appendInstallLog (input: AppendInstallLogInput): Promise<v
       }
     })
 
-    // Auto-transition MachineConfiguration.setupComplete = true when the guest OS
-    // installer reports successful completion / reboot (e.g. Ubuntu Subiquity shutdown
-    // or Windows unattended completion) so the UI switches from "Starting / Installing…"
-    // to "Running" immediately. Exclude `post_install_complete` so Ubuntu/Fedora
-    // chroot post-install scripts do not prematurely mark setupComplete or eject
-    // CD-ROMs before the guest finishes rebooting.
-    const normalizedPhase = phase.toLowerCase()
-    const isTerminalInstallSuccess =
-      level !== 'error' &&
-      normalizedPhase !== 'post_install_complete' &&
-      (
-        (normalizedPhase.includes('subiquity/shutdown/shutdown') && message.includes('SUCCESS')) ||
-        normalizedPhase === 'install_complete' ||
-        normalizedPhase === 'complete' ||
-        ((source === 'guest' || source === 'windows' || source === 'ubuntu' || source === 'fedora') &&
-          /\b(?:install(?:ation)?|setup)\s+complete(?:d)?\b/i.test(message))
-      )
-    if (isTerminalInstallSuccess) {
+    // Auto-transition MachineConfiguration.setupComplete = true only when the
+    // installed guest OS itself reports terminal completion (never during a
+    // Live-CD shutdown webhook while SquashFS is still mounted!).
+    if (shouldMarkSetupCompleteFromInstallLog(phase, level, source, message)) {
       const updated = await prisma.machineConfiguration.updateMany({
         where: { machineId: input.machineId, setupComplete: { not: true } },
         data: { setupComplete: true }

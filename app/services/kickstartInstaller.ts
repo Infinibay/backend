@@ -1,5 +1,6 @@
 import { Application } from '@prisma/client'
 import * as fs from 'fs'
+import * as os from 'os'
 import * as path from 'path'
 import { Eta } from 'eta'
 
@@ -8,6 +9,7 @@ import { type OsProfile } from './install/osProfiles'
 import { assertValidAutoinstallUsername } from './install/usernameValidation'
 import { deriveVmSecret } from './socket-watcher/AgentMessageSigner'
 import { buildInstallLogUrl } from './installLogs/InstallLogService'
+import { buildFat16EfiImage } from './install/efiFatBuilder'
 
 /**
  * KickstartInstaller is a class that extends UnattendedManagerBase.
@@ -856,6 +858,115 @@ echo "=== Helios first-boot installer configured ==="
     }
 
     return args
+  }
+
+  /**
+   * Builds a tiny (~14 MB, <0.4s) UEFI-bootable secondary Kickstart seed ISO labeled
+   * `OEMDRV` (`cdrom0`) containing Fedora's extracted `grubx64.efi`, a 6-line GRUB
+   * chainloader (`search --file /images/pxeboot/vmlinuz` -> `inst.ks=hd:LABEL=OEMDRV:/ks.cfg`),
+   * and `/ks.cfg` — leaving the multi-GB `fedora.iso` untouched and mounted read-only
+   * as `cdrom1`. Falls back to legacy full ISO repack if `grubx64.efi` cannot be extracted.
+   */
+  public override async generateNewImage (): Promise<string> {
+    if (!this.isoPath) {
+      throw new Error('No ISO path specified')
+    }
+    if (process.env.INFINIBAY_DISABLE_SECONDARY_SEED_ISO === '1') {
+      this.secondarySeedMode = false
+      return super.generateNewImage()
+    }
+
+    const cacheDir = this.resolveBootCacheDir(this.isoPath)
+    const grubEfiPath = path.join(cacheDir, 'grubx64.efi')
+    const extractedGrub =
+      await this.extractIsoSingleFile(this.isoPath, '/EFI/BOOT/grubx64.efi', grubEfiPath) ||
+      await this.extractIsoSingleFile(this.isoPath, '/EFI/boot/grubx64.efi', grubEfiPath)
+
+    if (!extractedGrub) {
+      this.debug.warn('[FEDORA-SEED] Could not extract grubx64.efi from base ISO; falling back to legacy full repack')
+      this.secondarySeedMode = false
+      return super.generateNewImage()
+    }
+
+    // Read Volume ID from untouched Fedora ISO without extracting it
+    let volumeId: string | undefined
+    try {
+      const volIdOutput = await this.executeCommand(['isoinfo', '-d', '-i', this.isoPath]) as string
+      const match = volIdOutput.match(/^Volume id:\s*(.*)$/m)
+      if (match && match[1]?.trim()) {
+        volumeId = match[1].trim()
+      }
+    } catch {
+      // fall back to cdrom stage2
+    }
+
+    this.secondarySeedMode = true
+    let stageDir: string | null = null
+    try {
+      const configContent = await this.generateConfig()
+      const validation = await this.validateConfig(configContent)
+      if (!validation.valid) {
+        throw new Error(`Configuration validation failed: ${validation.errors.join('; ')}`)
+      }
+
+      const baseDir = process.env.INFINIBAY_BASE_DIR ?? '/opt/infinibay'
+      const tempIsoDir = process.env.INFINIBAY_ISO_TEMP_DIR ?? path.join(baseDir, 'iso', 'temp')
+      const outputDir = this.validatePath(tempIsoDir, '/opt/infinibay/iso/temp')
+      const newIsoPath = path.join(outputDir, this.generateRandomFileName())
+
+      stageDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'infinibay_fedora_seed_'))
+
+      // 1. Write ks.cfg to root of OEMDRV seed ISO (auto-discovered natively by Anaconda)
+      await fs.promises.writeFile(path.join(stageDir, 'ks.cfg'), configContent, 'utf8')
+
+      // 2. Minimal GRUB2 config locating untouched fedora.iso (cdrom1) via /images/pxeboot/vmlinuz
+      const stage2Arg = volumeId ? `inst.stage2=hd:LABEL=${volumeId}` : 'inst.stage2=cdrom'
+      const grubCfg = [
+        '# Infinibay secondary seed GRUB chainloader (zero base-ISO repack)',
+        'set timeout=0',
+        'set default=0',
+        'menuentry "Automatic Install Fedora" {',
+        '  search --no-floppy --file --set=iso_root /images/pxeboot/vmlinuz',
+        `  linux ($iso_root)/images/pxeboot/vmlinuz ${stage2Arg} inst.ks=hd:LABEL=OEMDRV:/ks.cfg quiet`,
+        '  initrd ($iso_root)/images/pxeboot/initrd.img',
+        '}',
+        ''
+      ].join('\n')
+
+      await fs.promises.mkdir(path.join(stageDir, 'EFI', 'BOOT'), { recursive: true })
+      await fs.promises.writeFile(path.join(stageDir, 'EFI', 'BOOT', 'grub.cfg'), grubCfg, 'utf8')
+      await fs.promises.writeFile(path.join(stageDir, 'EFI', 'BOOT', 'BOOT.conf'), grubCfg, 'utf8')
+
+      // 3. Build FAT16 UEFI System Partition carrying Fedora's grubx64.efi + EFI/BOOT/grub.cfg
+      const grubEfiBuf = await fs.promises.readFile(grubEfiPath)
+      const grubCfgBuf = Buffer.from(grubCfg, 'utf8')
+      const efiImg = buildFat16EfiImage(
+        [
+          { path: 'EFI/BOOT/BOOTX64.EFI', data: grubEfiBuf },
+          { path: 'EFI/BOOT/grub.cfg', data: grubCfgBuf }
+        ],
+        'OEMDRV'
+      )
+      await fs.promises.writeFile(path.join(stageDir, 'efiboot.img'), efiImg)
+
+      // 4. Build tiny UEFI-bootable OEMDRV seed ISO in <0.4s
+      await this.executeCommand([
+        'xorriso', '-as', 'mkisofs',
+        '-J', '-R', '-l',
+        '-V', 'OEMDRV',
+        '-e', 'efiboot.img',
+        '-no-emul-boot',
+        '-o', newIsoPath,
+        stageDir
+      ])
+
+      await this.cleanup(stageDir)
+      this.debug.info(`[FEDORA-SEED] Generated secondary OEMDRV seed ISO: ${newIsoPath} (zero base-ISO repack)`)
+      return newIsoPath
+    } catch (err) {
+      if (stageDir) await this.cleanup(stageDir)
+      throw err
+    }
   }
 
   /**

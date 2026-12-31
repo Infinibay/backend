@@ -15,6 +15,19 @@ export class UnattendedManagerBase {
 
   configFileName: string | null = null
   isoPath: string | null = null
+  /**
+   * When true, `generateNewImage()` produced a small secondary seed ISO instead
+   * of unpacking/repacking the multi-GB base OS ISO.
+   */
+  secondarySeedMode: boolean = false
+  /**
+   * When true (Windows), the untouched base OS ISO MUST be mounted as `cdrom0`
+   * (so OVMF boots Microsoft's signed `Boot0001` cleanly without a second
+   * El Torito `CDROM(0x0)` handle confusing `cdboot.efi`) and the plain data
+   * seed ISO is mounted as `cdrom1`. When false (Ubuntu/Fedora), the bootable
+   * GRUB seed ISO is mounted as `cdrom0` and the base OS ISO as `cdrom1`.
+   */
+  baseIsoFirst: boolean = false
 
   public async generateConfig (): Promise<string> {
     return ''
@@ -222,6 +235,46 @@ export class UnattendedManagerBase {
       // non-greedy inner match also redacts the nested <Key> (a real purchased
       // license key must never reach the logs).
       .replace(/(<ProductKey>)[\s\S]*?(<\/ProductKey>)/gi, '$1**redacted**$2')
+  }
+
+  /**
+   * Returns a deterministic per-ISO boot-cache directory keyed by filename, size,
+   * and mtime so small artifacts (e.g. grubx64.efi, install-sources.yaml) are
+   * extracted once from the base ISO instead of unpacking multi-GB media per VM.
+   */
+  protected resolveBootCacheDir (isoPath: string): string {
+    const baseDir = process.env.INFINIBAY_BASE_DIR ?? '/opt/infinibay'
+    const isoDir = process.env.INFINIBAY_ISO_DIR ?? path.join(baseDir, 'iso')
+    const stat = fs.statSync(isoPath)
+    const safeBase = path.basename(isoPath).replace(/[^A-Za-z0-9._-]/g, '_')
+    const key = `${safeBase}-${stat.size}-${Math.trunc(stat.mtimeMs)}`
+    const cacheDir = path.join(isoDir, '.boot-cache', key)
+    fs.mkdirSync(cacheDir, { recursive: true })
+    return cacheDir
+  }
+
+  /**
+   * Extracts a single small file from an ISO without unpacking the full image.
+   * Returns true if `outPath` exists and is non-empty after extraction.
+   */
+  protected async extractIsoSingleFile (isoPath: string, isoEntryPath: string, outPath: string): Promise<boolean> {
+    if (fs.existsSync(outPath) && fs.statSync(outPath).size > 0) {
+      return true
+    }
+    await fsPromises.mkdir(path.dirname(outPath), { recursive: true })
+    const tmpOut = `${outPath}.${randomUUID()}.tmp`
+    try {
+      await this.executeCommand([
+        'xorriso', '-osirrox', 'on', '-indev', isoPath, '-extract', isoEntryPath, tmpOut
+      ])
+      if (fs.existsSync(tmpOut) && fs.statSync(tmpOut).size > 0) {
+        await fsPromises.rename(tmpOut, outPath)
+        return true
+      }
+    } catch {
+      try { await fsPromises.unlink(tmpOut) } catch { /* ignore */ }
+    }
+    return false
   }
 
   /**
