@@ -95,7 +95,16 @@ export class VmEventManager extends BaseEventManager {
             }
           },
           configuration: {
-            select: { setupComplete: true }
+            select: {
+              setupComplete: true,
+              graphicProtocol: true,
+              gpuMode: true,
+              gpuVramMinMb: true,
+              gpuVramMaxMb: true,
+              gpuRenderNode: true,
+              assignedGpuBus: true,
+              lastError: true
+            }
           }
         }
       })

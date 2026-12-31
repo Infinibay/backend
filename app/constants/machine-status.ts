@@ -9,6 +9,7 @@
 export { MachineStatus } from '../graphql/resolvers/machine/type'
 
 export const OFF_STATUS = 'off' as const
+export const BUILDING_STATUS = 'building' as const
 export const STARTING_STATUS = 'starting' as const
 export const RUNNING_STATUS = 'running' as const
 export const SUSPENDED_STATUS = 'suspended' as const
@@ -55,6 +56,7 @@ export const ERROR_STATUS = 'error' as const
 
 export type MachineStatusValue =
   | typeof OFF_STATUS
+  | typeof BUILDING_STATUS
   | typeof STARTING_STATUS
   | typeof RUNNING_STATUS
   | typeof SUSPENDED_STATUS
@@ -74,6 +76,7 @@ export type MachineStatusValue =
 
 const ALL_STATUSES: MachineStatusValue[] = [
   OFF_STATUS,
+  BUILDING_STATUS,
   STARTING_STATUS,
   RUNNING_STATUS,
   SUSPENDED_STATUS,
@@ -141,5 +144,5 @@ export function isDiskOperationInProgress (status: string): boolean {
  * closed: power paths gate on this, not just isDiskOperationInProgress.
  */
 export function isPowerActionLocked (status: string): boolean {
-  return isDiskOperationInProgress(status) || status === MOVING_STATUS
+  return isDiskOperationInProgress(status) || status === MOVING_STATUS || status === BUILDING_STATUS
 }

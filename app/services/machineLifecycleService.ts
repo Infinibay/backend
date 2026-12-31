@@ -264,7 +264,7 @@ export class MachineLifecycleService {
           name: input.name,
           dnsHostname,
           userId: this.user?.id,
-          status: 'off',
+          status: 'building',
           os: input.os,
           templateId: template ? input.templateId : null,
           internalName,
@@ -937,6 +937,15 @@ export class MachineLifecycleService {
         } catch {
           // give up
         }
+      }
+
+      // Broadcast the failure so open Overview/Desktops pages immediately flip
+      // from 'building' to 'error' over WebSocket without requiring a manual reload.
+      try {
+        const eventManager = getEventManager()
+        await eventManager.dispatchEvent('vms', 'update', { id, status: 'error' })
+      } catch (eventError) {
+        this.debug.debug(`Failed to emit error update event for VM ${id}: ${String(eventError)}`)
       }
     }
   }

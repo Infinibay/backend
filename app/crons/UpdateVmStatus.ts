@@ -64,6 +64,7 @@ async function getVMStatuses (machineIds: string[]): Promise<Map<string, VMProbe
 // fallback cron must never override them or it would race the legitimate
 // transition path.
 const TRANSITIONAL_STATES = new Set([
+  'building',
   'starting',
   'updating_hardware',
   'powering_off_update'

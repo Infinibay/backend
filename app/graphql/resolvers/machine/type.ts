@@ -233,6 +233,7 @@ export enum MachineOrderByEnum {
 
 export enum MachineStatus {
     OFF = 'off',
+    BUILDING = 'building',
     STARTING = 'starting',
     RUNNING = 'running',
     SUSPENDED = 'suspended',
