@@ -68,6 +68,10 @@ export interface GpuBottleneckSignals {
   dxdiagD3dAccel?: string | null
   khronosRegOk?: boolean | null
   dxvkPresent?: boolean | null
+  defaultGpuAccelOk?: boolean | null
+  gpuAccelMode?: string | null
+  gpuAccelSoftwareFallback?: boolean | null
+  wddmAllowlistRestrictingDefaults?: boolean | null
 
   // Stage 2: Helios vGPU IPC, SHM & Sync Ring
   heliosActiveProbeMs?: number | null
@@ -276,6 +280,10 @@ export function analyzeGpuBottlenecks (signals: GpuBottleneckSignals): GpuBottle
     const wddmActiveSignal = boolOrNull(signals.wddmActive)
     const agentState = strOrNull(signals.heliosAgentState)
     const guestCaptureFps = finiteNum(signals.guestCaptureFps)
+    const defaultGpuAccelOk = boolOrNull(signals.defaultGpuAccelOk)
+    const gpuAccelMode = strOrNull(signals.gpuAccelMode)
+    const gpuAccelSoftwareFallback = boolOrNull(signals.gpuAccelSoftwareFallback)
+    const wddmAllowlistRestrict = boolOrNull(signals.wddmAllowlistRestrictingDefaults)
 
     const kmdDriverLower = kmdDriver?.toLowerCase() ?? ''
     const shmDriverLower = shmDriver?.toLowerCase() ?? ''
@@ -308,6 +316,28 @@ export function analyzeGpuBottlenecks (signals: GpuBottleneckSignals): GpuBottle
     if (unifiedWddmActive) metrics.unified_wddm_active = true
     if (agentState !== null) metrics.helios_agent_state = agentState
     if (guestCaptureFps !== null) metrics.guest_capture_fps = round1(guestCaptureFps)
+    if (defaultGpuAccelOk !== null) metrics.default_gpu_accel_ok = defaultGpuAccelOk
+    if (gpuAccelMode !== null) metrics.gpu_accel_mode = gpuAccelMode
+    if (gpuAccelSoftwareFallback !== null) metrics.gpu_accel_software_fallback = gpuAccelSoftwareFallback
+    if (wddmAllowlistRestrict !== null) metrics.wddm_allowlist_restricting_defaults = wddmAllowlistRestrict
+
+    if (gpuAccelSoftwareFallback === true || gpuAccelMode === 'software') {
+      metrics.software_rasterizer_fallback = true
+      return {
+        id: 'guest_api_routing',
+        name: 'Guest 3D API & Driver Routing',
+        component: 'guest_driver',
+        status: 'critical_bottleneck',
+        latencyMs: null,
+        budgetPct: 100,
+        estimatedFpsCeiling: null,
+        metrics,
+        finding: `Default zero-override GPU acceleration is inactive — guest is running on CPU software fallback (mode=${gpuAccelMode ?? 'software'}).`,
+        recommendation: isWindows
+          ? 'Switch to WDDM 2.x mode (gpuDriverMode=helios-wddm), run install-helios-guest.ps1 -WddmMode, and clear UmdAllowList so DWM and browsers run on Helios hardware.'
+          : 'Re-run install-helios-guest.sh to configure default Mesa Zink (GALLIUM_DRIVER=zink, LIBGL_KOPPER_DRI2=1), Helios Vulkan ICD, and browser GPU policies.'
+      }
+    }
 
     const wddmBasicDisplayFallback =
       kmdDriverLower === 'basicdisplay.sys' ||
@@ -453,6 +483,23 @@ export function analyzeGpuBottlenecks (signals: GpuBottleneckSignals): GpuBottle
       }
     }
 
+    if (unifiedWddmActive && (wddmAllowlistRestrict === true || defaultGpuAccelOk === false)) {
+      return {
+        id: 'guest_api_routing',
+        name: 'Guest 3D API & Driver Routing',
+        component: 'guest_driver',
+        status: 'watch',
+        latencyMs: null,
+        budgetPct: 40,
+        estimatedFpsCeiling: null,
+        metrics,
+        finding: wddmAllowlistRestrict === true
+          ? 'WDDM 2.x KMD is active, but UmdAllowList is restricting default DWM/browser hardware acceleration.'
+          : `WDDM 2.x KMD is active, but default zero-override GPU acceleration is incomplete (mode=${gpuAccelMode ?? 'helios-wddm2'}).`,
+        recommendation: 'Clear HKLM\\SOFTWARE\\Infinibay\\Helios\\UmdAllowList and verify all 6 signed WDDM UMD DLLs + Vulkan ICD.'
+      }
+    }
+
     if (unifiedWddmActive) {
       const umds: string[] = []
       if (umd11Loaded) umds.push('D3D11')
@@ -468,6 +515,23 @@ export function analyzeGpuBottlenecks (signals: GpuBottleneckSignals): GpuBottle
         estimatedFpsCeiling: null,
         metrics,
         finding: `Unified WDDM ${wddmVersion ?? '2.x'} KMD (helios_kmd.sys) + native UMD routing active (${umds.length > 0 ? umds.join('/') : 'KMD+BAR4'}, host_state=${hostState ?? 'ok'}, surfaces=${hprsActiveSurfaces ?? 0}).`
+      }
+    }
+
+    if (defaultGpuAccelOk === false && gpuAccelMode !== null && gpuAccelMode !== 'skipped' && gpuAccelMode !== 'unknown') {
+      return {
+        id: 'guest_api_routing',
+        name: 'Guest 3D API & Driver Routing',
+        component: 'guest_driver',
+        status: gpuAccelMode === 'unavailable' ? 'bottleneck' : 'watch',
+        latencyMs: null,
+        budgetPct: gpuAccelMode === 'unavailable' ? 75 : 40,
+        estimatedFpsCeiling: null,
+        metrics,
+        finding: `Default zero-override GPU acceleration is incomplete (mode=${gpuAccelMode}).`,
+        recommendation: isWindows
+          ? 'Switch to WDDM 2.x mode (gpuDriverMode=helios-wddm) and run install-helios-guest.ps1 -WddmMode.'
+          : 'Re-run install-helios-guest.sh to enable default Mesa Zink, EGL Kopper, and browser GPU policies.'
       }
     }
 
@@ -1376,6 +1440,7 @@ export function synthesizeGpuBottleneckFromChecks (
   const l4Cli = byId.get('L4-CLI-01')
   const l5Agt = byId.get('L5-AGT-01')
   const l5Off = byId.get('L5-OFFLINE-01')
+  const l5Gpu = byId.get('L5-GPU-01')
 
   const isRunning = vm.status.toLowerCase() === 'running'
   const sharedGpuTelem = options.sharedState?.hostGpuTelemetry
@@ -1460,6 +1525,18 @@ export function synthesizeGpuBottleneckFromChecks (
     dxvkPresent:
       boolOrNull(l5Off?.evidence.dxvk_present) ??
       boolOrNull(offChecks?.dxvk_present),
+    defaultGpuAccelOk:
+      boolOrNull(l5Gpu?.evidence.default_gpu_accel_ok) ??
+      boolOrNull(offChecks?.default_gpu_accel_ok),
+    gpuAccelMode:
+      strOrNull(l5Gpu?.evidence.gpu_accel_mode) ??
+      strOrNull(offChecks?.gpu_accel_mode),
+    gpuAccelSoftwareFallback:
+      boolOrNull(l5Gpu?.evidence.gpu_accel_software_fallback) ??
+      boolOrNull(offChecks?.gpu_accel_software_fallback),
+    wddmAllowlistRestrictingDefaults:
+      boolOrNull(l5Gpu?.evidence.wddm_allowlist_restricting_defaults) ??
+      boolOrNull(offChecks?.wddm_allowlist_restricting_defaults),
 
     // Stage 2
     heliosActiveProbeMs: finiteNum(l3E2e?.evidence.probe_duration_ms),
@@ -2025,6 +2102,10 @@ export async function profileGpuBottlenecks (
     dxdiagD3dAccel: strOrNull(offChecks?.dxdiag_d3d_accel),
     khronosRegOk: boolOrNull(offChecks?.khronos_reg_ok),
     dxvkPresent: boolOrNull(offChecks?.dxvk_present),
+    defaultGpuAccelOk: boolOrNull(offChecks?.default_gpu_accel_ok),
+    gpuAccelMode: strOrNull(offChecks?.gpu_accel_mode),
+    gpuAccelSoftwareFallback: boolOrNull(offChecks?.gpu_accel_software_fallback),
+    wddmAllowlistRestrictingDefaults: boolOrNull(offChecks?.wddm_allowlist_restricting_defaults),
 
     // Stage 2
     heliosActiveProbeMs,

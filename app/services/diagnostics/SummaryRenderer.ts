@@ -95,6 +95,17 @@ export class SummaryRenderer {
       `Hypervisor \`${subject.hypervisor}\` · \`${subject.vcpuCount} vCPU / ${subject.ramGb} GiB RAM\` · ` +
       `GPU \`${subject.gpuMode}\` · Protocol \`${subject.graphicProtocol}\` · Debug Mode: \`${debugStr}\``
     )
+    const l5Layer = layers.find(l => l.layer === 'L5')
+    const l5GpuCheck = l5Layer?.checks.find(c => c.id === 'L5-GPU-01')
+    if (l5GpuCheck) {
+      const accelMode = typeof l5GpuCheck.evidence.gpu_accel_mode === 'string'
+        ? l5GpuCheck.evidence.gpu_accel_mode
+        : 'unknown'
+      lines.push(
+        `**Default GPU Acceleration (\`L5-GPU-01\`):** \`${statusBadge(l5GpuCheck.status)}\` · ` +
+        `Mode \`${accelMode}\` — ${l5GpuCheck.summary}`
+      )
+    }
     lines.push('')
     lines.push('---')
     lines.push('')

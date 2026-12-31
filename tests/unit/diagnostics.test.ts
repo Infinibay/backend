@@ -23,7 +23,7 @@ import {
   GPU_FRAME_BUDGET_MS,
   synthesizeGpuBottleneckFromChecks
 } from '@services/diagnostics/GpuBottleneckProfiler'
-import { EMBEDDED_WINDOWS_GUEST_DIAG_PS1 } from '@services/diagnostics/guestDiagScripts'
+import { EMBEDDED_LINUX_GUEST_DIAG_SH, EMBEDDED_WINDOWS_GUEST_DIAG_PS1 } from '@services/diagnostics/guestDiagScripts'
 import { SummaryRenderer } from '@services/diagnostics/SummaryRenderer'
 import { collectL1Host } from '@services/diagnostics/collectors/L1HostCollector'
 import { collectL2Vmm, parseHau0Header } from '@services/diagnostics/collectors/L2VmmCollector'
@@ -2510,5 +2510,321 @@ describe('RFC-0003 INT-04: WDDM 2.x Diagnostics (L3-WDDM-01, L5 unified KMD, RC-
     } finally {
       svc.dispose()
     }
+  })
+
+  // ==========================================================================
+  // 14. L5-GPU-01 & RC-13: Default Guest GPU Acceleration (Zero-Override)
+  // ==========================================================================
+  describe('L5-GPU-01 & RC-13 — Default Guest GPU Acceleration (Linux & Windows)', () => {
+    const linuxVm = { ...SAMPLE_VM, os: 'ubuntu' }
+    const winVm = { ...SAMPLE_VM, os: 'Windows 11' }
+
+    test('byte-exact lockstep for BOTH Linux .sh and Windows .ps1 scripts with all required Zero-PII keys', () => {
+      const repoShPath = path.resolve(__dirname, '../../../scripts/infinibay-guest-diag.sh')
+      const repoPs1Path = path.resolve(__dirname, '../../../scripts/infinibay-guest-diag.ps1')
+      const diskSh = fs.readFileSync(repoShPath, 'utf8')
+      const diskPs1 = fs.readFileSync(repoPs1Path, 'utf8')
+      expect(EMBEDDED_LINUX_GUEST_DIAG_SH).toBe(diskSh)
+      expect(EMBEDDED_WINDOWS_GUEST_DIAG_PS1).toBe(diskPs1)
+
+      for (const key of [
+        'default_gpu_accel_ok',
+        'gpu_accel_api_vulkan',
+        'gpu_accel_api_opengl',
+        'gpu_accel_egl_ok',
+        'gpu_accel_browser_policy_ok',
+        'gpu_accel_software_fallback',
+        'gpu_accel_mode',
+        'linux_mesa_override_absent'
+      ]) {
+        expect(diskSh).toContain(key)
+      }
+      for (const key of [
+        'default_gpu_accel_ok',
+        'gpu_accel_mode',
+        'wddm_pci_device_ok',
+        'wddm_driver_version_major',
+        'gpu_accel_api_d3d11',
+        'gpu_accel_api_opengl',
+        'gpu_accel_api_d3d12',
+        'gpu_accel_api_vulkan',
+        'wddm_allowlist_restricting_defaults',
+        'gpu_accel_software_fallback'
+      ]) {
+        expect(diskPs1).toContain(key)
+      }
+    })
+
+    test('L5-GPU-01 SKIPs cleanly when VM has gpu_mode=none or is stopped', async () => {
+      const noGpuVm = {
+        ...winVm,
+        configuration: { ...winVm.configuration!, gpuMode: 'none' }
+      }
+      const noGpuChecks = await collectL5Guest(noGpuVm, {}, null)
+      const noGpuCheck = noGpuChecks.find(c => c.id === 'L5-GPU-01')
+      expect(noGpuCheck?.status).toBe('skip')
+      expect(noGpuCheck?.evidence.gpu_mode).toBe('none')
+
+      const stoppedVm = { ...linuxVm, status: 'stopped' }
+      const stoppedChecks = await collectL5Guest(stoppedVm, {}, null)
+      const stoppedCheck = stoppedChecks.find(c => c.id === 'L5-GPU-01')
+      expect(stoppedCheck?.status).toBe('skip')
+      expect(stoppedCheck?.evidence.vm_running).toBe(false)
+    })
+
+    test('Linux Zink default GPU acceleration: PASS, missing browser policy WARN, and llvmpipe FAIL + RC-13', async () => {
+      const correlator = new DiagnosticCorrelator()
+
+      // 1. Linux Zink PASS
+      const passChecks = await collectL5Guest(linuxVm, {
+        offlineGuestDiag: {
+          vmId: linuxVm.vmId,
+          os: 'linux',
+          osVersion: 'ubuntu-6.14.0',
+          checksCount: 10,
+          uploadedAtIso: '2026-12-30T00:00:00.000Z',
+          expiresAtMs: Date.now() + 60_000,
+          expiresAtIso: '2026-12-30T00:15:00.000Z',
+          checks: {
+            default_gpu_accel_ok: true,
+            gpu_accel_mode: 'helios-zink',
+            gpu_accel_api_vulkan: true,
+            gpu_accel_api_opengl: true,
+            gpu_accel_egl_ok: true,
+            gpu_accel_browser_policy_ok: true,
+            gpu_accel_software_fallback: false,
+            linux_mesa_override_absent: true,
+            linux_vk_renderer: 'NVIDIA RTX A5000',
+            linux_gl_renderer: 'zink Vulkan 1.3(NVIDIA RTX A5000)'
+          }
+        }
+      }, null)
+      const l5Pass = passChecks.find(c => c.id === 'L5-GPU-01')
+      expect(l5Pass?.status).toBe('pass')
+      expect(l5Pass?.evidence.gpu_accel_mode).toBe('helios-zink')
+      expect(correlator.correlate([l5Pass!]).rootCauses.find(r => r.id === 'RC-13')).toBeUndefined()
+
+      // 2. Linux missing browser policy -> WARN + RC-13 warning
+      const warnChecks = await collectL5Guest(linuxVm, {
+        offlineGuestDiag: {
+          vmId: linuxVm.vmId,
+          os: 'linux',
+          osVersion: 'ubuntu-6.14.0',
+          checksCount: 10,
+          uploadedAtIso: '2026-12-30T00:00:00.000Z',
+          expiresAtMs: Date.now() + 60_000,
+          expiresAtIso: '2026-12-30T00:15:00.000Z',
+          checks: {
+            default_gpu_accel_ok: false,
+            gpu_accel_mode: 'helios-zink',
+            gpu_accel_api_vulkan: true,
+            gpu_accel_api_opengl: true,
+            gpu_accel_egl_ok: true,
+            gpu_accel_browser_policy_ok: false,
+            gpu_accel_software_fallback: false,
+            linux_mesa_override_absent: true,
+            linux_vk_renderer: 'NVIDIA RTX A5000',
+            linux_gl_renderer: 'zink Vulkan 1.3(NVIDIA RTX A5000)'
+          }
+        }
+      }, null)
+      const l5Warn = warnChecks.find(c => c.id === 'L5-GPU-01')
+      expect(l5Warn?.status).toBe('warn')
+      const rcWarn = correlator.correlate([l5Warn!]).rootCauses.find(r => r.id === 'RC-13')
+      expect(rcWarn?.severity).toBe('warning')
+      expect(rcWarn?.recommendedAction).toContain('install-helios-guest.sh')
+
+      // 3. Linux llvmpipe software fallback -> FAIL + RC-13 critical + Bottleneck critical_bottleneck
+      const failChecks = await collectL5Guest(linuxVm, {
+        offlineGuestDiag: {
+          vmId: linuxVm.vmId,
+          os: 'linux',
+          osVersion: 'ubuntu-6.14.0',
+          checksCount: 10,
+          uploadedAtIso: '2026-12-30T00:00:00.000Z',
+          expiresAtMs: Date.now() + 60_000,
+          expiresAtIso: '2026-12-30T00:15:00.000Z',
+          checks: {
+            default_gpu_accel_ok: false,
+            gpu_accel_mode: 'software',
+            gpu_accel_api_vulkan: false,
+            gpu_accel_api_opengl: false,
+            gpu_accel_egl_ok: false,
+            gpu_accel_browser_policy_ok: false,
+            gpu_accel_software_fallback: true,
+            linux_mesa_override_absent: true,
+            linux_vk_renderer: 'llvmpipe (LLVM 19.1.0)',
+            linux_gl_renderer: 'llvmpipe (LLVM 19.1.0)'
+          }
+        }
+      }, null)
+      const l5Fail = failChecks.find(c => c.id === 'L5-GPU-01')
+      expect(l5Fail?.status).toBe('fail')
+      const rcFail = correlator.correlate([l5Fail!]).rootCauses.find(r => r.id === 'RC-13')
+      expect(rcFail?.severity).toBe('critical')
+      const bnk = synthesizeGpuBottleneckFromChecks(linuxVm, [l5Fail!])
+      const s1 = bnk.stages.find(s => s.id === 'guest_api_routing')
+      expect(s1?.status).toBe('critical_bottleneck')
+      expect(s1?.metrics.default_gpu_accel_ok).toBe(false)
+      expect(s1?.metrics.gpu_accel_mode).toBe('software')
+    })
+
+    test('Windows WDDM 2.x PASS, legacy-vk-only WARN, UmdAllowList WARN, and BasicRender/Code 43 FAIL + RC-13', async () => {
+      const correlator = new DiagnosticCorrelator()
+      const mkOff = (checks: Record<string, string | number | boolean>) => ({
+        vmId: winVm.vmId,
+        os: 'windows',
+        osVersion: '10.0.26100',
+        checksCount: Object.keys(checks).length,
+        uploadedAtIso: '2026-12-30T00:00:00.000Z',
+        expiresAtMs: Date.now() + 60_000,
+        expiresAtIso: '2026-12-30T00:15:00.000Z',
+        checks
+      })
+
+      // 1. Windows WDDM 2.x PASS
+      const passChecks = await collectL5Guest(winVm, {
+        offlineGuestDiag: mkOff({
+          default_gpu_accel_ok: true,
+          gpu_accel_mode: 'helios-wddm2',
+          wddm_pci_device_ok: true,
+          wddm_driver_version_major: 2,
+          gpu_accel_api_d3d11: true,
+          gpu_accel_api_opengl: true,
+          gpu_accel_api_d3d12: true,
+          gpu_accel_api_vulkan: true,
+          wddm_allowlist_restricting_defaults: false,
+          gpu_accel_software_fallback: false,
+          helios_kmd_driver: 'helios_kmd.sys',
+          tdr_4101_count: 0,
+          minidump_count: 0
+        })
+      }, null)
+      expect(passChecks.find(c => c.id === 'L5-GPU-01')?.status).toBe('pass')
+
+      // 2. Windows legacy Vulkan-only WARN
+      const legacyChecks = await collectL5Guest(winVm, {
+        offlineGuestDiag: mkOff({
+          default_gpu_accel_ok: false,
+          gpu_accel_mode: 'legacy-vk-only',
+          wddm_pci_device_ok: false,
+          wddm_driver_version_major: 0,
+          gpu_accel_api_d3d11: false,
+          gpu_accel_api_opengl: false,
+          gpu_accel_api_d3d12: false,
+          gpu_accel_api_vulkan: true,
+          wddm_allowlist_restricting_defaults: false,
+          gpu_accel_software_fallback: false
+        })
+      }, null)
+      const l5Legacy = legacyChecks.find(c => c.id === 'L5-GPU-01')
+      expect(l5Legacy?.status).toBe('warn')
+      const rcLegacy = correlator.correlate([l5Legacy!]).rootCauses.find(r => r.id === 'RC-13')
+      expect(rcLegacy?.severity).toBe('warning')
+      expect(rcLegacy?.recommendedAction).toContain('install-helios-guest.ps1 -WddmMode')
+
+      // 3. Windows UmdAllowList restricting defaults WARN + Bottleneck watch
+      const allowlistChecks = await collectL5Guest(winVm, {
+        offlineGuestDiag: mkOff({
+          default_gpu_accel_ok: false,
+          gpu_accel_mode: 'helios-wddm2',
+          wddm_pci_device_ok: true,
+          wddm_driver_version_major: 2,
+          gpu_accel_api_d3d11: true,
+          gpu_accel_api_opengl: true,
+          gpu_accel_api_d3d12: true,
+          gpu_accel_api_vulkan: true,
+          wddm_allowlist_restricting_defaults: true,
+          gpu_accel_software_fallback: false,
+          helios_kmd_driver: 'helios_kmd.sys'
+        })
+      }, null)
+      const l5Allow = allowlistChecks.find(c => c.id === 'L5-GPU-01')
+      expect(l5Allow?.status).toBe('warn')
+      const rcAllow = correlator.correlate([l5Allow!]).rootCauses.find(r => r.id === 'RC-13')
+      expect(rcAllow?.severity).toBe('warning')
+      expect(rcAllow?.recommendedAction).toContain('UmdAllowList')
+      const bnkAllow = synthesizeGpuBottleneckFromChecks(winVm, allowlistChecks)
+      expect(bnkAllow.stages.find(s => s.id === 'guest_api_routing')?.status).toBe('watch')
+
+      // 4. Windows BasicRender / Code 43 FAIL + RC-13 critical
+      const failChecks = await collectL5Guest(winVm, {
+        offlineGuestDiag: mkOff({
+          default_gpu_accel_ok: false,
+          gpu_accel_mode: 'software',
+          wddm_pci_device_ok: false,
+          wddm_driver_version_major: 0,
+          gpu_accel_api_d3d11: false,
+          gpu_accel_api_opengl: false,
+          gpu_accel_api_d3d12: false,
+          gpu_accel_api_vulkan: false,
+          wddm_allowlist_restricting_defaults: false,
+          gpu_accel_software_fallback: true,
+          helios_kmd_driver: 'basicdisplay.sys',
+          dxdiag_d3d_accel: 'disabled'
+        })
+      }, null)
+      const l5WinFail = failChecks.find(c => c.id === 'L5-GPU-01')
+      expect(l5WinFail?.status).toBe('fail')
+      const rcWinFail = correlator.correlate([l5WinFail!]).rootCauses.find(r => r.id === 'RC-13')
+      expect(rcWinFail?.severity).toBe('critical')
+    })
+
+    test('DiagnosticBundleService allowlists all L5-GPU-01 Zero-PII keys with 0 canary hits and renders Markdown summary', async () => {
+      const svc = new DiagnosticBundleService({
+        minRunIntervalMs: 0,
+        disableDebugStatePersistence: true,
+        collectors: {
+          L1: makePassCollector('L1', 'L1-OS-01'),
+          L2: makePassCollector('L2', 'L2-VMM-01'),
+          L3: makePassCollector('L3', 'L3-HOST-01'),
+          L4: makePassCollector('L4', 'L4-HOST-01'),
+          L5: (vm, opts) => collectL5Guest(vm, opts, null),
+          L6: makePassCollector('L6', 'L6-DB-01')
+        }
+      })
+      try {
+        const stored = svc.storeOfflineGuestDiag(linuxVm, {
+          schema_version: 'infinibay.guest-diag.v1',
+          os: 'linux',
+          os_version: 'ubuntu-6.14.0',
+          generated_utc: '2026-12-30',
+          checks: {
+            infiniservice_state: 'running',
+            helios_agent_state: 'running',
+            helios_shm_driver: 'helios_shm',
+            helios_shm_loaded: true,
+            khronos_reg_ok: true,
+            default_gpu_accel_ok: true,
+            gpu_accel_mode: 'helios-zink',
+            gpu_accel_api_vulkan: true,
+            gpu_accel_api_opengl: true,
+            gpu_accel_egl_ok: true,
+            gpu_accel_browser_policy_ok: true,
+            gpu_accel_software_fallback: false,
+            linux_mesa_override_absent: true,
+            linux_vk_renderer: 'NVIDIA RTX A5000',
+            linux_gl_renderer: 'zink Vulkan 1.3(NVIDIA RTX A5000)',
+            linux_zink_active: true,
+            linux_helios_icd_ok: true
+          }
+        })
+        expect(stored.accepted).toBe(true)
+        expect(stored.canaryGate.passed).toBe(true)
+        expect(stored.canaryGate.hitsCount).toBe(0)
+        expect(stored.checksMergedCount).toBe(17)
+
+        const run = await svc.runDiagnostics(linuxVm, 'admin-1', { bypassRateLimit: true })
+        expect(run.canaryGate.passed).toBe(true)
+        expect(run.canaryGate.hitsCount).toBe(0)
+        const l5Gpu = run.layers.find(l => l.layer === 'L5')?.checks.find(c => c.id === 'L5-GPU-01')
+        expect(l5Gpu?.status).toBe('pass')
+        expect(l5Gpu?.evidence.default_gpu_accel_ok).toBe(true)
+        expect(run.summaryMarkdown).toContain('Default GPU Acceleration (`L5-GPU-01`)')
+        expect(run.summaryMarkdown).toContain('`helios-zink`')
+      } finally {
+        svc.dispose()
+      }
+    })
   })
 })

@@ -357,5 +357,239 @@ export async function collectL5Guest (
     }
   }
 
+  // 5. L5-GPU-01: Default Guest GPU Acceleration (Zero-Override) — Linux & Windows
+  {
+    const t0 = Date.now()
+    const gpuMode = (vm.configuration?.gpuMode ?? 'none').toLowerCase()
+    const expectsGpu = gpuMode !== 'none' && gpuMode !== ''
+    const offline = options.offlineGuestDiag
+
+    if (!isRunning || !expectsGpu) {
+      checks.push({
+        id: 'L5-GPU-01',
+        layer: 'L5',
+        title: 'Default Guest GPU Acceleration (Zero-Override)',
+        status: 'skip',
+        severity: 'info',
+        summary: !isRunning
+          ? `VM is in '${vm.status}' state; default guest GPU acceleration check skipped.`
+          : `VM has gpu_mode='${gpuMode}'; default guest GPU acceleration check skipped.`,
+        evidence: {
+          vm_running: isRunning,
+          gpu_mode: gpuMode,
+          default_gpu_accel_ok: false,
+          gpu_accel_mode: 'skipped'
+        },
+        durationMs: Date.now() - t0
+      })
+    } else if (!offline) {
+      checks.push({
+        id: 'L5-GPU-01',
+        layer: 'L5',
+        title: 'Default Guest GPU Acceleration (Zero-Override)',
+        status: 'skip',
+        severity: 'info',
+        summary: 'Guest GPU acceleration telemetry not yet collected; run Guest Diagnostics or upload an offline guest report to verify zero-override acceleration.',
+        evidence: {
+          guest_diag_present: false,
+          gpu_mode: gpuMode,
+          gpu_accel_mode: 'unknown'
+        },
+        durationMs: Date.now() - t0
+      })
+    } else {
+      const c = offline.checks
+      const offlineIsWin = /win/i.test(offline.os) || isWindows
+
+      const kmdDriver = typeof c.helios_kmd_driver === 'string' ? c.helios_kmd_driver.toLowerCase() : ''
+      const shmDriver = typeof c.helios_shm_driver === 'string' ? c.helios_shm_driver.toLowerCase() : ''
+      const dxdiagAccel = typeof c.dxdiag_d3d_accel === 'string' ? c.dxdiag_d3d_accel.toLowerCase() : ''
+      const wddmVersion = typeof c.wddm_version === 'string' ? c.wddm_version : 'unknown'
+      const tdr4101Count = typeof c.tdr_4101_count === 'number' ? c.tdr_4101_count : 0
+      const minidumpCount = typeof c.minidump_count === 'number' ? c.minidump_count : 0
+
+      const unifiedWddmActive =
+        kmdDriver === 'helios_kmd.sys' ||
+        kmdDriver === 'helios_kmd' ||
+        shmDriver === 'helios_kmd.sys' ||
+        shmDriver === 'helios_kmd'
+
+      const explicitDefaultOk = typeof c.default_gpu_accel_ok === 'boolean' ? c.default_gpu_accel_ok : null
+      const explicitMode = typeof c.gpu_accel_mode === 'string' && c.gpu_accel_mode.trim()
+        ? c.gpu_accel_mode.trim().toLowerCase()
+        : null
+      const explicitSwFallback = typeof c.gpu_accel_software_fallback === 'boolean' ? c.gpu_accel_software_fallback : null
+
+      if (offlineIsWin) {
+        const wddmPciOk = typeof c.wddm_pci_device_ok === 'boolean'
+          ? c.wddm_pci_device_ok
+          : unifiedWddmActive && dxdiagAccel !== 'disabled' && dxdiagAccel !== 'warp'
+        const wddmMajor = typeof c.wddm_driver_version_major === 'number'
+          ? c.wddm_driver_version_major
+          : (/^(\d+)/.exec(wddmVersion)?.[1] ? Number(/^(\d+)/.exec(wddmVersion)![1]) : (unifiedWddmActive ? 2 : 0))
+        const apiD3d11 = typeof c.gpu_accel_api_d3d11 === 'boolean' ? c.gpu_accel_api_d3d11 : c.umd11_loaded === true
+        const apiOpengl = typeof c.gpu_accel_api_opengl === 'boolean' ? c.gpu_accel_api_opengl : c.ogl_loaded === true
+        const apiD3d12 = typeof c.gpu_accel_api_d3d12 === 'boolean' ? c.gpu_accel_api_d3d12 : c.umd12_loaded === true
+        const apiVulkan = typeof c.gpu_accel_api_vulkan === 'boolean' ? c.gpu_accel_api_vulkan : c.khronos_reg_ok === true
+        const allowlistRestrict = c.wddm_allowlist_restricting_defaults === true
+
+        const swFallback = explicitSwFallback !== null
+          ? explicitSwFallback
+          : (kmdDriver === 'basicdisplay.sys' || kmdDriver === 'basicdisplay' || dxdiagAccel === 'disabled' || dxdiagAccel === 'warp')
+
+        const gpuAccelMode = explicitMode ?? (
+          swFallback
+            ? 'software'
+            : wddmPciOk && wddmMajor >= 2 && (apiD3d11 || apiOpengl || apiD3d12)
+              ? 'helios-wddm2'
+              : !wddmPciOk && apiVulkan
+                ? 'legacy-vk-only'
+                : 'unavailable'
+        )
+
+        const defaultOk = explicitDefaultOk !== null
+          ? explicitDefaultOk
+          : (wddmPciOk && wddmMajor >= 2 && apiD3d11 && apiOpengl && apiD3d12 && apiVulkan && !allowlistRestrict && !swFallback && tdr4101Count === 0 && minidumpCount === 0)
+
+        const isHardFail =
+          swFallback ||
+          gpuAccelMode === 'software' ||
+          gpuAccelMode === 'unavailable' ||
+          tdr4101Count > 0 ||
+          minidumpCount > 0 ||
+          (!wddmPciOk && gpuAccelMode !== 'legacy-vk-only')
+
+        const isWarn =
+          !isHardFail &&
+          (gpuAccelMode === 'legacy-vk-only' || allowlistRestrict || !defaultOk)
+
+        const status = isHardFail ? 'fail' : isWarn ? 'warn' : 'pass'
+        const reasons: string[] = []
+        if (swFallback) reasons.push('software fallback (BasicDisplay/WARP)')
+        if (!wddmPciOk && gpuAccelMode !== 'legacy-vk-only') reasons.push('PCI 4859:0201 helios_kmd.sys not healthy (Code 43 or unbound)')
+        if (gpuAccelMode === 'legacy-vk-only') reasons.push('legacy Vulkan-only mode (WDDM 2.x not active)')
+        if (allowlistRestrict) reasons.push('UmdAllowList restricting default DWM/browser acceleration')
+        if (!apiD3d11) reasons.push('D3D11 UMD missing/unsigned')
+        if (!apiOpengl) reasons.push('OpenGL ICD missing/unsigned')
+        if (!apiD3d12) reasons.push('D3D12 UMD missing/unsigned')
+        if (!apiVulkan) reasons.push('Vulkan ICD unregistered')
+        if (tdr4101Count > 0) reasons.push(`tdr_4101_count=${tdr4101Count}`)
+        if (minidumpCount > 0) reasons.push(`minidump_count=${minidumpCount}`)
+
+        checks.push({
+          id: 'L5-GPU-01',
+          layer: 'L5',
+          title: 'Default Guest GPU Acceleration (Zero-Override)',
+          status,
+          severity: status === 'fail' ? 'critical' : status === 'warn' ? 'warning' : 'info',
+          summary: status === 'pass'
+            ? `Windows default zero-override WDDM ${wddmMajor}.x GPU acceleration active (mode=${gpuAccelMode}, D3D11/D3D12/OpenGL/Vulkan all signed & active).`
+            : `Windows default GPU acceleration ${status === 'fail' ? 'failed' : 'degraded'} (mode=${gpuAccelMode}): ${reasons.join('; ') || 'check evidence'}.`,
+          evidence: {
+            guest_diag_present: true,
+            guest_os: 'windows',
+            default_gpu_accel_ok: defaultOk,
+            gpu_accel_mode: gpuAccelMode,
+            gpu_accel_software_fallback: swFallback,
+            wddm_pci_device_ok: wddmPciOk,
+            wddm_driver_version_major: wddmMajor,
+            wddm_allowlist_restricting_defaults: allowlistRestrict,
+            gpu_accel_api_d3d11: apiD3d11,
+            gpu_accel_api_opengl: apiOpengl,
+            gpu_accel_api_d3d12: apiD3d12,
+            gpu_accel_api_vulkan: apiVulkan
+          },
+          recommendation: status !== 'pass'
+            ? allowlistRestrict
+              ? 'Clear HKLM\\SOFTWARE\\Infinibay\\Helios\\UmdAllowList (or re-run install-helios-guest.ps1 -WddmMode without -UmdAllowList) so DWM and browsers use hardware acceleration by default.'
+              : 'Switch the VM to WDDM 2.x mode (gpuDriverMode=helios-wddm) and run install-helios-guest.ps1 -WddmMode so helios_kmd.sys and all 6 signed UMD DLLs provide default acceleration.'
+            : undefined,
+          durationMs: Date.now() - t0
+        })
+      } else {
+        // Linux guest default zero-override GPU acceleration (Helios Vulkan + Mesa Zink + EGL + browser policy)
+        const vkRenderer = typeof c.linux_vk_renderer === 'string'
+          ? c.linux_vk_renderer
+          : (typeof c.vulkan_driver_name === 'string' ? c.vulkan_driver_name : 'unavailable')
+        const glRenderer = typeof c.linux_gl_renderer === 'string' ? c.linux_gl_renderer : 'unavailable'
+        const isSwRenderer = (r: string): boolean => /llvmpipe|lavapipe|softpipe|swrast/i.test(r)
+
+        const apiVulkan = typeof c.gpu_accel_api_vulkan === 'boolean'
+          ? c.gpu_accel_api_vulkan
+          : (c.linux_helios_icd_ok === true || (c.khronos_reg_ok === true && vkRenderer !== 'unavailable' && !isSwRenderer(vkRenderer)))
+        const zinkActive = typeof c.linux_zink_active === 'boolean' ? c.linux_zink_active : /zink/i.test(glRenderer)
+        const apiOpengl = typeof c.gpu_accel_api_opengl === 'boolean' ? c.gpu_accel_api_opengl : (zinkActive && !isSwRenderer(glRenderer))
+        const eglOk = typeof c.gpu_accel_egl_ok === 'boolean' ? c.gpu_accel_egl_ok : apiOpengl
+        const browserPolicyOk = typeof c.gpu_accel_browser_policy_ok === 'boolean' ? c.gpu_accel_browser_policy_ok : true
+        const mesaOverrideAbsent = typeof c.linux_mesa_override_absent === 'boolean' ? c.linux_mesa_override_absent : true
+
+        const swFallback = explicitSwFallback !== null
+          ? explicitSwFallback
+          : (isSwRenderer(vkRenderer) || isSwRenderer(glRenderer))
+
+        const gpuAccelMode = explicitMode ?? (
+          swFallback
+            ? 'software'
+            : (apiVulkan && apiOpengl)
+              ? 'helios-zink'
+              : 'unavailable'
+        )
+
+        const defaultOk = explicitDefaultOk !== null
+          ? explicitDefaultOk
+          : (apiVulkan && apiOpengl && eglOk && browserPolicyOk && mesaOverrideAbsent && !swFallback)
+
+        const isHardFail =
+          swFallback ||
+          gpuAccelMode === 'software' ||
+          gpuAccelMode === 'unavailable' ||
+          !apiVulkan ||
+          !apiOpengl
+
+        const isWarn =
+          !isHardFail &&
+          (!browserPolicyOk || !eglOk || !mesaOverrideAbsent || !defaultOk)
+
+        const status = isHardFail ? 'fail' : isWarn ? 'warn' : 'pass'
+        const reasons: string[] = []
+        if (swFallback) reasons.push(`software fallback detected (vk=${vkRenderer}, gl=${glRenderer})`)
+        if (!apiVulkan) reasons.push('Helios Vulkan discrete ICD not active')
+        if (!apiOpengl) reasons.push('Mesa Zink OpenGL >= 4.5 not active')
+        if (!eglOk) reasons.push('EGL Kopper Zink initialization failed')
+        if (!browserPolicyOk) reasons.push('Firefox/Chromium/Brave GPU policies missing')
+        if (!mesaOverrideAbsent) reasons.push('MESA_LOADER_DRIVER_OVERRIDE=zink present (violates Combo B hygiene)')
+
+        checks.push({
+          id: 'L5-GPU-01',
+          layer: 'L5',
+          title: 'Default Guest GPU Acceleration (Zero-Override)',
+          status,
+          severity: status === 'fail' ? 'critical' : status === 'warn' ? 'warning' : 'info',
+          summary: status === 'pass'
+            ? `Linux default zero-override Helios + Mesa Zink GPU acceleration active (mode=${gpuAccelMode}, vk=${vkRenderer}, gl=${glRenderer}).`
+            : `Linux default GPU acceleration ${status === 'fail' ? 'failed' : 'degraded'} (mode=${gpuAccelMode}): ${reasons.join('; ') || 'check evidence'}.`,
+          evidence: {
+            guest_diag_present: true,
+            guest_os: 'linux',
+            default_gpu_accel_ok: defaultOk,
+            gpu_accel_mode: gpuAccelMode,
+            gpu_accel_software_fallback: swFallback,
+            gpu_accel_api_vulkan: apiVulkan,
+            gpu_accel_api_opengl: apiOpengl,
+            gpu_accel_egl_ok: eglOk,
+            gpu_accel_browser_policy_ok: browserPolicyOk,
+            linux_mesa_override_absent: mesaOverrideAbsent,
+            linux_vk_renderer: vkRenderer,
+            linux_gl_renderer: glRenderer
+          },
+          recommendation: status !== 'pass'
+            ? 'Re-run install-helios-guest.sh inside the Linux guest to configure default Mesa Zink (GALLIUM_DRIVER=zink, LIBGL_KOPPER_DRI2=1, without MESA_LOADER_DRIVER_OVERRIDE=zink), Helios Vulkan ICD, and Firefox/Chromium/Brave GPU policies, then re-log into the desktop session.'
+            : undefined,
+          durationMs: Date.now() - t0
+        })
+      }
+    }
+  }
+
   return checks
 }

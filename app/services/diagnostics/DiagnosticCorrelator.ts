@@ -77,6 +77,7 @@ export class DiagnosticCorrelator {
     const l5Agent = getById(checks, 'L5-AGT-01')
     const l5Geom = getById(checks, 'L5-GEOM-01')
     const l5Offline = getById(checks, 'L5-OFFLINE-01')
+    const l5Gpu = getById(checks, 'L5-GPU-01')
     const l6Preview = getById(checks, 'L6-PRV-01')
     const l6Ops = getById(checks, 'L6-OPS-01')
 
@@ -522,6 +523,39 @@ export class DiagnosticCorrelator {
         evidence: pickEvidence([l3Wddm, l5Offline, l4Hprs]),
         recommendedAction:
           'Inspect PCI 4859:0201 `helios_kmd.sys` PnP status, `UmdAllowList` registry entries (`helios_umd11`/`12`/`ogl`), Windows Event Log Display Event ID 4101, `C:\\Windows\\Minidump`, and `/run/hyperion/<vm>.helios-irq.sock` + HPRS `0xFFFF_0001` persistent scanout.',
+        suppressedCascadeIds: []
+      })
+    }
+
+    // ------------------------------------------------------------------------
+    // RC-13: Default Guest GPU Acceleration Inactive / Software Fallback (L5-GPU-01)
+    // ------------------------------------------------------------------------
+    const l5GpuBad = Boolean(l5Gpu && (l5Gpu.status === 'fail' || l5Gpu.status === 'warn'))
+    if (l5GpuBad && l5Gpu) {
+      coveredIds.add(l5Gpu.id)
+      const guestOs = String(l5Gpu.evidence.guest_os ?? '').toLowerCase()
+      const mode = String(l5Gpu.evidence.gpu_accel_mode ?? 'unavailable')
+      const swFallback = l5Gpu.evidence.gpu_accel_software_fallback === true
+      const allowlistRestrict = l5Gpu.evidence.wddm_allowlist_restricting_defaults === true
+      const isWinGuest = guestOs === 'windows'
+
+      const recommendedAction = isWinGuest
+        ? allowlistRestrict
+          ? 'Clear `HKLM\\SOFTWARE\\Infinibay\\Helios\\UmdAllowList` (or re-run `install-helios-guest.ps1 -WddmMode` without `-UmdAllowList`) so DWM and browsers use hardware acceleration by default.'
+          : 'Switch the VM to WDDM 2.x mode (`gpuDriverMode: "helios-wddm"`), run `install-helios-guest.ps1 -WddmMode` to install & sign `helios_kmd.sys` + all 6 UMD DLLs, and clear `UmdAllowList`.'
+        : 'Re-run `install-helios-guest.sh` inside the Linux guest to configure default Mesa Zink (`GALLIUM_DRIVER=zink`, `LIBGL_KOPPER_DRI2=1`, without `MESA_LOADER_DRIVER_OVERRIDE=zink`), Helios Vulkan ICD, and Firefox/Chromium/Brave GPU policies, then re-log into the desktop session.'
+
+      rootCauses.push({
+        id: 'RC-13',
+        severity: l5Gpu.status === 'fail' || swFallback ? 'critical' : 'warning',
+        title: swFallback
+          ? `Default Guest GPU Acceleration Inactive — Software Fallback (${mode})`
+          : `Default Guest GPU Acceleration Incomplete (${mode})`,
+        summary: l5Gpu.summary,
+        affectedLayers: ['L3', 'L5'],
+        checkIds: [l5Gpu.id],
+        evidence: pickEvidence([l5Gpu]),
+        recommendedAction,
         suppressedCascadeIds: []
       })
     }
