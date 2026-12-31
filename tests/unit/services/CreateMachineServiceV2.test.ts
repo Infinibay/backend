@@ -572,4 +572,84 @@ describe('CreateMachineServiceV2', () => {
       expect(p).toBe(path.join(isoDir, 'Rocky-9.5-x86_64-dvd.iso'))
     })
   })
+
+  // ─── Helios WDDM 2.0 default vs legacy override (Windows shared-GPU) ──
+  describe('buildVMConfig gpuDriverMode default & unattended WDDM wiring', () => {
+    const fs = require('fs')
+    const { UnattendedWindowsManager } = require('../../../app/services/unattendedWindowsManager')
+    const origHypervisor = process.env.INFINIBAY_HYPERVISOR
+    const origWddm = process.env.INFINIBAY_HELIOS_WDDM
+
+    beforeEach(() => {
+      process.env.INFINIBAY_HYPERVISOR = 'hyperion'
+      delete process.env.INFINIBAY_HELIOS_WDDM
+      fs.existsSync.mockReturnValue(true)
+      fs.readdirSync.mockReturnValue(['windows11.iso', 'ubuntu.iso'])
+      UnattendedWindowsManager.mockClear()
+    })
+
+    afterEach(() => {
+      if (origHypervisor === undefined) delete process.env.INFINIBAY_HYPERVISOR
+      else process.env.INFINIBAY_HYPERVISOR = origHypervisor
+      if (origWddm === undefined) delete process.env.INFINIBAY_HELIOS_WDDM
+      else process.env.INFINIBAY_HELIOS_WDDM = origWddm
+    })
+
+    it('defaults Windows shared-GPU VMs on Hyperion to helios-wddm and passes helios-wddm to UnattendedWindowsManager', async () => {
+      const winMachine = makeMachine({ os: 'windows11' })
+      const cfg = await (service as any).buildVMConfig(
+        winMachine, null, null, {} as any,
+        'admin', 'Secret123!', undefined, [], [], null,
+        'en_US.UTF-8', 'us', 'UTC',
+        'shared', '/dev/dri/renderD128', 2048, 8192
+      )
+      expect(cfg.gpuDriverMode).toBe('helios-wddm')
+      expect(UnattendedWindowsManager).toHaveBeenCalledTimes(1)
+      expect(UnattendedWindowsManager.mock.calls[0][9]).toBe('helios-wddm')
+    })
+
+    it('honors explicit legacy override and INFINIBAY_HELIOS_WDDM=0 opt-out on Windows shared-GPU VMs', async () => {
+      const winMachine = makeMachine({ os: 'windows11' })
+      const cfgExplicit = await (service as any).buildVMConfig(
+        winMachine, null, null, {} as any,
+        'admin', 'Secret123!', undefined, [], [], null,
+        'en_US.UTF-8', 'us', 'UTC',
+        'shared', '/dev/dri/renderD128', 2048, 8192, 'legacy'
+      )
+      expect(cfgExplicit.gpuDriverMode).toBe('legacy')
+      expect(UnattendedWindowsManager.mock.calls[0][9]).toBe('legacy')
+
+      UnattendedWindowsManager.mockClear()
+      process.env.INFINIBAY_HELIOS_WDDM = '0'
+      const cfgOptOut = await (service as any).buildVMConfig(
+        winMachine, null, null, {} as any,
+        'admin', 'Secret123!', undefined, [], [], null,
+        'en_US.UTF-8', 'us', 'UTC',
+        'shared', '/dev/dri/renderD128', 2048, 8192
+      )
+      expect(cfgOptOut.gpuDriverMode).toBeUndefined()
+      expect(UnattendedWindowsManager.mock.calls[0][9]).toBe('legacy')
+    })
+
+    it('keeps non-GPU Windows VMs and Linux shared-GPU VMs in legacy mode', async () => {
+      const winMachine = makeMachine({ os: 'windows11' })
+      const cfgNoGpu = await (service as any).buildVMConfig(
+        winMachine, null, null, {} as any,
+        'admin', 'Secret123!', undefined, [], [], null,
+        'en_US.UTF-8', 'us', 'UTC',
+        'none', null, null, null
+      )
+      expect(cfgNoGpu.gpuDriverMode).toBeUndefined()
+      expect(UnattendedWindowsManager.mock.calls[0][9]).toBe('legacy')
+
+      const linuxMachine = makeMachine({ os: 'ubuntu-24.04' })
+      const cfgLinux = await (service as any).buildVMConfig(
+        linuxMachine, null, null, {} as any,
+        'testuser', 'Secret123!', undefined, [], [], null,
+        'en_US.UTF-8', 'us', 'UTC',
+        'shared', '/dev/dri/renderD128', 2048, 8192
+      )
+      expect(cfgLinux.gpuDriverMode).toBeUndefined()
+    })
+  })
 })

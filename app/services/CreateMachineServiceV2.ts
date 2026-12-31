@@ -602,6 +602,14 @@ export class CreateMachineServiceV2 {
         : `Configuring ${diskSizeGB}GB ${effectiveLogFormat} virtual disk`
     })
 
+    const isWindowsOs = effectiveOs.toLowerCase().includes('windows')
+    const wddmEnv = process.env.INFINIBAY_HELIOS_WDDM?.trim().toLowerCase()
+    const isWddmDisabledByEnv = wddmEnv === '0' || wddmEnv === 'false' || wddmEnv === 'legacy'
+    const isWddmForcedByEnv = wddmEnv === '1' || wddmEnv === 'true'
+    const effectiveGpuDriverMode: 'legacy' | 'helios-wddm' = getHypervisorKind() === 'hyperion'
+      ? (gpuDriverMode ?? (isWindowsOs && !isWddmDisabledByEnv && (gpuMode === 'shared' || isWddmForcedByEnv) ? 'helios-wddm' : 'legacy'))
+      : 'legacy'
+
     // ISO + unattended pipeline — skipped when linked-clone fast path is
     // active (the OS is already inside the base disk).
     let isoPath: string | undefined
@@ -634,7 +642,8 @@ export class CreateMachineServiceV2 {
         locale,
         keyboard,
         timezone,
-        effectiveOs
+        effectiveOs,
+        effectiveGpuDriverMode
       )
 
       // Close the silent media-less-VM path: if we built an unattended installer
@@ -722,11 +731,6 @@ export class CreateMachineServiceV2 {
     // library's fail-closed guard throws INVALID_CONFIG when displayAddr is
     // non-loopback (and would otherwise ship an unauthenticated console).
     const displayPassword = this.generatePassword()
-
-    const isWindowsOs = effectiveOs.toLowerCase().includes('windows')
-    const effectiveGpuDriverMode: 'legacy' | 'helios-wddm' = getHypervisorKind() === 'hyperion'
-      ? (gpuDriverMode ?? (process.env.INFINIBAY_HELIOS_WDDM === '1' && isWindowsOs ? 'helios-wddm' : 'legacy'))
-      : 'legacy'
 
     // Build the VMCreateConfig
     const config: VMCreateConfig = {
@@ -862,7 +866,8 @@ export class CreateMachineServiceV2 {
     locale: string,
     keyboard: string,
     timezone: string,
-    effectiveOs: string
+    effectiveOs: string,
+    gpuDriverMode: 'legacy' | 'helios-wddm' = 'legacy'
   ): Promise<UnattendedManagerBase | null> {
     // Validate the username once, here, against BOTH syntax safety and OS-specific
     // reserved accounts (Windows SAM/OOBE/DOS devices, Ubuntu Subiquity/base-passwd,
@@ -883,7 +888,7 @@ export class CreateMachineServiceV2 {
     switch (profile.mechanism) {
       case 'autounattend': {
         const version = profile.id === 'windows11' ? 11 : 10
-        const manager = new UnattendedWindowsManager(version, safeUsername, password, productKey, applications, machine.id, scripts, true, timezone)
+        const manager = new UnattendedWindowsManager(version, safeUsername, password, productKey, applications, machine.id, scripts, true, timezone, gpuDriverMode)
         await manager.init() // async language detection (Windows only)
         return manager
       }

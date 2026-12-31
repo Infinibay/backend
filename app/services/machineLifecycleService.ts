@@ -825,7 +825,8 @@ export class MachineLifecycleService {
     gpuMode?: 'none' | 'vfio' | 'shared',
     gpuRenderNode: string | null = null,
     gpuVramMinMb: number | null = null,
-    gpuVramMaxMb: number | null = null
+    gpuVramMaxMb: number | null = null,
+    gpuDriverMode?: 'legacy' | 'helios-wddm'
   ) {
     logger.info(`[backgroundCode] Starting VM creation for ${id}`)
     try {
@@ -855,7 +856,8 @@ export class MachineLifecycleService {
         gpuMode,
         gpuRenderNode,
         gpuVramMinMb,
-        gpuVramMaxMb
+        gpuVramMaxMb,
+        gpuDriverMode
       )
 
       logger.info(`[backgroundCode] CreateMachineServiceV2.create() completed for ${machine.name}`)
