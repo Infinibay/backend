@@ -2553,6 +2553,14 @@ describe('RFC-0003 INT-04: WDDM 2.x Diagnostics (L3-WDDM-01, L5 unified KMD, RC-
       ]) {
         expect(diskPs1).toContain(key)
       }
+      // Regression checks (#773/#774): DCH WDDM 2.0 FeatureScore=0xD1, 4th REG_MULTI_SZ D3D12 slot, and DriverStore %13% DLL signing
+      expect(diskPs1).toContain('$fsVal -le 0xD1')
+      expect(diskPs1).not.toContain('$fsVal -le 0xD0')
+      expect(diskPs1).toContain('UserModeDriverNameWow')
+      expect(diskPs1).toContain('OpenGLDriverNameWow')
+      expect(diskPs1).toContain('Resolve-HeliosDllPath')
+      expect(diskPs1).toContain('DriverStore\\FileRepository\\helios_kmd.inf_*')
+      expect(diskPs1).toContain('-RegisteredPath64 $umd12RegPath64 -RegisteredPath32 $umd12RegPath32')
     })
 
     test('L5-GPU-01 SKIPs cleanly when VM has gpu_mode=none or is stopped', async () => {
