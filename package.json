@@ -1,6 +1,6 @@
 {
   "name": "@infinibay/backend",
-  "version": "0.28.2",
+  "version": "0.28.3",
   "description": "Infinibay Backend — GraphQL API and VM orchestration server",
   "main": "dist/index.js",
   "scripts": {
