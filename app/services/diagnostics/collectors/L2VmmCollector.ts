@@ -824,8 +824,11 @@ export async function collectL2Vmm (
     const uefiOk = configuredFirmware ? Boolean(configuredFirmwareReadable) : fallbackFirmwareFound
 
     const isWindows = /win/i.test(vm.os)
+    const permanentIsoDir = process.env.INFINIBAY_ISO_PERMANENT_DIR || '/opt/infinibay/iso/permanent'
     const virtioWinCandidates = [
       process.env.VIRTIO_WIN_ISO_PATH || '',
+      path.join(permanentIsoDir, 'virtio-win.iso'),
+      '/opt/infinibay/iso/permanent/virtio-win.iso',
       '/var/lib/infinibay/isos/virtio-win.iso',
       '/opt/infinibay/virtio-win.iso',
       '/usr/share/virtio-win/virtio-win.iso'

@@ -930,7 +930,7 @@ export async function collectL3Helios (
       !wddmFail &&
       (snap.kmdActivePrimarySurfaceId === 0 ||
         zeroDrawWddmPresent ||
-        (snap.kmdIrqArmed !== 0 && snap.kmdVsyncSeq > 0 && vsyncDelta === 0 && fenceDelta === 0 && snap.guestState === 2))
+        (snap.kmdIrqArmed !== 0 && snap.guestState === 2 && (snap.kmdVsyncSeq === 0 || (presentDelta > 0 && vsyncDelta === 0))))
 
     checks.push({
       id: 'L3-WDDM-01',

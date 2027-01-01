@@ -3109,5 +3109,121 @@ describe('RFC-0003 INT-04: WDDM 2.x Diagnostics (L3-WDDM-01, L5 unified KMD, RC-
         fs.rmSync(tmpDir, { recursive: true, force: true })
       }
     })
+
+    test('L3-WDDM-01 passes cleanly on an idle desktop with vsyncSeq > 0, draws > 0, and zero 50ms delta', async () => {
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'infinibay-diag-idle-'))
+      const shmFile = path.join(tmpDir, 'vm-idle-desktop.shm')
+      const buf = Buffer.alloc(16384)
+      buf.writeUInt32LE(HELIOS_SHM_MAGIC_U32, SB_OFF_MAGIC)
+      buf.writeUInt32LE(1, 0x0004)
+      buf.writeBigUInt64LE(BigInt(64 * 1024 * 1024), 0x0008)
+      buf.writeUInt32LE(16, SB_OFF_QUEUE_COUNT)
+      buf.writeUInt32LE(512, 0x001c)
+      buf.writeBigUInt64LE(BigInt(HSB_DEFAULT_BASE), 0x0020)
+      buf.writeBigUInt64LE(BigInt(0x2000), 0x0030)
+      buf.writeUInt32LE(2, SB_OFF_HOST_STATE)
+      buf.writeUInt32LE(2, SB_OFF_GUEST_STATE)
+      buf.writeBigUInt64LE(BigInt(420), HSB_DEFAULT_BASE + HSB_OFF_KMD_FENCE_COMPLETED)
+      buf.writeBigUInt64LE(BigInt(1200), HSB_DEFAULT_BASE + HSB_OFF_KMD_VSYNC_SEQ)
+      buf.writeUInt32LE(HPRS_PERSISTENT_DESKTOP_SURFACE_ID, HSB_DEFAULT_BASE + HSB_OFF_KMD_ACTIVE_PRIMARY_SURFACE_ID)
+      buf.writeBigUInt64LE(BigInt(114), HSB_DEFAULT_BASE + HSB_OFF_KMD_ACTIVE_PRESENT_ID)
+      fs.writeFileSync(shmFile, buf)
+
+      const origFetch = global.fetch
+      const origHeliosUrl = process.env.HELIOS_HOST_HTTP_URL
+      process.env.HELIOS_HOST_HTTP_URL = 'http://127.0.0.1:19454'
+      global.fetch = (async (input: string | URL | Request) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+        if (url.endsWith('/v1/health')) {
+          return new Response(JSON.stringify({ status: 'ok', gpu_count: 1 }), { status: 200, headers: { 'content-type': 'application/json' } })
+        }
+        if (url.endsWith('/v1/gpus')) {
+          return new Response(JSON.stringify([{ gpu_index: 0, device_name: 'RTX A5000' }]), { status: 200, headers: { 'content-type': 'application/json' } })
+        }
+        if (url.endsWith('/v1/vms')) {
+          return new Response(JSON.stringify([{
+            vm_id: 'vm-idle-desktop',
+            faulted_queues_mask: 0,
+            draws_executed: 1960,
+            shaders_created: 18,
+            wddm_presents_executed: 114
+          }]), { status: 200, headers: { 'content-type': 'application/json' } })
+        }
+        return new Response(JSON.stringify({}), { status: 404 })
+      }) as typeof fetch
+
+      try {
+        const idleVm: DiagnosticVmContext = {
+          ...SAMPLE_VM,
+          vmId: 'vm-idle-desktop',
+          internalName: 'vm-idle-desktop',
+          os: 'windows11'
+        }
+        const l3Checks = await collectL3Helios(idleVm, {
+          includeActiveProbes: false,
+          sharedState: { heliosShmPath: shmFile }
+        })
+        const l3Wddm = l3Checks.find(c => c.id === 'L3-WDDM-01')
+        expect(l3Wddm?.status).toBe('pass')
+        expect(l3Wddm?.evidence.zero_draw_wddm_present).toBe(false)
+        expect(l3Wddm?.evidence.kmd_vsync_seq).toBe(1200)
+      } finally {
+        global.fetch = origFetch
+        if (origHeliosUrl === undefined) delete process.env.HELIOS_HOST_HTTP_URL
+        else process.env.HELIOS_HOST_HTTP_URL = origHeliosUrl
+        fs.rmSync(tmpDir, { recursive: true, force: true })
+      }
+    })
+
+    test('L2-BOOT-01 detects virtio-win.iso in INFINIBAY_ISO_PERMANENT_DIR (/opt/infinibay/iso/permanent)', async () => {
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'infinibay-l2-iso-'))
+      const fakeVirtio = path.join(tmpDir, 'virtio-win.iso')
+      const fakeUefi = path.join(tmpDir, 'OVMF_CODE.fd')
+      fs.writeFileSync(fakeVirtio, 'ISO')
+      fs.writeFileSync(fakeUefi, 'UEFI')
+
+      const origPerm = process.env.INFINIBAY_ISO_PERMANENT_DIR
+      const origVirtio = process.env.VIRTIO_WIN_ISO_PATH
+      process.env.INFINIBAY_ISO_PERMANENT_DIR = tmpDir
+      delete process.env.VIRTIO_WIN_ISO_PATH
+      try {
+        const winVm: DiagnosticVmContext = {
+          ...SAMPLE_VM,
+          os: 'windows11',
+          configuration: {
+            graphicProtocol: 'infinigpu',
+            graphicPort: 9443,
+            gpuMode: 'shared',
+            gpuRenderNode: null,
+            gpuVramMinMb: 2048,
+            gpuVramMaxMb: 10240,
+            qmpSocketPath: null,
+            qemuPid: null,
+            setupComplete: true,
+            secureboot: false,
+            uefiFirmware: fakeUefi,
+            enableAudio: true,
+            enableUsbTablet: true
+          }
+        }
+        const l2Checks = await collectL2Vmm(winVm, {})
+        const boot = l2Checks.find(c => c.id === 'L2-BOOT-01')
+        expect(boot).toBeDefined()
+        expect(boot?.evidence.virtio_win_iso_readable).toBe(true)
+        expect(boot?.status).toBe('pass')
+      } finally {
+        if (origPerm === undefined) delete process.env.INFINIBAY_ISO_PERMANENT_DIR
+        else process.env.INFINIBAY_ISO_PERMANENT_DIR = origPerm
+        if (origVirtio === undefined) delete process.env.VIRTIO_WIN_ISO_PATH
+        else process.env.VIRTIO_WIN_ISO_PATH = origVirtio
+        fs.rmSync(tmpDir, { recursive: true, force: true })
+      }
+    })
+
+    test('EMBEDDED_WINDOWS_GUEST_DIAG_PS1 is BOM-free pure ASCII so PowerShell 5.1 [scriptblock]::Create() parses cleanly', () => {
+      expect(EMBEDDED_WINDOWS_GUEST_DIAG_PS1.startsWith('\uFEFF')).toBe(false)
+      expect(EMBEDDED_WINDOWS_GUEST_DIAG_PS1.startsWith('<#')).toBe(true)
+      expect(/[^\x00-\x7F]/.test(EMBEDDED_WINDOWS_GUEST_DIAG_PS1)).toBe(false)
+    })
   })
 })
