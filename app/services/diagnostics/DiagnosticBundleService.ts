@@ -246,6 +246,7 @@ const OFFLINE_GUEST_ALLOWED_CHECK_KEYS: Record<string, 'number' | 'string' | 'bo
   umd11_loaded: 'boolean',
   umd12_loaded: 'boolean',
   ogl_loaded: 'boolean',
+  d3d11_rpc_flush_ms: 'number',
   tdr_4101_count: 'number',
   minidump_count: 'number',
   dxdiag_d3d_accel: 'string',

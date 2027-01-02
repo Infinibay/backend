@@ -7,6 +7,10 @@ import type { DiagnosticCheckResult, DiagnosticRunOptions, DiagnosticVmContext, 
 
 const execFileAsync = promisify(execFile)
 
+/** Sustained bitrate / VBV overshoot thresholds (Mbps), multi-vendor neutral (NVENC / AMD VCN / Intel QSV). */
+export const BITRATE_OVERSHOOT_1080P_MBPS = 35
+export const BITRATE_OVERSHOOT_OVERALL_MBPS = 55
+
 interface InfiniGpuTelemetryPayload {
   gpus?: Array<{
     gpu_index?: number
@@ -25,6 +29,10 @@ interface InfiniGpuTelemetryPayload {
     width?: number
     height?: number
     fps?: number
+    stream_bitrate_mbps?: number
+    bitrate_mbps?: number
+    bitrate_kbps?: number
+    target_bitrate_mbps?: number
   }>
   attached_bridges?: Array<{
     vm_id?: string
@@ -43,6 +51,9 @@ interface InfiniGpuTelemetryPayload {
     avg_encode_us?: number
     bytes_encoded?: number
     nvenc_encoders?: number
+    stream_bitrate_mbps?: number
+    bitrate_mbps?: number
+    bitrate_kbps?: number
   }
   helios_present?: {
     active_surfaces?: number
@@ -54,6 +65,20 @@ interface InfiniGpuTelemetryPayload {
     last_encode_us?: number
     in_flight_presents?: number
   }
+}
+
+function extractBitrateMbps (src: Record<string, unknown> | null | undefined): number | null {
+  if (!src) return null
+  if (typeof src.stream_bitrate_mbps === 'number' && Number.isFinite(src.stream_bitrate_mbps) && src.stream_bitrate_mbps > 0) {
+    return src.stream_bitrate_mbps
+  }
+  if (typeof src.bitrate_mbps === 'number' && Number.isFinite(src.bitrate_mbps) && src.bitrate_mbps > 0) {
+    return src.bitrate_mbps
+  }
+  if (typeof src.bitrate_kbps === 'number' && Number.isFinite(src.bitrate_kbps) && src.bitrate_kbps > 0) {
+    return src.bitrate_kbps / 1000
+  }
+  return null
 }
 
 async function fetchInfiniGpuJson (
@@ -272,6 +297,7 @@ export async function collectL4InfiniGpu (
         /soft|x264|raw|cpu/i.test(backendName)
 
       if (options.sharedState) {
+        const existingBitrate = options.sharedState.encoderTelemetry?.streamBitrateMbps ?? null
         options.sharedState.encoderTelemetry = {
           avgEncodeUs: typeof enc?.avg_encode_us === 'number' ? enc.avg_encode_us : null,
           minEncodeUs: null,
@@ -282,7 +308,7 @@ export async function collectL4InfiniGpu (
           vaapiAvailable,
           softwareFallback: swFallback,
           backend: backendName,
-          streamBitrateMbps: null
+          streamBitrateMbps: existingBitrate
         }
       }
 
@@ -898,6 +924,89 @@ export async function collectL4InfiniGpu (
         },
         recommendation: status !== 'pass'
           ? 'Verify infinigpu-host SPMC HAU0 per-session read cursors, PCM S16LE channel alignment, and client AudioPlayoutController buffer pacing.'
+          : undefined,
+        durationMs: Date.now() - t0
+      })
+    }
+  }
+
+  // 4d. L4-ABR-01: Sustained Stream Bitrate & Encoder VBV/ABR Rate-Control Check (multi-vendor neutral)
+  {
+    const t0 = Date.now()
+    const vmSession = (telemetry?.active_sessions ?? []).find(
+      s => s.vm_id === vm.vmId || s.vm_id === vm.internalName
+    )
+    const vmBridge = (telemetry?.attached_bridges ?? []).find(
+      b => b.vm_id === vm.vmId || b.vm_id === vm.internalName
+    )
+    const rawBitrateMbps =
+      extractBitrateMbps(vmSession as Record<string, unknown> | undefined) ??
+      extractBitrateMbps(telemetry?.encoder_stats as Record<string, unknown> | undefined) ??
+      extractBitrateMbps(headlessProbeData) ??
+      (typeof options.sharedState?.encoderTelemetry?.streamBitrateMbps === 'number' &&
+      Number.isFinite(options.sharedState.encoderTelemetry.streamBitrateMbps) &&
+      options.sharedState.encoderTelemetry.streamBitrateMbps > 0
+        ? options.sharedState.encoderTelemetry.streamBitrateMbps
+        : null)
+
+    const streamWidth =
+      (typeof vmSession?.width === 'number' && vmSession.width > 0 ? vmSession.width : 0) ||
+      (typeof vmBridge?.fb_width === 'number' && vmBridge.fb_width > 0 ? vmBridge.fb_width : 0) ||
+      (typeof headlessProbeData?.width === 'number' && headlessProbeData.width > 0 ? headlessProbeData.width : 0)
+    const streamHeight =
+      (typeof vmSession?.height === 'number' && vmSession.height > 0 ? vmSession.height : 0) ||
+      (typeof vmBridge?.fb_height === 'number' && vmBridge.fb_height > 0 ? vmBridge.fb_height : 0) ||
+      (typeof headlessProbeData?.height === 'number' && headlessProbeData.height > 0 ? headlessProbeData.height : 0)
+    const encoderBackend =
+      options.sharedState?.encoderTelemetry?.backend ??
+      String(telemetry?.encoder_stats?.backend ?? gpuCaps?.encoder_backend ?? gpuCaps?.preferred_encoder ?? 'unknown')
+
+    if (!isRunning || rawBitrateMbps === null) {
+      checks.push({
+        id: 'L4-ABR-01',
+        layer: 'L4',
+        title: 'InfiniGPU Stream Bitrate & Encoder VBV/ABR Rate-Control',
+        status: 'skip',
+        severity: 'info',
+        summary: !isRunning
+          ? 'Desktop is stopped; stream bitrate / VBV rate-control check skipped.'
+          : 'No live stream bitrate telemetry available; VBV/ABR rate-control check skipped.',
+        evidence: {
+          bitrate_telemetry_available: false,
+          bitrate_overshoot: false
+        },
+        durationMs: Date.now() - t0
+      })
+    } else {
+      const streamBitrateMbps = Math.round(rawBitrateMbps * 100) / 100
+      if (options.sharedState?.encoderTelemetry) {
+        options.sharedState.encoderTelemetry.streamBitrateMbps = streamBitrateMbps
+      }
+      const is1080pOrLower = streamWidth > 0 && streamHeight > 0 && streamWidth * streamHeight <= 1920 * 1080
+      const thresholdMbps = is1080pOrLower ? BITRATE_OVERSHOOT_1080P_MBPS : BITRATE_OVERSHOOT_OVERALL_MBPS
+      const bitrateOvershoot = streamBitrateMbps > thresholdMbps
+      const resTag = streamWidth > 0 && streamHeight > 0 ? ` at ${streamWidth}x${streamHeight}` : ''
+
+      checks.push({
+        id: 'L4-ABR-01',
+        layer: 'L4',
+        title: 'InfiniGPU Stream Bitrate & Encoder VBV/ABR Rate-Control',
+        status: bitrateOvershoot ? 'warn' : 'pass',
+        severity: bitrateOvershoot ? 'warning' : 'info',
+        summary: bitrateOvershoot
+          ? `Anomalous sustained stream bitrate overshoot detected (${streamBitrateMbps} Mbps > ${thresholdMbps} Mbps threshold${resTag}, backend=${encoderBackend}); encoder VBV/ABR rate-control may be unbounded.`
+          : `Stream bitrate within nominal VBV/ABR envelope (${streamBitrateMbps} Mbps <= ${thresholdMbps} Mbps${resTag}, backend=${encoderBackend}).`,
+        evidence: {
+          bitrate_telemetry_available: true,
+          stream_bitrate_mbps: streamBitrateMbps,
+          bitrate_threshold_mbps: thresholdMbps,
+          bitrate_overshoot: bitrateOvershoot,
+          stream_width: streamWidth,
+          stream_height: streamHeight,
+          encoder_backend: encoderBackend
+        },
+        recommendation: bitrateOvershoot
+          ? 'Inspect infinigpu-host encoder VBV buffer size, maxBitRate, and ABR rate-control configuration across hardware backends (NVENC / AMD VCN VA-API / Intel QSV VA-API) to ensure sustained bitrate stays bounded.'
           : undefined,
         durationMs: Date.now() - t0
       })

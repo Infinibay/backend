@@ -25,6 +25,8 @@ export type RootCauseId =
   | 'RC-13'
   | 'RC-14'
   | 'RC-15'
+  | 'RC-16'
+  | 'RC-17'
 
 export type GpuBottleneckStageId =
   | 'guest_api_routing'

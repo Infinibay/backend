@@ -432,6 +432,10 @@ export async function collectL5Guest (
         const apiD3d12 = typeof c.gpu_accel_api_d3d12 === 'boolean' ? c.gpu_accel_api_d3d12 : c.umd12_loaded === true
         const apiVulkan = typeof c.gpu_accel_api_vulkan === 'boolean' ? c.gpu_accel_api_vulkan : c.khronos_reg_ok === true
         const allowlistRestrict = c.wddm_allowlist_restricting_defaults === true
+        const d3d11RpcFlushMs = typeof c.d3d11_rpc_flush_ms === 'number' && Number.isFinite(c.d3d11_rpc_flush_ms) && c.d3d11_rpc_flush_ms >= 0
+          ? Number(c.d3d11_rpc_flush_ms.toFixed(2))
+          : null
+        const rpcLatencyStall = d3d11RpcFlushMs !== null && d3d11RpcFlushMs > 5
 
         const swFallback = explicitSwFallback !== null
           ? explicitSwFallback
@@ -461,7 +465,7 @@ export async function collectL5Guest (
 
         const isWarn =
           !isHardFail &&
-          (gpuAccelMode === 'legacy-vk-only' || allowlistRestrict || !defaultOk)
+          (gpuAccelMode === 'legacy-vk-only' || allowlistRestrict || rpcLatencyStall || !defaultOk)
 
         const status = isHardFail ? 'fail' : isWarn ? 'warn' : 'pass'
         const reasons: string[] = []
@@ -469,6 +473,7 @@ export async function collectL5Guest (
         if (!wddmPciOk && gpuAccelMode !== 'legacy-vk-only') reasons.push('PCI 4859:0201 helios_kmd.sys not healthy (Code 43 or unbound)')
         if (gpuAccelMode === 'legacy-vk-only') reasons.push('legacy Vulkan-only mode (WDDM 2.x not active)')
         if (allowlistRestrict) reasons.push('UmdAllowList restricting default DWM/browser acceleration')
+        if (rpcLatencyStall) reasons.push(`high D3D11 SHM RPC flush latency (${d3d11RpcFlushMs} ms > 5 ms)`)
         if (!apiD3d11) reasons.push('D3D11 UMD missing/unsigned')
         if (!apiOpengl) reasons.push('OpenGL ICD missing/unsigned')
         if (!apiD3d12) reasons.push('D3D12 UMD missing/unsigned')
@@ -483,7 +488,7 @@ export async function collectL5Guest (
           status,
           severity: status === 'fail' ? 'critical' : status === 'warn' ? 'warning' : 'info',
           summary: status === 'pass'
-            ? `Windows default zero-override WDDM ${wddmMajor}.x GPU acceleration active (mode=${gpuAccelMode}, D3D11/D3D12/OpenGL/Vulkan all signed & active).`
+            ? `Windows default zero-override WDDM ${wddmMajor}.x GPU acceleration active (mode=${gpuAccelMode}, D3D11/D3D12/OpenGL/Vulkan all signed & active${d3d11RpcFlushMs !== null ? `, flush=${d3d11RpcFlushMs} ms` : ''}).`
             : `Windows default GPU acceleration ${status === 'fail' ? 'failed' : 'degraded'} (mode=${gpuAccelMode}): ${reasons.join('; ') || 'check evidence'}.`,
           evidence: {
             guest_diag_present: true,
@@ -497,12 +502,15 @@ export async function collectL5Guest (
             gpu_accel_api_d3d11: apiD3d11,
             gpu_accel_api_opengl: apiOpengl,
             gpu_accel_api_d3d12: apiD3d12,
-            gpu_accel_api_vulkan: apiVulkan
+            gpu_accel_api_vulkan: apiVulkan,
+            ...(d3d11RpcFlushMs !== null ? { d3d11_rpc_flush_ms: d3d11RpcFlushMs } : {})
           },
           recommendation: status !== 'pass'
-            ? allowlistRestrict
-              ? 'Clear HKLM\\SOFTWARE\\Infinibay\\Helios\\UmdAllowList (or re-run install-helios-guest.ps1 -WddmMode without -UmdAllowList) so DWM and browsers use hardware acceleration by default.'
-              : 'Switch the VM to WDDM 2.x mode (gpuDriverMode=helios-wddm) and run install-helios-guest.ps1 -WddmMode so helios_kmd.sys and all 6 signed UMD DLLs provide default acceleration.'
+            ? rpcLatencyStall
+              ? `Guest D3D11 Clear+Flush SHM RPC latency is ${d3d11RpcFlushMs} ms (expected < 2 ms), indicating Win32 Sleep(1) timer-tick stalls in helios_umd11.dll / dwm.exe. Update helios_umd11.dll + helios_umd11_32.dll to a build with adaptive QPC SHM wait backoff.`
+              : allowlistRestrict
+                ? 'Clear HKLM\\SOFTWARE\\Infinibay\\Helios\\UmdAllowList (or re-run install-helios-guest.ps1 -WddmMode without -UmdAllowList) so DWM and browsers use hardware acceleration by default.'
+                : 'Switch the VM to WDDM 2.x mode (gpuDriverMode=helios-wddm) and run install-helios-guest.ps1 -WddmMode so helios_kmd.sys and all 6 signed UMD DLLs provide default acceleration.'
             : undefined,
           durationMs: Date.now() - t0
         })

@@ -374,6 +374,9 @@ interface HeliosVmEntry {
   pipelines_created?: number
   wddm_presents_executed?: number
   queue_submits?: number
+  active_contexts?: number
+  max_contexts?: number
+  context_cap_rejections?: number
 }
 
 export async function collectL3Helios (
@@ -678,6 +681,12 @@ export async function collectL3Helios (
   }
 
   // 2. L3-SHM-01 & L3-SYNC-01 & L3-VRAM-01: Binary SHM Superblock, Q0..Q7 & HostStatusBlock sync_slots[0..479]
+  const faultedQueuesMask = typeof matchedVmEntry?.faulted_queues_mask === 'number' && Number.isFinite(matchedVmEntry.faulted_queues_mask)
+    ? matchedVmEntry.faulted_queues_mask
+    : 0
+  const quarantinedQueueIds = decodeFaultedQueueMask(faultedQueuesMask)
+  const hasQuarantinedQueues = quarantinedQueueIds.length > 0
+
   const shmDir = (process.env.HELIOS_SHM_DIR || '/dev/shm/helios').replace(/\/+$/, '')
   const shmPath =
     options.sharedState?.heliosShmPath ||
@@ -689,12 +698,21 @@ export async function collectL3Helios (
       id: 'L3-SHM-01',
       layer: 'L3',
       title: 'Helios SHM Superblock, Handshake & Q0..Q7 Ring State',
-      status: expectsGpu && isRunning ? 'fail' : 'skip',
-      severity: expectsGpu && isRunning ? 'critical' : 'info',
-      summary: expectsGpu && isRunning
-        ? 'Cannot inspect Helios SHM Superblock because the backing file does not exist.'
-        : 'Helios SHM binary inspection skipped (VM stopped or Helios GPU not enabled).',
-      evidence: { shm_present: Boolean(shmPath), vm_running: isRunning },
+      status: (expectsGpu && isRunning) || hasQuarantinedQueues ? 'fail' : 'skip',
+      severity: (expectsGpu && isRunning) || hasQuarantinedQueues ? 'critical' : 'info',
+      summary: hasQuarantinedQueues
+        ? `Helios reported quarantined SHM queue(s) [${quarantinedQueueIds.join(',')}] (faulted_queues_mask=${faultedQueuesMask}), and the SHM backing file is unavailable for header inspection.`
+        : expectsGpu && isRunning
+          ? 'Cannot inspect Helios SHM Superblock because the backing file does not exist.'
+          : 'Helios SHM binary inspection skipped (VM stopped or Helios GPU not enabled).',
+      evidence: {
+        shm_present: Boolean(shmPath),
+        vm_running: isRunning,
+        faulted_queues_mask: faultedQueuesMask,
+        faulted_queue_count: quarantinedQueueIds.length,
+        quarantined_queue_count: quarantinedQueueIds.length,
+        quarantined_queues: quarantinedQueueIds.join(',')
+      },
       durationMs: 0
     })
     checks.push({
@@ -764,15 +782,20 @@ export async function collectL3Helios (
   }
   const q0Stuck = stuckQueueIds.includes(0)
   const anyQueueStuck = stuckQueueIds.length > 0
-  const faultedQueuesMask = typeof matchedVmEntry?.faulted_queues_mask === 'number' && Number.isFinite(matchedVmEntry.faulted_queues_mask)
-    ? matchedVmEntry.faulted_queues_mask
+  const activeContexts = typeof matchedVmEntry?.active_contexts === 'number' && Number.isFinite(matchedVmEntry.active_contexts)
+    ? matchedVmEntry.active_contexts
+    : -1
+  const maxContexts = typeof matchedVmEntry?.max_contexts === 'number' && Number.isFinite(matchedVmEntry.max_contexts)
+    ? matchedVmEntry.max_contexts
+    : -1
+  const contextCapRejections = typeof matchedVmEntry?.context_cap_rejections === 'number' && Number.isFinite(matchedVmEntry.context_cap_rejections)
+    ? matchedVmEntry.context_cap_rejections
     : 0
-  const quarantinedQueueIds = decodeFaultedQueueMask(faultedQueuesMask)
-  const hasQuarantinedQueues = quarantinedQueueIds.length > 0
+  const contextPoolExhausted = (maxContexts > 0 && activeContexts >= maxContexts) || contextCapRejections > 0
 
   const handshakeOk = snap.hostState === 2 && (snap.guestState === 2 || snap.guestState === 0)
   const guestDetached = snap.guestState === 0
-  const shmFail = snap.stickyDeviceLost || snap.hostState !== 2 || anyQueueStuck || hasQuarantinedQueues || snap.asyncErrorCount > 0
+  const shmFail = snap.stickyDeviceLost || snap.hostState !== 2 || anyQueueStuck || hasQuarantinedQueues || snap.asyncErrorCount > 0 || contextPoolExhausted
   const shmWarn = !shmFail && (guestDetached || q0Pending > 0)
 
   checks.push({
@@ -782,7 +805,9 @@ export async function collectL3Helios (
     status: shmFail ? 'fail' : shmWarn ? 'warn' : 'pass',
     severity: shmFail ? 'critical' : shmWarn ? 'warning' : 'info',
     summary: shmFail
-      ? `Helios SHM anomaly: host_state=${snap.hostState}, guest_state=${snap.guestState}, sticky_device_lost=${snap.stickyDeviceLost}, quarantined_queues=[${quarantinedQueueIds.join(',')}], stuck_queues=[${stuckQueueIds.join(',')}], async_errors=${snap.asyncErrorCount}.`
+      ? contextPoolExhausted
+        ? `Helios VM context pool exhausted (active_contexts=${activeContexts}/${maxContexts}, cap_rejections=${contextCapRejections}) — new D3D11/Vulkan/DWM sessions are being rejected with HandleCapExceeded.`
+        : `Helios SHM anomaly: host_state=${snap.hostState}, guest_state=${snap.guestState}, sticky_device_lost=${snap.stickyDeviceLost}, quarantined_queues=[${quarantinedQueueIds.join(',')}], stuck_queues=[${stuckQueueIds.join(',')}], async_errors=${snap.asyncErrorCount}.`
       : guestDetached
         ? `Helios SHM ready (host_state=${snap.hostState}), but no 3D guest process is currently attached (guest_state=0).`
         : `Helios SHM active (host_state=2, guest_state=2, epoch=${snap.sessionEpoch}, queues=${snap.queueCount}, last_present_id=${snap.lastPresentCompleteId}).`,
@@ -801,10 +826,15 @@ export async function collectL3Helios (
       encoder_queue_depth: snap.encoderQueueDepth,
       last_encode_us: snap.lastEncodeUs,
       faulted_queues_mask: faultedQueuesMask,
+      faulted_queue_count: quarantinedQueueIds.length,
       quarantined_queue_count: quarantinedQueueIds.length,
       quarantined_queues: quarantinedQueueIds.join(','),
       stuck_queue_count: stuckQueueIds.length,
       stuck_queues: stuckQueueIds.join(','),
+      active_contexts: activeContexts,
+      max_contexts: maxContexts,
+      context_cap_rejections: contextCapRejections,
+      context_pool_exhausted: contextPoolExhausted,
       q0_cmd_head: q0s2?.cmdHead ?? 0,
       q0_cmd_tail: q0s2?.cmdTail ?? 0,
       q0_cmd_pending_bytes: q0Pending,
@@ -812,9 +842,11 @@ export async function collectL3Helios (
       q0_comp_pending_bytes: q0s2?.compPendingBytes ?? 0
     },
     recommendation: shmFail
-      ? hasQuarantinedQueues
-        ? `Queue(s) [${quarantinedQueueIds.join(',')}] were quarantined by helios-host (e.g. BulkArena spill/framing fault). Inspect helios-host stderr logs and confirm guest UMD bulk chunk size fits H2G BulkArena headroom.`
-        : 'Inspect the helios-host worker for this VM: a stalled command ring (Q0..Q15) with cmd_head != cmd_tail or sticky_device_lost indicates a hang or quarantine in the Vulkan/DXVK dispatcher.'
+      ? contextPoolExhausted
+        ? 'Helios host VM context table hit its limit (typically leaked across guest soft reboots or terminated processes). Update `helios-host` and `helios_kmd.sys` to v0.2.4+ (512-context cap + Q0 delegated process/boot reclamation) and reboot the guest.'
+        : hasQuarantinedQueues
+          ? `Queue(s) [${quarantinedQueueIds.join(',')}] were quarantined by helios-host (e.g. BulkArena H2G/G2H packet spill overflow or guest driver mismatch, causing blank browser windows or Explorer/DWM crashes). Inspect helios-host stderr logs and confirm guest UMD bulk chunk size fits H2G BulkArena headroom.`
+          : 'Inspect the helios-host worker for this VM: a stalled command ring (Q0..Q15) with cmd_head != cmd_tail or sticky_device_lost indicates a hang or quarantine in the Vulkan/DXVK dispatcher.'
       : undefined,
     durationMs: Date.now() - tShm0
   })
@@ -965,6 +997,9 @@ export async function collectL3Helios (
         shaders_created: shadersCreated,
         wddm_presents_executed: wddmPresentsExecuted,
         zero_draw_wddm_present: zeroDrawWddmPresent,
+        active_contexts: activeContexts,
+        max_contexts: maxContexts,
+        context_cap_rejections: contextCapRejections,
         sticky_device_lost: snap.stickyDeviceLost
       },
       recommendation:

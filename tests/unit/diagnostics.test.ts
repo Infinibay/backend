@@ -3225,5 +3225,352 @@ describe('RFC-0003 INT-04: WDDM 2.x Diagnostics (L3-WDDM-01, L5 unified KMD, RC-
       expect(EMBEDDED_WINDOWS_GUEST_DIAG_PS1.startsWith('<#')).toBe(true)
       expect(/[^\x00-\x7F]/.test(EMBEDDED_WINDOWS_GUEST_DIAG_PS1)).toBe(false)
     })
+
+    test('L3-SHM-01 fails CRITICAL and correlates into RC-14/RC-15 when helios-host reports context pool exhaustion', async () => {
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'infinibay-l3-ctxcap-'))
+      const shmPath = path.join(tmpDir, 'vm-ctxcap.shm')
+      const buf = Buffer.alloc(16384, 0)
+      buf.writeUInt32LE(0x534f4c48, 0x0000)
+      buf.writeUInt32LE(2, 0x0004)
+      buf.writeBigUInt64LE(BigInt(256 * 1024 * 1024), 0x0008)
+      buf.writeUInt32LE(16, 0x0018)
+      buf.writeUInt32LE(512, 0x001c)
+      buf.writeBigUInt64LE(BigInt(0x1000), 0x0020)
+      buf.writeBigUInt64LE(BigInt(0x2000), 0x0030)
+      buf.writeUInt32LE(2, 0x0080)
+      buf.writeUInt32LE(2, 0x00c0)
+      buf.writeUInt32LE(0x0178, 0x10dc)
+      buf.writeBigUInt64LE(BigInt(5700), 0x10e0)
+      buf.writeBigUInt64LE(BigInt(15221), 0x10d0)
+      fs.writeFileSync(shmPath, buf)
+
+      const origFetch = global.fetch
+      const origHeliosUrl = process.env.HELIOS_HOST_HTTP_URL
+      process.env.HELIOS_HOST_HTTP_URL = 'http://127.0.0.1:19454'
+      global.fetch = (async (url: string | URL) => {
+        const u = String(url)
+        if (u.endsWith('/v1/health')) {
+          return { ok: true, status: 200, text: async () => JSON.stringify({ status: 'ok', gpu_count: 1, active_vms: 1 }) } as Response
+        }
+        if (u.endsWith('/v1/gpus')) {
+          return { ok: true, status: 200, text: async () => JSON.stringify([{ gpu_index: 0, device_name: 'RTX A5000' }]) } as Response
+        }
+        if (u.endsWith('/v1/vms')) {
+          return {
+            ok: true,
+            status: 200,
+            text: async () => JSON.stringify([{
+              vm_id: SAMPLE_VM.vmId,
+              faulted_queues_mask: 0,
+              draws_executed: 5605,
+              shaders_created: 32,
+              wddm_presents_executed: 5718,
+              active_contexts: 64,
+              max_contexts: 64,
+              context_cap_rejections: 3
+            }])
+          } as Response
+        }
+        return { ok: false, status: 404, text: async () => '' } as Response
+      }) as typeof fetch
+
+      try {
+        const checks = await collectL3Helios(SAMPLE_VM, {
+          includeActiveProbes: false,
+          sharedState: { heliosShmPath: shmPath }
+        })
+        const l3Shm = checks.find(c => c.id === 'L3-SHM-01')
+        expect(l3Shm).toBeDefined()
+        expect(l3Shm?.status).toBe('fail')
+        expect(l3Shm?.severity).toBe('critical')
+        expect(l3Shm?.evidence.context_pool_exhausted).toBe(true)
+        expect(l3Shm?.evidence.active_contexts).toBe(64)
+        expect(l3Shm?.evidence.max_contexts).toBe(64)
+        expect(l3Shm?.evidence.context_cap_rejections).toBe(3)
+
+        const corr = new DiagnosticCorrelator().correlate([
+          ...checks,
+          {
+            id: 'L6-IGPU-03',
+            layer: 'L6',
+            title: 'InfiniGPU Thumbnail Endpoint Probe',
+            status: 'warn',
+            severity: 'warning',
+            summary: 'All-black frame',
+            evidence: { all_black_frame: true, frame_mean_luma: 0, frame_non_black_pct: 0 },
+            durationMs: 5
+          }
+        ])
+        const rc14 = corr.rootCauses.find(r => r.id === 'RC-14')
+        const rc15 = corr.rootCauses.find(r => r.id === 'RC-15')
+        expect(rc14).toBeDefined()
+        expect(rc14?.severity).toBe('critical')
+        expect(rc14?.title).toContain('context pool exhausted')
+        expect(rc15).toBeDefined()
+        expect(rc15?.severity).toBe('critical')
+      } finally {
+        global.fetch = origFetch
+        if (origHeliosUrl === undefined) delete process.env.HELIOS_HOST_HTTP_URL
+        else process.env.HELIOS_HOST_HTTP_URL = origHeliosUrl
+        fs.rmSync(tmpDir, { recursive: true, force: true })
+      }
+    })
+
+    test('L5-GPU-01 + RC-16 flag high guest D3D11 SHM RPC flush latency (Bug G1)', async () => {
+      const baseDiag = {
+        vmId: SAMPLE_VM.vmId,
+        os: 'windows' as const,
+        osVersion: '10.0.26100',
+        uploadedAtIso: new Date().toISOString(),
+        expiresAtMs: Date.now() + 60_000,
+        expiresAtIso: new Date(Date.now() + 60_000).toISOString(),
+        checksCount: 13
+      }
+      const checksSlow = await collectL5Guest(SAMPLE_VM, {
+        includeActiveProbes: false,
+        offlineGuestDiag: {
+          ...baseDiag,
+          checks: {
+            helios_kmd_driver: 'helios_kmd.sys',
+            wddm_version: '2.0',
+            wddm_pci_device_ok: true,
+            wddm_driver_version_major: 2,
+            wddm_allowlist_restricting_defaults: false,
+            default_gpu_accel_ok: true,
+            gpu_accel_mode: 'helios-wddm2',
+            gpu_accel_api_d3d11: true,
+            gpu_accel_api_opengl: true,
+            gpu_accel_api_d3d12: true,
+            gpu_accel_api_vulkan: true,
+            gpu_accel_software_fallback: false,
+            d3d11_rpc_flush_ms: 31.6
+          }
+        }
+      })
+      const l5Slow = checksSlow.find(c => c.id === 'L5-GPU-01')
+      expect(l5Slow?.status).toBe('warn')
+      expect(l5Slow?.evidence.d3d11_rpc_flush_ms).toBe(31.6)
+
+      const corrSlow = new DiagnosticCorrelator().correlate(checksSlow)
+      const rc16 = corrSlow.rootCauses.find(r => r.id === 'RC-16')
+      expect(rc16).toBeDefined()
+      expect(rc16?.severity).toBe('critical')
+      expect(rc16?.title).toContain('31.6 ms/flush')
+
+      const checksFast = await collectL5Guest(SAMPLE_VM, {
+        includeActiveProbes: false,
+        offlineGuestDiag: {
+          ...baseDiag,
+          checks: {
+            helios_kmd_driver: 'helios_kmd.sys',
+            wddm_version: '2.0',
+            wddm_pci_device_ok: true,
+            wddm_driver_version_major: 2,
+            wddm_allowlist_restricting_defaults: false,
+            default_gpu_accel_ok: true,
+            gpu_accel_mode: 'helios-wddm2',
+            gpu_accel_api_d3d11: true,
+            gpu_accel_api_opengl: true,
+            gpu_accel_api_d3d12: true,
+            gpu_accel_api_vulkan: true,
+            gpu_accel_software_fallback: false,
+            d3d11_rpc_flush_ms: 0.13
+          }
+        }
+      })
+      const l5Fast = checksFast.find(c => c.id === 'L5-GPU-01')
+      expect(l5Fast?.status).toBe('pass')
+      expect(l5Fast?.evidence.d3d11_rpc_flush_ms).toBe(0.13)
+      const corrFast = new DiagnosticCorrelator().correlate(checksFast)
+      expect(corrFast.rootCauses.find(r => r.id === 'RC-16')).toBeUndefined()
+    })
+
+    test('L3-SHM-01 + RC-14 detect faulted_queues_mask=24576 (q=13,14) with faulted_queue_count and Zero-PII compliance', async () => {
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'infinibay-l3-q1314-'))
+      const shmPath = path.join(tmpDir, 'vm-q1314.shm')
+      const buf = Buffer.alloc(16384, 0)
+      buf.writeUInt32LE(HELIOS_SHM_MAGIC_U32, SB_OFF_MAGIC)
+      buf.writeUInt32LE(2, 0x0004)
+      buf.writeBigUInt64LE(BigInt(256 * 1024 * 1024), 0x0008)
+      buf.writeUInt32LE(16, SB_OFF_QUEUE_COUNT)
+      buf.writeUInt32LE(QPC_DEFAULT_STRIDE, SB_OFF_QUEUE_CTRL_STRIDE)
+      buf.writeBigUInt64LE(BigInt(HSB_DEFAULT_BASE), SB_OFF_STATUS_BLOCK_OFFSET)
+      buf.writeBigUInt64LE(BigInt(QPC_DEFAULT_BASE), SB_OFF_QUEUE_TABLE_OFFSET)
+      buf.writeUInt32LE(2, SB_OFF_HOST_STATE)
+      buf.writeUInt32LE(2, SB_OFF_GUEST_STATE)
+      fs.writeFileSync(shmPath, buf)
+
+      const origFetch = global.fetch
+      const origHeliosUrl = process.env.HELIOS_HOST_HTTP_URL
+      process.env.HELIOS_HOST_HTTP_URL = 'http://127.0.0.1:19454'
+      global.fetch = (async (input: string | URL | Request) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+        if (url.endsWith('/v1/health')) {
+          return new Response(JSON.stringify({ status: 'ok', gpu_count: 1 }), { status: 200, headers: { 'content-type': 'application/json' } })
+        }
+        if (url.endsWith('/v1/gpus')) {
+          return new Response(JSON.stringify([{ gpu_index: 0, device_name: 'Host GPU 0' }]), { status: 200, headers: { 'content-type': 'application/json' } })
+        }
+        if (url.endsWith('/v1/vms')) {
+          return new Response(JSON.stringify([{
+            vm_id: SAMPLE_VM.vmId,
+            faulted_queues_mask: 24576, // (1 << 13) | (1 << 14) => q=13, q=14
+            draws_executed: 1200,
+            shaders_created: 16,
+            wddm_presents_executed: 300
+          }]), { status: 200, headers: { 'content-type': 'application/json' } })
+        }
+        return new Response(JSON.stringify({}), { status: 404 })
+      }) as typeof fetch
+
+      try {
+        const checks = await collectL3Helios(SAMPLE_VM, {
+          includeActiveProbes: false,
+          sharedState: { heliosShmPath: shmPath }
+        })
+        const l3Shm = checks.find(c => c.id === 'L3-SHM-01')
+        expect(l3Shm).toBeDefined()
+        expect(l3Shm?.status).toBe('fail')
+        expect(l3Shm?.severity).toBe('critical')
+        expect(l3Shm?.evidence.faulted_queues_mask).toBe(24576)
+        expect(l3Shm?.evidence.faulted_queue_count).toBe(2)
+        expect(l3Shm?.evidence.quarantined_queues).toBe('13,14')
+
+        const corr = new DiagnosticCorrelator().correlate(checks)
+        const rc14 = corr.rootCauses.find(r => r.id === 'RC-14')
+        expect(rc14).toBeDefined()
+        expect(rc14?.severity).toBe('critical')
+        expect(rc14?.title).toContain('13,14')
+        expect(rc14?.summary).toMatch(/BulkArena|blank browser|Explorer\/DWM/i)
+        expect(rc14?.evidence.faulted_queues_mask).toBe(24576)
+        expect(rc14?.evidence.faulted_queue_count).toBe(2)
+        expect(rc14?.evidence.quarantined_queues).toBe('13,14')
+
+        // Zero-PII canary verification (no hostnames, IPs, emails, or local paths leaked)
+        const scanner = new CanaryScanner({
+          vmName: SAMPLE_VM.vmName,
+          internalName: SAMPLE_VM.internalName,
+          ownerEmail: SAMPLE_VM.ownerEmail ?? undefined,
+          nodeName: SAMPLE_VM.nodeName ?? undefined,
+          includeEnvSecrets: false
+        })
+        const gate = scanner.scan([
+          { path: 'l3-shm.json', content: JSON.stringify({ check: l3Shm, rootCause: rc14 }) }
+        ])
+        expect(gate.passed).toBe(true)
+        expect(gate.hitsCount).toBe(0)
+      } finally {
+        global.fetch = origFetch
+        if (origHeliosUrl === undefined) delete process.env.HELIOS_HOST_HTTP_URL
+        else process.env.HELIOS_HOST_HTTP_URL = origHeliosUrl
+        fs.rmSync(tmpDir, { recursive: true, force: true })
+      }
+    })
+
+    test('L4-ABR-01 + RC-17 detect 64.3 Mbps bitrate/VBV overshoot, keep 12 Mbps OK, and pass Zero-PII CanaryScanner', async () => {
+      const origFetch = global.fetch
+      const origInfiniUrl = process.env.INFINIGPU_HOST_HTTP_URL
+      process.env.INFINIGPU_HOST_HTTP_URL = 'http://127.0.0.1:19444'
+
+      const mockTelemetry = (bitrateMbps: number, width: number, height: number) => {
+        global.fetch = (async (input: string | URL | Request) => {
+          const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+          if (url.endsWith('/health')) {
+            return new Response(JSON.stringify({ status: 'ok', gpus: 1 }), { status: 200, headers: { 'content-type': 'application/json' } })
+          }
+          if (url.endsWith('/telemetry')) {
+            return new Response(JSON.stringify({
+              active_sessions: [{
+                vm_id: SAMPLE_VM.vmId,
+                codec: 'h264',
+                width,
+                height,
+                fps: 60,
+                stream_bitrate_mbps: bitrateMbps
+              }],
+              encoder_stats: {
+                backend: 'vaapi',
+                hw_enabled: true,
+                nvenc_active: false,
+                vaapi_active: true,
+                software_fallback: false,
+                frames_encoded: 3600,
+                avg_encode_us: 2100
+              }
+            }), { status: 200, headers: { 'content-type': 'application/json' } })
+          }
+          if (url.endsWith('/diag/gpu-caps')) {
+            return new Response(JSON.stringify({
+              version: '0.2.5',
+              proto_ver: 2,
+              nvenc_available: false,
+              vaapi_available: true,
+              encoder_backend: 'vaapi'
+            }), { status: 200, headers: { 'content-type': 'application/json' } })
+          }
+          return new Response(JSON.stringify({}), { status: 404 })
+        }) as typeof fetch
+      }
+
+      try {
+        // 1. Anomalous 64.3 Mbps overshoot -> WARN + RC-17 (without falsely triggering RC-05 software fallback)
+        mockTelemetry(64.3, 1920, 1080)
+        const highChecks = await collectL4InfiniGpu(SAMPLE_VM, {
+          includeActiveProbes: false,
+          includeHeadlessProbe: false
+        })
+        const abrHigh = highChecks.find(c => c.id === 'L4-ABR-01')
+        expect(abrHigh).toBeDefined()
+        expect(abrHigh?.status).toBe('warn')
+        expect(abrHigh?.severity).toBe('warning')
+        expect(abrHigh?.evidence.stream_bitrate_mbps).toBe(64.3)
+        expect(abrHigh?.evidence.bitrate_threshold_mbps).toBe(35)
+        expect(abrHigh?.evidence.bitrate_overshoot).toBe(true)
+
+        const corrHigh = new DiagnosticCorrelator().correlate(highChecks)
+        const rc17 = corrHigh.rootCauses.find(r => r.id === 'RC-17')
+        expect(rc17).toBeDefined()
+        expect(rc17?.severity).toBe('warning')
+        expect(rc17?.title).toContain('64.3 Mbps')
+        expect(rc17?.recommendedAction).toContain('NVENC')
+        expect(rc17?.recommendedAction).toContain('AMD VCN')
+        expect(rc17?.recommendedAction).toContain('Intel QSV')
+        expect(rc17?.evidence.stream_bitrate_mbps).toBe(64.3)
+        expect(corrHigh.rootCauses.find(r => r.id === 'RC-05')).toBeUndefined()
+
+        // Zero-PII canary verification
+        const scanner = new CanaryScanner({
+          vmName: SAMPLE_VM.vmName,
+          internalName: SAMPLE_VM.internalName,
+          ownerEmail: SAMPLE_VM.ownerEmail ?? undefined,
+          nodeName: SAMPLE_VM.nodeName ?? undefined,
+          includeEnvSecrets: false
+        })
+        const gate = scanner.scan([
+          { path: 'l4-abr.json', content: JSON.stringify({ check: abrHigh, rootCause: rc17 }) }
+        ])
+        expect(gate.passed).toBe(true)
+        expect(gate.hitsCount).toBe(0)
+
+        // 2. Normal 12 Mbps stream at 1080p -> PASS (OK) and NO RC-17
+        mockTelemetry(12.0, 1920, 1080)
+        const okChecks = await collectL4InfiniGpu(SAMPLE_VM, {
+          includeActiveProbes: false,
+          includeHeadlessProbe: false
+        })
+        const abrOk = okChecks.find(c => c.id === 'L4-ABR-01')
+        expect(abrOk).toBeDefined()
+        expect(abrOk?.status).toBe('pass')
+        expect(abrOk?.evidence.stream_bitrate_mbps).toBe(12)
+        expect(abrOk?.evidence.bitrate_overshoot).toBe(false)
+
+        const corrOk = new DiagnosticCorrelator().correlate(okChecks)
+        expect(corrOk.rootCauses.find(r => r.id === 'RC-17')).toBeUndefined()
+      } finally {
+        global.fetch = origFetch
+        if (origInfiniUrl === undefined) delete process.env.INFINIGPU_HOST_HTTP_URL
+        else process.env.INFINIGPU_HOST_HTTP_URL = origInfiniUrl
+      }
+    })
   })
 })

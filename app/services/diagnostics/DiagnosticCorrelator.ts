@@ -43,7 +43,7 @@ function uniqueLayers (checks: Array<DiagnosticCheckResult | undefined>, fallbac
 }
 
 /**
- * Deterministic cross-layer Root-Cause Correlation Engine (`RC-01..RC-12`).
+ * Deterministic cross-layer Root-Cause Correlation Engine (`RC-01..RC-17`).
  *
  * Synthesizes actionable root causes from L1..L6 check results and suppresses
  * predictable downstream cascade noise while ensuring NO standalone failure
@@ -71,6 +71,7 @@ export class DiagnosticCorrelator {
     const l4Probe = getById(checks, 'L4-PROBE-01')
     const l4Usb = getById(checks, 'L4-USB-01')
     const l4Aud = getById(checks, 'L4-AUD-01')
+    const l4Abr = getById(checks, 'L4-ABR-01')
     const l4Cli = getById(checks, 'L4-CLI-01')
     const l4Bnk = getById(checks, 'L4-BNK-01')
     const l5Hyperbus = getById(checks, 'L5-HB-01')
@@ -562,29 +563,55 @@ export class DiagnosticCorrelator {
     }
 
     // ------------------------------------------------------------------------
-    // RC-14: Helios SHM Queue Quarantined or Multi-Queue Ring Stall (Q0..Q15)
+    // RC-14: Helios SHM Queue Quarantined, Stalled, or Context Pool Exhausted (Q0..Q15)
     // ------------------------------------------------------------------------
     const faultedMask = typeof l3Shm?.evidence.faulted_queues_mask === 'number' ? l3Shm.evidence.faulted_queues_mask : 0
     const quarantinedQueues = String(l3Shm?.evidence.quarantined_queues ?? '')
+    const faultedQueueCount =
+      typeof l3Shm?.evidence.faulted_queue_count === 'number'
+        ? l3Shm.evidence.faulted_queue_count
+        : typeof l3Shm?.evidence.quarantined_queue_count === 'number'
+          ? l3Shm.evidence.quarantined_queue_count
+          : (quarantinedQueues ? quarantinedQueues.split(',').filter(Boolean).length : 0)
     const stuckQueues = String(l3Shm?.evidence.stuck_queues ?? '')
     const stuckQueueCount = typeof l3Shm?.evidence.stuck_queue_count === 'number' ? l3Shm.evidence.stuck_queue_count : 0
+    const contextPoolExhausted = l3Shm?.evidence.context_pool_exhausted === true
     const nonQ0Stuck = stuckQueueCount > 0 && !(stuckQueueCount === 1 && stuckQueues === '0')
-    if (l3Shm && (faultedMask !== 0 || nonQ0Stuck)) {
+    if (l3Shm && (faultedMask !== 0 || nonQ0Stuck || contextPoolExhausted)) {
       coveredIds.add(l3Shm.id)
       const parts: string[] = []
+      if (contextPoolExhausted) {
+        parts.push(`context pool exhausted (${String(l3Shm.evidence.active_contexts ?? '?')}/${String(l3Shm.evidence.max_contexts ?? '?')}, rejections=${String(l3Shm.evidence.context_cap_rejections ?? 0)})`)
+      }
       if (faultedMask !== 0) parts.push(`quarantined queues=[${quarantinedQueues || `mask=${faultedMask}`}]`)
       if (stuckQueueCount > 0) parts.push(`stalled queues=[${stuckQueues}]`)
+      const rc14Evidence: EvidenceMap = {
+        ...(faultedMask !== 0 ? { faulted_queues_mask: faultedMask, faulted_queue_count: faultedQueueCount } : {}),
+        ...(quarantinedQueues ? { quarantined_queues: quarantinedQueues } : {}),
+        ...(stuckQueueCount > 0 ? { stuck_queue_count: stuckQueueCount, stuck_queues: stuckQueues } : {}),
+        ...(contextPoolExhausted
+          ? {
+              context_pool_exhausted: true,
+              active_contexts: l3Shm.evidence.active_contexts ?? -1,
+              max_contexts: l3Shm.evidence.max_contexts ?? -1,
+              context_cap_rejections: l3Shm.evidence.context_cap_rejections ?? 0
+            }
+          : {}),
+        ...pickEvidence([l3Shm], 8)
+      }
       rootCauses.push({
         id: 'RC-14',
         severity: 'critical',
-        title: `Helios SHM Queue Quarantined or Stalled (${parts.join('; ')})`,
-        summary:
-          'One or more Helios SHM queues (Q0..Q15) were quarantined by helios-host (for example after a BulkArena H2G/G2H spill overflow or framing error) or stalled with unconsumed command bytes, freezing DWM/guest 3D submissions on those queues.',
+        title: `Helios SHM Queue Quarantined, Stalled, or Context Exhausted (${parts.join('; ')})`,
+        summary: contextPoolExhausted
+          ? 'The Helios host VM context table reached its maximum capacity (leaked across guest soft reboots or terminated processes), causing new D3D11/DWM/Vulkan sessions to fail with HandleCapExceeded and render black screens.'
+          : 'One or more Helios SHM queues (Q0..Q15) were quarantined by helios-host (e.g. BulkArena H2G/G2H packet spill overflow or guest driver mismatch) or stalled with unconsumed command bytes, causing blank browser windows, Explorer/DWM crashes, or frozen 3D submissions on those queues.',
         affectedLayers: ['L3'],
         checkIds: [l3Shm.id],
-        evidence: pickEvidence([l3Shm]),
-        recommendedAction:
-          'Inspect `docker logs infinibay-helios-host` for `quarantining q=` / `BulkArena` errors, verify guest UMD bulk I/O chunking fits within H2G arena headroom (<= 256 KiB), and ensure helios-host clears `faulted_queues_mask` on guest renegotiation.',
+        evidence: rc14Evidence,
+        recommendedAction: contextPoolExhausted
+          ? 'Ensure `helios-host` and `helios_kmd.sys` include 512-context capacity, Q0 delegated process-exit queue reclamation, and full-session soft-reboot reset (`RECLAIM_ALL_VM_QUEUES_ID`), then reboot the guest.'
+          : 'Inspect `docker logs infinibay-helios-host` for `quarantining q=` / `BulkArena` errors, verify guest UMD bulk I/O chunking fits within H2G arena headroom (<= 256 KiB), and ensure helios-host clears `faulted_queues_mask` on guest renegotiation.',
         suppressedCascadeIds: []
       })
     }
@@ -599,7 +626,7 @@ export class DiagnosticCorrelator {
         (c): c is DiagnosticCheckResult => Boolean(c && (c.status === 'fail' || c.status === 'warn'))
       )
       for (const c of related) coveredIds.add(c.id)
-      const isCritical = (allBlackFrame && (zeroDrawWddm || faultedMask !== 0 || nonQ0Stuck)) || (allBlackFrame && l3Wddm?.status === 'fail')
+      const isCritical = (allBlackFrame && (zeroDrawWddm || faultedMask !== 0 || nonQ0Stuck || contextPoolExhausted)) || (allBlackFrame && l3Wddm?.status === 'fail')
       const reasons: string[] = []
       if (allBlackFrame) {
         reasons.push(`all-black live frame (mean_luma=${String(l6Thumb?.evidence.frame_mean_luma ?? 0)}, non_black=${String(l6Thumb?.evidence.frame_non_black_pct ?? 0)}%)`)
@@ -618,6 +645,72 @@ export class DiagnosticCorrelator {
         evidence: pickEvidence([l6Thumb, l3Wddm, l3Shm]),
         recommendedAction:
           'Check `L3-SHM-01` for quarantined queues, `L3-WDDM-01` for `draws_executed`/`shaders_created` counts, and verify `helios_umd11.dll` + `infinigpu-host` CUDA HPRS readback.',
+        suppressedCascadeIds: []
+      })
+    }
+
+    // ------------------------------------------------------------------------
+    // RC-16: High Guest D3D11 SHM RPC Latency / DWM Present Stall (Bug G1)
+    // ------------------------------------------------------------------------
+    const d3d11RpcFlushMs = typeof l5Gpu?.evidence.d3d11_rpc_flush_ms === 'number'
+      ? l5Gpu.evidence.d3d11_rpc_flush_ms
+      : null
+    if (d3d11RpcFlushMs !== null && d3d11RpcFlushMs > 5) {
+      if (l5Gpu) coveredIds.add(l5Gpu.id)
+      const isCritical = d3d11RpcFlushMs >= 15
+      rootCauses.push({
+        id: 'RC-16',
+        severity: isCritical ? 'critical' : 'warning',
+        title: `Guest D3D11 SHM RPC Stall / Low FPS (${d3d11RpcFlushMs} ms/flush)`,
+        summary:
+          `Guest D3D11 Clear+Flush SHM RPC latency measured ${d3d11RpcFlushMs} ms (healthy < 2 ms). This causes DWM composition and Present(1,0) to stall down to 1–15 FPS when guest UMD wait loops fall into Win32 15.6 ms Sleep(1) ticks.`,
+        affectedLayers: ['L5', 'L3'],
+        checkIds: ['L5-GPU-01'],
+        evidence: pickEvidence([l5Gpu, l3Shm]),
+        recommendedAction:
+          'Update guest `helios_umd11.dll` and `helios_umd11_32.dll` (built with QPC-bounded adaptive SHM wait backoff in `helios-client-core`) and reboot the Windows guest so `dwm.exe` reloads the updated UMD.',
+        suppressedCascadeIds: []
+      })
+    }
+
+    // ------------------------------------------------------------------------
+    // RC-17: Anomalous Sustained Stream Bitrate / Encoder VBV Overshoot
+    // ------------------------------------------------------------------------
+    const abrBitrateMbps = typeof l4Abr?.evidence.stream_bitrate_mbps === 'number'
+      ? l4Abr.evidence.stream_bitrate_mbps
+      : (typeof l4Bnk?.evidence.measured_bitrate_mbps === 'number' ? l4Bnk.evidence.measured_bitrate_mbps : null)
+    const abrWidth = typeof l4Abr?.evidence.stream_width === 'number' ? l4Abr.evidence.stream_width : 0
+    const abrHeight = typeof l4Abr?.evidence.stream_height === 'number' ? l4Abr.evidence.stream_height : 0
+    const abrIs1080pOrLower = abrWidth > 0 && abrHeight > 0 && (abrWidth * abrHeight) <= 1920 * 1080
+    const abrThresholdMbps = typeof l4Abr?.evidence.bitrate_threshold_mbps === 'number'
+      ? l4Abr.evidence.bitrate_threshold_mbps
+      : (abrIs1080pOrLower ? 35 : 55)
+    const bitrateOvershoot =
+      l4Abr?.evidence.bitrate_overshoot === true ||
+      (abrBitrateMbps !== null && abrBitrateMbps > abrThresholdMbps)
+
+    if (bitrateOvershoot && abrBitrateMbps !== null) {
+      if (l4Abr) coveredIds.add(l4Abr.id)
+      const resTag = abrWidth > 0 && abrHeight > 0 ? ` at ${abrWidth}x${abrHeight}` : ''
+      const rc17Evidence: EvidenceMap = {
+        stream_bitrate_mbps: abrBitrateMbps,
+        bitrate_threshold_mbps: abrThresholdMbps,
+        bitrate_overshoot: true,
+        ...(abrWidth > 0 && abrHeight > 0 ? { stream_width: abrWidth, stream_height: abrHeight } : {}),
+        ...(typeof l4Abr?.evidence.encoder_backend === 'string' ? { encoder_backend: l4Abr.evidence.encoder_backend } : {})
+      }
+
+      rootCauses.push({
+        id: 'RC-17',
+        severity: 'warning',
+        title: `Anomalous Sustained Stream Bitrate / Encoder VBV Overshoot (${abrBitrateMbps} Mbps > ${abrThresholdMbps} Mbps${resTag})`,
+        summary:
+          `Sustained video stream bitrate reached ${abrBitrateMbps} Mbps (exceeding the ${abrThresholdMbps} Mbps envelope${resTag}), indicating unbounded encoder VBV/ABR rate control that can saturate network links, increase decode latency, and cause frame drops.`,
+        affectedLayers: ['L4'],
+        checkIds: [l4Abr ? l4Abr.id : 'L4-BNK-01'],
+        evidence: rc17Evidence,
+        recommendedAction:
+          'Verify infinigpu-host encoder VBV buffer size, maxBitRate, and ABR rate-control enforcement across hardware backends (NVENC / AMD VCN VA-API / Intel QSV VA-API) and confirm rate-control caps are applied after dynamic reconfigure.',
         suppressedCascadeIds: []
       })
     }
